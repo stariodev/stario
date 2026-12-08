@@ -280,6 +280,13 @@ What moves and what goes:
 | `prepare_request`, `encode.py`, `cookies.py`, the redirect loop | Move into the client |
 | `MemoryTransport` holds one side | A pair |
 
+`TestClient` keeps what a 5.9 test observes, through a private subclass of
+the client: every cookie goes with every request and is stored by name (the
+`cookies` attribute is a plain dict), 301, 302 and 303 turn any method into
+a GET, a call may pass an absolute URL, and a `host` header is sent as given.
+The stricter rules of section 3 are for `Client`. The module paths under
+`stario.testing` that 5.9 had still import.
+
 Everything a test can see that a real client cannot (the handler task, the
 request span id, `disconnect`, `exchanges`, the test tracer) stays in
 `stario.testing`, fed by the in-memory transport. `TestResponse` and
