@@ -547,9 +547,16 @@ Stario's client, added to `benchmarks/`:
 - the same lines with `STARIO_THREADS` at 1 and at the core count, on 3.14
   and on 3.14t.
 
-The client ships when it is at least level with `httpx` on every line.
-`aiohttp` runs in the same table as the fastest HTTP/1.1 client in Python,
-for reference and not as a gate.
+The first run of the harness (`benchmarks/client/`, an Apple M1, TLS, one
+origin) set the scale: `httpx` did about 1,500 requests a second for a small
+JSON body at concurrency 1 and about 500 over HTTP/1.1 at concurrency 100;
+`aiohttp` did about 11,000 and 19,000. On memory `httpx` is the lighter one:
+5.7 MB to import against 18 MB, and 7 KB per open HTTP/2 stream against 356 KB
+per open `aiohttp` connection.
+
+So the gate has two parts. On speed the client must beat `httpx` on every
+line and be at least level with `aiohttp` over HTTP/1.1. On memory it must
+use no more than `httpx`.
 
 ## 10. Left out, and what sits on top
 
