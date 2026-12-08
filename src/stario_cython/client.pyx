@@ -26,8 +26,9 @@ passes; a pooled ``ClientProtocol`` closes itself after
 from collections import deque
 from threading import Lock
 
-from libc.stdint cimport uint8_t
-from libc.string cimport strlen
+from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
+from libc.stdlib cimport free, malloc
+from libc.string cimport memcpy, strlen
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
 
 from stario_cython.exchange cimport Headers, Ticked
@@ -246,6 +247,11 @@ cdef class Deadline(Ticked):
     # False while connecting or waiting for a pool slot: no bytes are due,
     # so the idle timeout does not run (connect_timeout and ``at`` do).
     cdef public bint idle_on
+    # HTTP/2: a response handed out whose body nobody started to read ends
+    # (FIRED_UNREAD) this many seconds after the first tick that saw it
+    # unread (0: off). HTTP/1.1 keeps this rule on its connection instead.
+    cdef double _unread_after
+    cdef double _unread_at
 
     def __init__(self, double at=0.0, double idle=0.0, object loop=None):
         self.at = at
@@ -257,11 +263,29 @@ cdef class Deadline(Ticked):
         self.fired = FIRED_NONE
         self.on_expire = None
         self.idle_on = True
+        self._unread_after = 0.0
+        self._unread_at = 0.0
+
+    @property
+    def unread_after(self):
+        return self._unread_after
+
+    @unread_after.setter
+    def unread_after(self, double value):
+        self._unread_after = value
+        self._unread_at = 0.0
 
     cdef void tick(self, double now):
         cdef int kind
         if self.fired != FIRED_NONE:
             return
+        if self._unread_after > 0.0 and self.task is None:
+            if self._unread_at == 0.0:
+                self._unread_at = now + self._unread_after
+            elif now >= self._unread_at:
+                self._unread_after = 0.0
+                self._fire(FIRED_UNREAD)
+                return
         if self.at > 0.0 and now >= self.at:
             kind = FIRED_EXCHANGE
         elif self.connect_at > 0.0 and now >= self.connect_at:
@@ -961,4 +985,1206 @@ cdef class ClientProtocol(Ticked):
             and not self._chunks
             and not self.closed
             and not self._no_reuse
+        )
+
+
+# ---------------------------------------------------------------- HTTP/2 ----
+#
+# ``H2Connection`` is one HTTP/2 client connection on nghttp2's client
+# session; ``H2Stream`` is one request on it. Like ``ClientProtocol`` it is
+# an asyncio protocol that needs only ``write``, ``close``, ``abort`` and
+# ``is_closing`` from its transport, so it runs over TCP, TLS, a proxy
+# tunnel, or the in-memory pair.
+#
+# Flow control: every stream advertises H2_STREAM_WINDOW and the connection
+# H2_CONN_WINDOW. Body bytes are acknowledged (WINDOW_UPDATE), for the
+# stream and for the connection, only as the reader takes them (or as they
+# are dropped, for a stream that was reset). So a stream nobody reads stops
+# the server at its 1 MiB window, and one connection never holds more than
+# its 16 MiB window unread, however many streams it carries: a stalled
+# stream starves the others only when the caller holds more than 16 MiB
+# unread on that connection.
+
+from stario_cython.nghttp2 cimport (
+    NGHTTP2_CANCEL,
+    NGHTTP2_DATA,
+    NGHTTP2_DATA_FLAG_EOF,
+    NGHTTP2_ERR_CALLBACK_FAILURE,
+    NGHTTP2_ERR_DEFERRED,
+    NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE,
+    NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE,
+    NGHTTP2_FLAG_ACK,
+    NGHTTP2_FLAG_END_STREAM,
+    NGHTTP2_FLAG_NONE,
+    NGHTTP2_GOAWAY,
+    NGHTTP2_HEADERS,
+    NGHTTP2_NO_ERROR,
+    NGHTTP2_PING,
+    NGHTTP2_PROTOCOL_ERROR,
+    NGHTTP2_PUSH_PROMISE,
+    NGHTTP2_REFUSED_STREAM,
+    NGHTTP2_RST_STREAM,
+    NGHTTP2_SETTINGS,
+    NGHTTP2_SETTINGS_ENABLE_PUSH,
+    NGHTTP2_SETTINGS_HEADER_TABLE_SIZE,
+    NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE,
+    NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS,
+    NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE,
+    NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES,
+    nghttp2_data_provider,
+    nghttp2_data_source,
+    nghttp2_frame,
+    nghttp2_nv,
+    nghttp2_option,
+    nghttp2_option_del,
+    nghttp2_option_new,
+    nghttp2_option_set_max_continuations,
+    nghttp2_option_set_max_outbound_ack,
+    nghttp2_option_set_max_settings,
+    nghttp2_option_set_no_auto_window_update,
+    nghttp2_session,
+    nghttp2_session_callbacks,
+    nghttp2_session_callbacks_del,
+    nghttp2_session_callbacks_new,
+    nghttp2_session_callbacks_set_error_callback2,
+    nghttp2_session_callbacks_set_on_begin_headers_callback,
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback,
+    nghttp2_session_callbacks_set_on_frame_not_send_callback,
+    nghttp2_session_callbacks_set_on_frame_recv_callback,
+    nghttp2_session_callbacks_set_on_frame_send_callback,
+    nghttp2_session_callbacks_set_on_header_callback,
+    nghttp2_session_callbacks_set_on_stream_close_callback,
+    nghttp2_session_check_request_allowed,
+    nghttp2_session_client_new2,
+    nghttp2_session_consume_connection,
+    nghttp2_session_consume_stream,
+    nghttp2_session_del,
+    nghttp2_session_get_remote_settings,
+    nghttp2_session_get_stream_user_data,
+    nghttp2_session_mem_recv,
+    nghttp2_session_mem_send,
+    nghttp2_session_resume_data,
+    nghttp2_session_set_local_window_size,
+    nghttp2_session_terminate_session,
+    nghttp2_session_want_read,
+    nghttp2_session_want_write,
+    nghttp2_settings_entry,
+    nghttp2_strerror,
+    nghttp2_submit_ping,
+    nghttp2_submit_request,
+    nghttp2_submit_rst_stream,
+    nghttp2_submit_settings,
+    ssize_t,
+)
+
+cdef enum:
+    # Per-stream receive window: a large body is not throttled, and a stream
+    # nobody reads holds at most this many bytes.
+    H2_STREAM_WINDOW = 1024 * 1024
+    H2_CONN_WINDOW = 16 * 1024 * 1024
+    # A streamed upload waits while more than this is queued and unsent on
+    # its stream (the server's window, or a full socket), until below LOW.
+    H2_SEND_HIGH = 256 * 1024
+    H2_SEND_LOW = 64 * 1024
+    # The HPACK size of a header field (RFC 9113 section 6.5.2).
+    H2_FIELD_OVERHEAD = 32
+    H2_HEADER_TABLE = 4096
+    # nghttp2's limit on queued SETTINGS / PING acknowledgements; a peer that
+    # floods them while not reading ours fails the connection.
+    H2_MAX_OUTBOUND_ACK = 1000
+    H2_MAX_SETTINGS = 32
+    NV_NO_INDEX = 1
+
+_H2_CODES = {
+    0: "NO_ERROR", 1: "PROTOCOL_ERROR", 2: "INTERNAL_ERROR",
+    3: "FLOW_CONTROL_ERROR", 4: "SETTINGS_TIMEOUT", 5: "STREAM_CLOSED",
+    6: "FRAME_SIZE_ERROR", 7: "REFUSED_STREAM", 8: "CANCEL",
+    9: "COMPRESSION_ERROR", 10: "CONNECT_ERROR", 11: "ENHANCE_YOUR_CALM",
+    12: "INADEQUATE_SECURITY", 13: "HTTP_1_1_REQUIRED",
+}
+
+# Connection-specific header fields have no meaning in HTTP/2 (RFC 9113
+# section 8.2.2); they are left out instead of failing the stream.
+_H2_DROPPED = frozenset((b"connection", b"keep-alive", b"proxy-connection", b"upgrade"))
+
+
+def h2_error_name(uint32_t code):
+    """The name of an HTTP/2 error code, e.g. 8 -> 'CANCEL'."""
+    return _H2_CODES.get(code, f"0x{code:x}")
+
+
+cdef object _lib_error(int code):
+    cdef const char* text = nghttp2_strerror(code)
+    return text[:strlen(text)].decode("latin-1") if text != NULL else str(code)
+
+
+cdef inline H2Stream _stream_of(nghttp2_session* session, int32_t stream_id):
+    cdef void* ptr = nghttp2_session_get_stream_user_data(session, stream_id)
+    if ptr == NULL:
+        return None
+    return <H2Stream>ptr
+
+
+cdef int _h2_begin_headers(
+    nghttp2_session* session, const nghttp2_frame* frame, void* user_data
+) noexcept:
+    cdef H2Stream stream
+    try:
+        if frame.hd.type == NGHTTP2_PUSH_PROMISE:
+            # Push is off (SETTINGS_ENABLE_PUSH 0). Before the server has
+            # our SETTINGS it may still push: the promised stream is reset.
+            nghttp2_submit_rst_stream(
+                session, NGHTTP2_FLAG_NONE, frame.push_promise.promised_stream_id,
+                NGHTTP2_CANCEL,
+            )
+            (<H2Connection>user_data).pushes_refused += 1
+            return 0
+        if frame.hd.type == NGHTTP2_HEADERS:
+            stream = _stream_of(session, frame.hd.stream_id)
+            if stream is not None:
+                stream._begin_block()
+        return 0
+    except BaseException:
+        return NGHTTP2_ERR_CALLBACK_FAILURE
+
+
+cdef int _h2_header(
+    nghttp2_session* session,
+    const nghttp2_frame* frame,
+    const uint8_t* name,
+    size_t namelen,
+    const uint8_t* value,
+    size_t valuelen,
+    uint8_t flags,
+    void* user_data,
+) noexcept:
+    cdef H2Stream stream
+    if frame.hd.type != NGHTTP2_HEADERS:
+        return 0  # a PUSH_PROMISE's request headers: refused above
+    try:
+        stream = _stream_of(session, frame.hd.stream_id)
+        if stream is None:
+            return 0
+        return stream._on_header(name, namelen, value, valuelen)
+    except BaseException:
+        return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
+
+
+cdef int _h2_frame_recv(
+    nghttp2_session* session, const nghttp2_frame* frame, void* user_data
+) noexcept:
+    cdef H2Connection conn = <H2Connection>user_data
+    cdef H2Stream stream
+    cdef uint8_t ftype = frame.hd.type
+    try:
+        if ftype == NGHTTP2_HEADERS or ftype == NGHTTP2_DATA:
+            stream = _stream_of(session, frame.hd.stream_id)
+            if stream is None:
+                return 0
+            if ftype == NGHTTP2_HEADERS and stream._end_block() != 0:
+                return 0
+            if frame.hd.flags & NGHTTP2_FLAG_END_STREAM:
+                stream._on_end()
+        elif ftype == NGHTTP2_GOAWAY:
+            conn._on_goaway(
+                frame.goaway.last_stream_id,
+                frame.goaway.error_code,
+                PyBytes_FromStringAndSize(
+                    <const char*>frame.goaway.opaque_data,
+                    <Py_ssize_t>min(frame.goaway.opaque_data_len, 256),
+                ) if frame.goaway.opaque_data != NULL else b"",
+            )
+        elif ftype == NGHTTP2_SETTINGS and not (frame.hd.flags & NGHTTP2_FLAG_ACK):
+            conn._on_settings()
+        elif ftype == NGHTTP2_PING and (frame.hd.flags & NGHTTP2_FLAG_ACK):
+            conn._ping_out = False
+        return 0
+    except BaseException:
+        return NGHTTP2_ERR_CALLBACK_FAILURE
+
+
+cdef int _h2_data_chunk(
+    nghttp2_session* session,
+    uint8_t flags,
+    int32_t stream_id,
+    const uint8_t* data,
+    size_t length,
+    void* user_data,
+) noexcept:
+    cdef H2Stream stream
+    try:
+        stream = _stream_of(session, stream_id)
+        if stream is None or not stream._on_data(data, length):
+            # Nobody will read these bytes: the connection window gets them back now.
+            nghttp2_session_consume_connection(session, length)
+        return 0
+    except BaseException:
+        return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
+
+
+cdef int _h2_stream_close(
+    nghttp2_session* session, int32_t stream_id, uint32_t error_code, void* user_data
+) noexcept:
+    cdef H2Stream stream
+    try:
+        stream = _stream_of(session, stream_id)
+        if stream is not None:
+            (<H2Connection>user_data)._on_stream_close(stream, error_code)
+        return 0
+    except BaseException:
+        return NGHTTP2_ERR_CALLBACK_FAILURE
+
+
+cdef int _h2_frame_send(
+    nghttp2_session* session, const nghttp2_frame* frame, void* user_data
+) noexcept:
+    cdef H2Connection conn = <H2Connection>user_data
+    cdef H2Stream stream
+    cdef uint8_t ftype = frame.hd.type
+    try:
+        if ftype == NGHTTP2_RST_STREAM:
+            stream = _stream_of(session, frame.hd.stream_id)
+            if stream is not None and not stream.reset_sent and stream.failure is None:
+                # nghttp2 reset it: the response broke HTTP/2 on this stream.
+                stream.failure = (
+                    f"The response broke HTTP/2 "
+                    f"({h2_error_name(frame.rst_stream.error_code)}); the client "
+                    f"reset the stream"
+                    + (f": {conn._last_error}" if conn._last_error else "")
+                )
+                conn._last_error = None
+        elif ftype == NGHTTP2_GOAWAY and frame.goaway.error_code != NGHTTP2_NO_ERROR:
+            if conn.failure is None:
+                conn.failure = (
+                    f"HTTP/2 connection error: the server broke the protocol "
+                    f"({h2_error_name(frame.goaway.error_code)})"
+                    + (
+                        f": {conn._last_error}" if conn._last_error else (
+                            ": " + (<const char*>frame.goaway.opaque_data)[:frame.goaway.opaque_data_len].decode("latin-1")
+                            if frame.goaway.opaque_data != NULL and frame.goaway.opaque_data_len else ""
+                        )
+                    )
+                )
+        return 0
+    except BaseException:
+        return NGHTTP2_ERR_CALLBACK_FAILURE
+
+
+cdef int _h2_not_sent(
+    nghttp2_session* session, const nghttp2_frame* frame, int lib_error_code, void* user_data
+) noexcept:
+    cdef H2Stream stream
+    try:
+        if frame.hd.type == NGHTTP2_HEADERS:
+            stream = _stream_of(session, frame.hd.stream_id)
+            if stream is not None:
+                # Never on the wire (GOAWAY came first, or no stream id left):
+                # the server cannot have processed it.
+                stream._not_sent = True
+        return 0
+    except BaseException:
+        return NGHTTP2_ERR_CALLBACK_FAILURE
+
+
+cdef int _h2_error(
+    nghttp2_session* session, int lib_error_code, const char* msg, size_t n, void* user_data
+) noexcept:
+    try:
+        (<H2Connection>user_data)._last_error = msg[:n].decode("latin-1")
+    except BaseException:
+        pass
+    return 0
+
+
+cdef ssize_t _h2_read_body(
+    nghttp2_session* session,
+    int32_t stream_id,
+    uint8_t* buf,
+    size_t length,
+    uint32_t* data_flags,
+    nghttp2_data_source* source,
+    void* user_data,
+) noexcept:
+    if source == NULL or source.ptr == NULL:
+        return NGHTTP2_ERR_CALLBACK_FAILURE
+    try:
+        return (<H2Stream>source.ptr)._read_body(buf, length, data_flags)
+    except BaseException:
+        return NGHTTP2_ERR_CALLBACK_FAILURE
+
+
+cdef class H2Stream:
+    """One request on an ``H2Connection``: its response, as ``ClientProtocol`` reads one.
+
+    ``wait()`` resolves on the next progress, ``read()`` takes buffered body
+    bytes (and acknowledges them to the server), ``head_ready``, ``done``
+    (the response ended), ``failure`` and ``closed`` (the stream is gone)
+    say where it is. ``retry`` is True when the server did not process the
+    request (``REFUSED_STREAM``, above a ``GOAWAY``'s last stream id, or never
+    sent), so it may be sent again whatever its method.
+    """
+
+    cdef readonly H2Connection connection
+    cdef readonly int stream_id
+    cdef readonly int status_code
+    cdef readonly object headers
+    cdef readonly object failure
+    cdef readonly bint closed
+    cdef readonly bint done
+    cdef readonly bint retry
+    cdef readonly bint received
+    cdef readonly bint reset_sent
+    cdef readonly Py_ssize_t buffered
+    cdef readonly uint32_t error_code
+    cdef public Deadline deadline
+    cdef object _chunks
+    cdef object _waiter
+    cdef list _pairs
+    cdef Py_ssize_t _header_bytes
+    cdef int _status
+    cdef int _interims
+    cdef bint _trailers
+    cdef bint _not_sent
+    # The request body: bytes, or a streamed body fed by ``send``.
+    cdef bytes _body
+    cdef Py_ssize_t _body_off
+    cdef object _out
+    cdef Py_ssize_t _out_off
+    cdef readonly Py_ssize_t send_pending
+    cdef bint _out_end
+    cdef bint _deferred
+    cdef object _drain
+
+    def __cinit__(self):
+        self._chunks = deque()
+        self._pairs = []
+        self.stream_id = -1
+
+    @property
+    def http_version(self):
+        return "HTTP/2"
+
+    @property
+    def head_ready(self):
+        return self.headers is not None
+
+    # -- receiving (called from nghttp2's callbacks) ---------------------------
+
+    cdef void _begin_block(self):
+        if self.headers is not None:
+            # Trailers: read (and bounded) but dropped.
+            self._trailers = True
+            self._header_bytes = 0
+
+    cdef int _on_header(self, const uint8_t* name, size_t nlen, const uint8_t* value, size_t vlen):
+        cdef Py_ssize_t limit = self.connection._max_header_bytes
+        cdef int status = 0
+        cdef size_t i
+        self.received = True
+        if self.deadline is not None:
+            self.deadline._progress()
+        self._header_bytes += <Py_ssize_t>(nlen + vlen + H2_FIELD_OVERHEAD)
+        if self._header_bytes > limit:
+            self.failure = (
+                f"The response {'trailers are' if self._trailers else 'head is'} larger "
+                f"than max_header_bytes ({limit} bytes, counted as decoded, with "
+                f"{H2_FIELD_OVERHEAD} bytes per field)"
+            )
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
+        if self._trailers:
+            return 0
+        if nlen > 0 and name[0] == 58:  # b":"
+            if nlen == 7 and vlen == 3 and memcmp_status(name):
+                for i in range(3):
+                    if value[i] < 48 or value[i] > 57:
+                        self.failure = "The response :status is not a 3-digit number"
+                        return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
+                    status = status * 10 + (value[i] - 48)
+                self._status = status
+            return 0
+        if nlen > MAX_NAME:
+            self.failure = f"A response header name is longer than {MAX_NAME} bytes"
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
+        self._pairs.append((
+            PyBytes_FromStringAndSize(<const char*>name, <Py_ssize_t>nlen),
+            PyBytes_FromStringAndSize(<const char*>value, <Py_ssize_t>vlen),
+        ))
+        return 0
+
+    cdef int _end_block(self):
+        """A header block ended: an interim head, the final head, or trailers."""
+        cdef Headers headers
+        cdef int status = self._status
+        if self._trailers or self.headers is not None:
+            return 0
+        if 100 <= status < 200:
+            self._interims += 1
+            self._pairs = []
+            self._status = 0
+            if self._interims > MAX_INTERIM:
+                self.failure = f"More than {MAX_INTERIM} interim (1xx) responses before the final one"
+                self.connection._reset(self, NGHTTP2_PROTOCOL_ERROR)
+                return -1
+            return 0
+        if status < 200:
+            self.failure = f"The response status {status} is not valid"
+            self.connection._reset(self, NGHTTP2_PROTOCOL_ERROR)
+            return -1
+        headers = Headers()
+        for name, value in self._pairs:
+            headers.c_add(name, value)
+        self._pairs = []
+        self.status_code = status
+        self.headers = headers
+        self._wake()
+        return 0
+
+    cdef bint _on_data(self, const uint8_t* data, size_t n):
+        """Keep body bytes for the reader; False when they are dropped."""
+        if n == 0:
+            return False
+        self.received = True
+        if self.deadline is not None:
+            self.deadline._progress()
+        if self.closed or self.reset_sent:
+            return False
+        self._chunks.append(PyBytes_FromStringAndSize(<const char*>data, <Py_ssize_t>n))
+        self.buffered += <Py_ssize_t>n
+        self.connection.buffered += <Py_ssize_t>n
+        self._wake()
+        return True
+
+    cdef void _discard(self):
+        """Drop what is buffered and give it back to the connection window."""
+        cdef H2Connection conn = self.connection
+        if self.buffered and conn._session != NULL:
+            nghttp2_session_consume_connection(conn._session, <size_t>self.buffered)
+        conn.buffered -= self.buffered
+        self.buffered = 0
+        self._chunks.clear()
+
+    cdef void _on_end(self):
+        if self.headers is not None:
+            self.done = True
+        self._wake()
+
+    cdef void _closed(self, uint32_t code, object why):
+        cdef H2Connection conn = self.connection
+        self.closed = True
+        self.error_code = code
+        if not self.done and self.failure is None:
+            if self._not_sent or (code == NGHTTP2_REFUSED_STREAM and not self.received):
+                self.retry = True
+                self.failure = (
+                    "The server refused the stream (REFUSED_STREAM) before "
+                    "processing the request"
+                    if not self._not_sent else
+                    "The request could not be sent on this connection"
+                )
+                if conn.goaway and self.stream_id > conn.goaway_last_id:
+                    self.failure = (
+                        "The server is going away (GOAWAY) and did not process "
+                        "this request"
+                    )
+            elif why is not None:
+                self.failure = why
+            elif self.reset_sent:
+                self.failure = "This client reset the stream"
+            else:
+                self.failure = (
+                    f"The server reset the stream ({h2_error_name(code)})"
+                )
+        self._wake()
+        if self._drain is not None and not self._drain.done():
+            self._drain.set_result(None)
+
+    cdef void _wake(self):
+        cdef object waiter = self._waiter
+        if waiter is not None:
+            self._waiter = None
+            if not waiter.done():
+                waiter.set_result(None)
+
+    # -- the request body ------------------------------------------------------
+
+    cdef Py_ssize_t _read_body(self, uint8_t* buf, size_t length, uint32_t* flags):
+        cdef Py_ssize_t n
+        cdef Py_ssize_t total = 0
+        cdef Py_ssize_t take
+        cdef bytes chunk
+        if self._body is not None:
+            n = PyBytes_GET_SIZE(self._body) - self._body_off
+            if <size_t>n > length:
+                n = <Py_ssize_t>length
+            memcpy(buf, PyBytes_AS_STRING(self._body) + self._body_off, <size_t>n)
+            self._body_off += n
+            if self._body_off >= PyBytes_GET_SIZE(self._body):
+                flags[0] |= NGHTTP2_DATA_FLAG_EOF
+                self._body = None
+            if n and self.deadline is not None:
+                self.deadline._progress()
+            return n
+        if self._out is None:
+            flags[0] |= NGHTTP2_DATA_FLAG_EOF
+            return 0
+        while <size_t>total < length and self._out:
+            chunk = <bytes>self._out[0]
+            take = PyBytes_GET_SIZE(chunk) - self._out_off
+            if <size_t>(total + take) > length:
+                take = <Py_ssize_t>length - total
+            memcpy(buf + total, PyBytes_AS_STRING(chunk) + self._out_off, <size_t>take)
+            total += take
+            self._out_off += take
+            if self._out_off >= PyBytes_GET_SIZE(chunk):
+                self._out.popleft()
+                self._out_off = 0
+        self.send_pending -= total
+        if not self._out and self._out_end:
+            flags[0] |= NGHTTP2_DATA_FLAG_EOF
+        elif total == 0:
+            self._deferred = True
+            return NGHTTP2_ERR_DEFERRED
+        if self.send_pending <= H2_SEND_LOW and self._drain is not None and not self._drain.done():
+            self._drain.set_result(None)
+        if total and self.deadline is not None:
+            self.deadline._progress()
+        return total
+
+    def send(self, bytes data not None):
+        """Queue one piece of a streamed request body (an empty one does nothing)."""
+        if PyBytes_GET_SIZE(data) == 0 or self.closed or self._out_end:
+            return
+        self._out.append(data)
+        self.send_pending += PyBytes_GET_SIZE(data)
+        self._resume()
+
+    def end_body(self):
+        """The streamed request body is complete (END_STREAM after what is queued)."""
+        if self._out is None or self._out_end or self.closed:
+            return
+        self._out_end = True
+        self._resume()
+
+    cdef void _resume(self):
+        cdef H2Connection conn = self.connection
+        if self._deferred and conn._session != NULL and not self.closed:
+            self._deferred = False
+            nghttp2_session_resume_data(conn._session, self.stream_id)
+        conn._flush()
+
+    def drain_waiter(self):
+        """A future to await before queueing more body, or None while there is room."""
+        if self.send_pending <= H2_SEND_HIGH or self.closed:
+            return None
+        if self._drain is None or self._drain.done():
+            self._drain = self.connection._loop.create_future()
+        return self._drain
+
+    # -- reading ---------------------------------------------------------------
+
+    def wait(self):
+        """A future that resolves on the next progress of the response."""
+        if self._waiter is None or self._waiter.done():
+            self._waiter = self.connection._loop.create_future()
+        return self._waiter
+
+    def read(self):
+        """The next buffered body bytes (acknowledged to the server), or None."""
+        cdef bytes chunk
+        cdef H2Connection conn
+        if not self._chunks:
+            return None
+        chunk = self._chunks.popleft()
+        self.buffered -= PyBytes_GET_SIZE(chunk)
+        conn = self.connection
+        conn.buffered -= PyBytes_GET_SIZE(chunk)
+        if conn._session != NULL:
+            nghttp2_session_consume_connection(conn._session, <size_t>PyBytes_GET_SIZE(chunk))
+            if not self.closed:
+                nghttp2_session_consume_stream(
+                    conn._session, self.stream_id, <size_t>PyBytes_GET_SIZE(chunk)
+                )
+            conn._flush()
+        return chunk
+
+    def reset(self):
+        """End this stream now (RST_STREAM CANCEL) and drop what it buffered;
+        the connection stays in use."""
+        self._discard()
+        self.connection._reset(self, NGHTTP2_CANCEL)
+        self.connection._flush()
+
+    def __repr__(self):
+        return f"<H2Stream {self.stream_id} status={self.status_code} done={self.done} closed={self.closed}>"
+
+
+cdef inline bint memcmp_status(const uint8_t* name) noexcept:
+    return (
+        name[1] == 115 and name[2] == 116 and name[3] == 97
+        and name[4] == 116 and name[5] == 117 and name[6] == 115
+    )  # b"status"
+
+
+cdef class H2Connection(Ticked):
+    """One HTTP/2 client connection: many ``H2Stream`` requests at once.
+
+    ``submit`` opens a stream; ``can_take`` says whether another may open
+    (no ``GOAWAY``, not draining, under the server's
+    ``MAX_CONCURRENT_STREAMS``). The loop's tick pings a connection with open
+    streams that heard nothing for ``ping_after`` seconds and fails it when
+    no answer came within ``ping_timeout``; a connection with no stream
+    closes after ``idle_close_after`` seconds.
+    """
+
+    cdef nghttp2_session* _session
+    cdef readonly object transport
+    cdef object _loop
+    cdef dict _streams
+    cdef readonly bint closed
+    cdef public object failure
+    cdef public object _last_error
+    cdef readonly bint goaway
+    cdef readonly int goaway_last_id
+    cdef readonly uint32_t goaway_code
+    cdef readonly object goaway_debug
+    cdef readonly bint settings_received
+    cdef bint _in_recv
+    cdef bint _in_send
+    cdef bint _writing
+    cdef bint _feeding
+    cdef bint _writing_paused
+    cdef list _pending_in
+    cdef Py_ssize_t _max_header_bytes
+    cdef public double ping_after
+    cdef public double ping_timeout
+    cdef public double idle_close_after
+    # Until the server's first SETTINGS the connection is still being made:
+    # it fails (``connect_failed``) when none came within this many seconds.
+    cdef public double settings_timeout
+    cdef double _settings_at
+    cdef readonly bint connect_failed
+    cdef bint _heard
+    cdef double _last_heard
+    cdef public bint _ping_out
+    cdef double _ping_at
+    cdef double _idle_since
+    cdef bint _no_new
+    # Body bytes received and not yet read, over all streams (at most the
+    # connection window).
+    cdef readonly Py_ssize_t buffered
+    cdef readonly Py_ssize_t streams_opened
+    cdef readonly Py_ssize_t pings_sent
+    cdef public Py_ssize_t pushes_refused
+    cdef public object on_lost
+    cdef public object on_change
+    cdef public object pool_key
+
+    def __cinit__(self):
+        self._streams = {}
+        self._pending_in = []
+
+    def __dealloc__(self):
+        if self._session != NULL:
+            nghttp2_session_del(self._session)
+            self._session = NULL
+
+    def __init__(
+        self,
+        loop,
+        *,
+        Py_ssize_t max_header_bytes=DEFAULT_MAX_HEADER_BYTES,
+        double ping_after=0.0,
+        double ping_timeout=0.0,
+        double idle_close_after=0.0,
+        double settings_timeout=0.0,
+    ):
+        self._loop = loop
+        self.settings_timeout = settings_timeout
+        self._max_header_bytes = max_header_bytes
+        self.ping_after = ping_after
+        self.ping_timeout = ping_timeout
+        self.idle_close_after = idle_close_after
+        self.transport = None
+        self.closed = False
+        self.failure = None
+        self._last_error = None
+        self.goaway_last_id = 0x7FFFFFFF
+        self.goaway_debug = b""
+        self.on_lost = None
+        self.on_change = None
+        self.pool_key = None
+
+    # -- asyncio protocol ----------------------------------------------------
+
+    def connection_made(self, transport):
+        cdef nghttp2_session_callbacks* cbs = NULL
+        cdef nghttp2_option* opt = NULL
+        cdef nghttp2_settings_entry iv[6]
+        cdef size_t max_cont
+        cdef int rv
+        self.transport = transport
+        if nghttp2_session_callbacks_new(&cbs) != 0:
+            raise MemoryError()
+        nghttp2_session_callbacks_set_on_begin_headers_callback(cbs, _h2_begin_headers)
+        nghttp2_session_callbacks_set_on_header_callback(cbs, _h2_header)
+        nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, _h2_frame_recv)
+        nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, _h2_data_chunk)
+        nghttp2_session_callbacks_set_on_stream_close_callback(cbs, _h2_stream_close)
+        nghttp2_session_callbacks_set_on_frame_not_send_callback(cbs, _h2_not_sent)
+        nghttp2_session_callbacks_set_on_frame_send_callback(cbs, _h2_frame_send)
+        nghttp2_session_callbacks_set_error_callback2(cbs, _h2_error)
+        if nghttp2_option_new(&opt) != 0:
+            nghttp2_session_callbacks_del(cbs)
+            raise MemoryError()
+        nghttp2_option_set_no_auto_window_update(opt, 1)
+        nghttp2_option_set_max_outbound_ack(opt, H2_MAX_OUTBOUND_ACK)
+        nghttp2_option_set_max_settings(opt, H2_MAX_SETTINGS)
+        # HEADERS plus CONTINUATION frames for one block, as on the server:
+        # enough for max_header_bytes at 16 KiB a frame, never above 8.
+        max_cont = <size_t>((self._max_header_bytes + 16383) // 16384) + 2
+        if max_cont > 8:
+            max_cont = 8
+        nghttp2_option_set_max_continuations(opt, max_cont)
+        rv = nghttp2_session_client_new2(&self._session, cbs, <void*>self, opt)
+        nghttp2_option_del(opt)
+        nghttp2_session_callbacks_del(cbs)
+        if rv != 0:
+            self._session = NULL
+            raise MemoryError()
+        iv[0].settings_id = NGHTTP2_SETTINGS_ENABLE_PUSH
+        iv[0].value = 0
+        iv[1].settings_id = NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE
+        iv[1].value = <uint32_t>H2_STREAM_WINDOW
+        iv[2].settings_id = NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE
+        iv[2].value = <uint32_t>self._max_header_bytes
+        iv[3].settings_id = NGHTTP2_SETTINGS_HEADER_TABLE_SIZE
+        iv[3].value = <uint32_t>H2_HEADER_TABLE
+        iv[4].settings_id = NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES
+        iv[4].value = 1
+        # A client accepts no stream from the server.
+        iv[5].settings_id = NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS
+        iv[5].value = 0
+        nghttp2_submit_settings(self._session, NGHTTP2_FLAG_NONE, iv, 6)
+        nghttp2_session_set_local_window_size(
+            self._session, NGHTTP2_FLAG_NONE, 0, <int32_t>H2_CONN_WINDOW
+        )
+        self._heard = True
+        if self.settings_timeout > 0.0:
+            self._settings_at = self._loop.time() + self.settings_timeout
+        self._flush()
+
+    def data_received(self, data):
+        if self.closed or self._session == NULL:
+            return
+        self._heard = True
+        if self._writing or self._feeding:
+            # Our own write is still running (the in-memory pair answers at
+            # once): take these bytes after it returns, never re-entered.
+            self._pending_in.append(bytes(data))
+            return
+        self._feed(bytes(data))
+
+    cdef void _feed(self, bytes data):
+        cdef Py_ssize_t rv
+        self._feeding = True
+        try:
+            while True:
+                self._in_recv = True
+                rv = nghttp2_session_mem_recv(
+                    self._session,
+                    <const uint8_t*>PyBytes_AS_STRING(data),
+                    <size_t>PyBytes_GET_SIZE(data),
+                )
+                self._in_recv = False
+                if rv < 0:
+                    self._fail(
+                        "HTTP/2 connection error: "
+                        + (self._last_error or _lib_error(<int>rv))
+                    )
+                    return
+                self._flush_now()
+                if self._session == NULL or not self._pending_in:
+                    return
+                data = self._pending_in.pop(0)
+        finally:
+            self._in_recv = False
+            self._feeding = False
+
+    def eof_received(self):
+        return False
+
+    def connection_lost(self, exc):
+        cdef H2Stream stream
+        cdef object why
+        cdef object on_lost
+        if self.closed and self._session == NULL:
+            return
+        self.closed = True
+        if self.failure is None:
+            if self.goaway and self.goaway_code != NGHTTP2_NO_ERROR:
+                self.failure = (
+                    f"The server closed the connection with GOAWAY "
+                    f"({h2_error_name(self.goaway_code)})"
+                    + (f": {self.goaway_debug.decode('latin-1')!r}" if self.goaway_debug else "")
+                )
+            elif self._last_error is not None:
+                self.failure = f"The connection closed after an HTTP/2 error: {self._last_error}"
+            else:
+                self.failure = "The connection closed"
+        why = self.failure
+        for stream in list(self._streams.values()):
+            stream._closed(NGHTTP2_CANCEL if stream.reset_sent else NGHTTP2_NO_ERROR, why)
+        self._streams.clear()
+        self._pending_in.clear()
+        if self._session != NULL:
+            nghttp2_session_del(self._session)
+            self._session = NULL
+        on_lost = self.on_lost
+        if on_lost is not None:
+            self.on_lost = None
+            on_lost(self)
+
+    def pause_writing(self):
+        # The socket buffer is full: nghttp2 keeps what it would write (its
+        # own queue of acknowledgements is bounded) until it drains.
+        self._writing_paused = True
+
+    def resume_writing(self):
+        self._writing_paused = False
+        self._flush()
+
+    # -- writing ---------------------------------------------------------------
+
+    cdef void _flush(self):
+        """Send what nghttp2 queued, unless inside nghttp2 or our own write."""
+        if self._in_recv or self._in_send or self._feeding:
+            return
+        self._flush_now()
+
+    cdef void _flush_now(self):
+        cdef const uint8_t* data = NULL
+        cdef Py_ssize_t n
+        cdef bytearray out
+        cdef object transport = self.transport
+        if self._session == NULL or transport is None or self._writing_paused:
+            return
+        if self._in_send:
+            return
+        out = bytearray()
+        self._in_send = True
+        try:
+            while True:
+                n = nghttp2_session_mem_send(self._session, &data)
+                if n < 0:
+                    self._in_send = False
+                    self._fail("HTTP/2 connection error: " + (self._last_error or _lib_error(<int>n)))
+                    return
+                if n == 0:
+                    break
+                out += (<const char*>data)[:n]
+        finally:
+            self._in_send = False
+        if out:
+            self._write(bytes(out))
+        if (
+            self._session != NULL
+            and nghttp2_session_want_read(self._session) == 0
+            and nghttp2_session_want_write(self._session) == 0
+            and not transport.is_closing()
+        ):
+            # GOAWAY sent or received and no stream left: the session is over.
+            transport.close()
+
+    cdef void _write(self, bytes data):
+        cdef bytes pending
+        if self.transport.is_closing():
+            return
+        self._writing = True
+        try:
+            self.transport.write(data)
+        finally:
+            self._writing = False
+        if self._pending_in and not self._feeding and self._session != NULL:
+            pending = self._pending_in.pop(0)
+            self._feed(pending)
+
+    cdef void _fail(self, object why):
+        """A connection-level error: every stream on it fails with ``why``."""
+        if self.failure is None:
+            self.failure = why
+        if self._session != NULL and self.transport is not None and not self.transport.is_closing():
+            # nghttp2 may have queued a GOAWAY saying why: try to send it.
+            self._in_send = False
+            self._flush_now()
+        if self.transport is not None:
+            _abort(self.transport)
+
+    # -- nghttp2 events --------------------------------------------------------
+
+    cdef void _on_goaway(self, int32_t last_id, uint32_t code, bytes debug):
+        self.goaway = True
+        self.goaway_last_id = last_id
+        self.goaway_code = code
+        self.goaway_debug = debug
+        if self.on_change is not None:
+            self.on_change(self)
+
+    cdef void _on_settings(self):
+        self.settings_received = True
+        if self.on_change is not None:
+            self.on_change(self)
+
+    cdef void _on_stream_close(self, H2Stream stream, uint32_t code):
+        self._streams.pop(stream.stream_id, None)
+        stream._closed(code, None)
+        if self.on_change is not None:
+            self.on_change(self)
+
+    cdef void _reset(self, H2Stream stream, uint32_t code):
+        if stream.closed or stream.reset_sent or self._session == NULL:
+            return
+        stream.reset_sent = True
+        stream._discard()
+        nghttp2_submit_rst_stream(self._session, NGHTTP2_FLAG_NONE, stream.stream_id, code)
+        self._flush()
+
+    # -- requests ----------------------------------------------------------------
+
+    @property
+    def remote_max_streams(self):
+        if self._session == NULL:
+            return 0
+        return nghttp2_session_get_remote_settings(
+            self._session, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS
+        )
+
+    @property
+    def active(self):
+        """Open streams on this connection."""
+        return len(self._streams)
+
+    @property
+    def can_take(self):
+        """Whether a new stream may open here now."""
+        return (
+            not self.closed
+            and not self._no_new
+            and not self.goaway
+            and self._session != NULL
+            and self.transport is not None
+            and not self.transport.is_closing()
+            and nghttp2_session_check_request_allowed(self._session) != 0
+            and <Py_ssize_t>len(self._streams) < <Py_ssize_t>nghttp2_session_get_remote_settings(
+                self._session, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS
+            )
+        )
+
+    @property
+    def usable(self):
+        """Not closed, no GOAWAY, not draining: may take streams once one frees."""
+        return not self.closed and not self._no_new and not self.goaway and self._session != NULL
+
+    def no_reuse(self):
+        """Open no new stream here; close once the open ones end."""
+        self._no_new = True
+        if not self._streams:
+            self.close()
+
+    def submit(
+        self,
+        bytes method not None,
+        bytes scheme not None,
+        bytes authority not None,
+        bytes path not None,
+        Headers headers not None,
+        object body=None,
+        bint streaming=False,
+        bint authority_as_header=False,
+    ):
+        """Open a stream for one request; returns its ``H2Stream``.
+
+        ``body`` bytes go out as DATA with ``content-length``; ``streaming``
+        sends what ``H2Stream.send`` queues until ``end_body``; neither ends
+        the stream with the HEADERS frame. Raises ``ValueError`` before
+        anything is sent when a byte is not allowed, ``RuntimeError`` when
+        the connection cannot take a stream.
+        """
+        cdef H2Stream stream
+        cdef list keep = []
+        cdef list fields = []
+        cdef Py_ssize_t i
+        cdef Py_ssize_t n
+        cdef bytes wire
+        cdef bytes line
+        cdef bytes name
+        cdef bytes value
+        cdef nghttp2_nv* nva = NULL
+        cdef nghttp2_data_provider provider
+        cdef int32_t stream_id
+        if not self.can_take:
+            raise RuntimeError(
+                "This HTTP/2 connection cannot take a stream: it is closed, going "
+                "away, or at the server's stream limit. Open a new connection."
+            )
+        if body is not None and streaming:
+            raise ValueError("Pass a bytes body or streaming=True, not both.")
+        if not _all_in(_TOKEN, method, False):
+            raise ValueError(f"Invalid request method {method!r}: use a token such as GET.")
+        if not _all_in(_TARGET, path, False) or (path[0] != 0x2F and path != b"*"):
+            raise ValueError(
+                f"Invalid request target {path!r}: it must start with '/' and hold no "
+                "space or control character (percent-encode them)."
+            )
+        if scheme != b"https" and scheme != b"http":
+            raise ValueError(f"Invalid scheme {scheme!r}.")
+        if not (
+            _all_in(_VALUE, authority, False)
+            if authority_as_header
+            else _all_in(_AUTHORITY, authority, False)
+        ):
+            raise ValueError(f"Invalid host {authority!r} for :authority.")
+        fields.append((b":method", method))
+        fields.append((b":scheme", scheme))
+        fields.append((b":authority", authority))
+        fields.append((b":path", path))
+        for i in range(headers._n):
+            wire = <bytes>headers._names[i]
+            line = <bytes>headers._values[i]
+            name = wire[:PyBytes_GET_SIZE(wire) - 2].lower()
+            value = line[:PyBytes_GET_SIZE(line) - 2]
+            if not _all_in(_TOKEN, name, False):
+                raise ValueError(f"Invalid header name {name!r}.")
+            if not _all_in(_VALUE, value, True):
+                raise ValueError(
+                    f"Invalid value for header {name.decode('latin-1')!r}: "
+                    "CR, LF, NUL and other control characters are not allowed."
+                )
+            if name == b"host" or name == b"content-length" or name == b"transfer-encoding":
+                raise ValueError(
+                    f"Do not set {name.decode('latin-1')!r} yourself: the client writes it "
+                    "from the URL and the body."
+                )
+            if name in _H2_DROPPED or (name == b"te" and value.strip().lower() != b"trailers"):
+                continue
+            # Leading and trailing spaces are not allowed in an HTTP/2 value.
+            fields.append((name, value.strip(b" \t")))
+        if body is not None:
+            fields.append((b"content-length", b"%d" % PyBytes_GET_SIZE(body)))
+        n = len(fields)
+        nva = <nghttp2_nv*>malloc(sizeof(nghttp2_nv) * n)
+        if nva == NULL:
+            raise MemoryError()
+        stream = H2Stream.__new__(H2Stream)
+        stream.connection = self
+        if body is not None and PyBytes_GET_SIZE(body) > 0:
+            stream._body = body
+        elif streaming:
+            stream._out = deque()
+        try:
+            for i in range(n):
+                name, value = fields[i]
+                nva[i].name = <uint8_t*>PyBytes_AS_STRING(name)
+                nva[i].namelen = <size_t>PyBytes_GET_SIZE(name)
+                nva[i].value = <uint8_t*>PyBytes_AS_STRING(value)
+                nva[i].valuelen = <size_t>PyBytes_GET_SIZE(value)
+                nva[i].flags = (
+                    NV_NO_INDEX
+                    if name == b"authorization" or name == b"proxy-authorization"
+                    else 0
+                )
+            if stream._body is not None or stream._out is not None:
+                provider.source.ptr = <void*>stream
+                provider.read_callback = _h2_read_body
+                stream_id = nghttp2_submit_request(
+                    self._session, NULL, nva, <size_t>n, &provider, <void*>stream
+                )
+            else:
+                stream_id = nghttp2_submit_request(
+                    self._session, NULL, nva, <size_t>n, NULL, <void*>stream
+                )
+        finally:
+            free(nva)
+        if stream_id < 0:
+            if stream_id == NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE:
+                self._no_new = True
+            raise RuntimeError(
+                f"This HTTP/2 connection cannot take a stream ({_lib_error(stream_id)}). "
+                "Open a new connection."
+            )
+        stream.stream_id = stream_id
+        if not self._streams:
+            self._heard = True  # the silence before this stream does not count
+            self._idle_since = 0.0
+        self._streams[stream_id] = stream
+        self.streams_opened += 1
+        self._flush()
+        return stream
+
+    # -- the tick ------------------------------------------------------------------
+
+    cdef void tick(self, double now):
+        if self.closed or self._session == NULL:
+            return
+        if not self.settings_received and self._settings_at > 0.0 and now >= self._settings_at:
+            self.connect_failed = True
+            self._fail(
+                f"The server sent no HTTP/2 SETTINGS within connect_timeout "
+                f"({self.settings_timeout:g}s): it may not speak HTTP/2 on this port"
+            )
+            return
+        if self._heard:
+            self._heard = False
+            self._last_heard = now
+        if self._streams:
+            self._idle_since = 0.0
+            if self._ping_out:
+                if self.ping_timeout > 0.0 and now - self._ping_at >= self.ping_timeout:
+                    self._fail(
+                        f"No answer to a PING within ping_timeout ({self.ping_timeout:g}s): "
+                        "the connection is dead"
+                    )
+            elif (
+                self.ping_after > 0.0
+                and self._last_heard > 0.0
+                and now - self._last_heard >= self.ping_after
+            ):
+                if nghttp2_submit_ping(self._session, NGHTTP2_FLAG_NONE, NULL) == 0:
+                    self._ping_out = True
+                    self._ping_at = now
+                    self.pings_sent += 1
+                    self._flush()
+        elif self.idle_close_after > 0.0 or self._no_new:
+            if self._no_new:
+                self.close()
+            elif self._idle_since == 0.0:
+                self._idle_since = now
+            elif now - self._idle_since >= self.idle_close_after:
+                self.close()
+
+    cdef void drain(self):
+        # The loop's server is draining: no new stream; close when idle.
+        self.no_reuse()
+
+    def close(self):
+        """Say GOAWAY and close. Streams still open fail with ``failure``."""
+        cdef object transport = self.transport
+        if transport is None or self.closed:
+            return
+        if self._session != NULL and not transport.is_closing():
+            nghttp2_session_terminate_session(self._session, NGHTTP2_NO_ERROR)
+            self._flush()
+        if not transport.is_closing():
+            transport.close()
+
+    def abort(self, why=None):
+        """Drop the connection now; open streams fail with ``why``."""
+        if why is not None and self.failure is None:
+            self.failure = why
+        if self.transport is not None:
+            _abort(self.transport)
+
+    def __repr__(self):
+        return (
+            f"<H2Connection streams={len(self._streams)} opened={self.streams_opened} "
+            f"goaway={self.goaway} closed={self.closed}>"
         )

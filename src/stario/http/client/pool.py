@@ -1,13 +1,22 @@
-"""One event loop's connections for one `Transport`: the HTTP/1.1 pool.
+"""One event loop's connections for one `Transport`: HTTP/1.1 and HTTP/2.
 
 A `LoopState` lives on its loop object (design, section 7) and only that
 loop's thread touches it, so nothing here is locked. It holds:
 
-- `idle`: per origin, the connections that finished a response and may take
-  another (last in, first out).
+- `idle`: per origin, the HTTP/1.1 connections that finished a response and
+  may take another (last in, first out).
+- `h2`: per origin, the HTTP/2 connections. All requests share the first
+  one with a free stream; another opens only when every one is at the
+  server's `MAX_CONCURRENT_STREAMS` (or going away).
+- `kinds`: per origin, the protocol its last connection spoke ("h1" or
+  "h2"), learned from ALPN.
+- `dialing`: per origin, a connection being opened that may be HTTP/2.
+  Requests that arrive meanwhile wait for it instead of opening their own:
+  concurrent first requests to a new origin make one dial.
 - `open`: per origin, how many connections exist or are being opened; the
-  per-host limit counts these.
-- `waiters`: per origin, requests waiting for a slot under the limit.
+  per-host limit counts these, of both protocols.
+- `waiters`: per origin, requests waiting for a slot under the limit or a
+  free HTTP/2 stream.
 
 Connections are registered with the loop's `Connections` tick, which closes
 a pooled one after `idle_connection_timeout` and, when the loop's server
@@ -26,12 +35,20 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from typing import Any
 
-from stario.http.client.dial import Route, dial
+from stario.http.client.dial import H1_ONLY, PRIOR, Route, dial
 from stario.http.client.errors import ClientError
-from stario_cython.client import FIRED_CONNECT, FIRED_UNREAD, ClientProtocol, Deadline
+from stario_cython.client import (
+    FIRED_CONNECT,
+    FIRED_UNREAD,
+    ClientProtocol,
+    Deadline,
+    H2Connection,
+    H2Stream,
+)
 from stario_cython.protocol import Connections, loop_connections
 
 type Key = tuple[str, str, int]
+type Connection = ClientProtocol | H2Connection
 
 
 async def waiting[T](deadline: Deadline, awaitable: Any, *, idle: bool = True) -> T:
@@ -70,9 +87,10 @@ def timeout_error(deadline: Deadline, *, ended: bool = False) -> TimeoutError:
     the response, and the caller reads it only now."""
     if deadline.fired == FIRED_UNREAD:
         return TimeoutError(
-            "The response was never read: its connection was closed after "
-            "idle_connection_timeout. Read the body, or use `async with "
-            "client.stream(...)`, right after the head arrives."
+            "The response was never read: it was ended (its HTTP/1.1 connection "
+            "closed, its HTTP/2 stream reset) after idle_connection_timeout. Read "
+            "the body, or use `async with client.stream(...)`, right after the "
+            "head arrives."
         )
     if deadline.fired == FIRED_CONNECT:
         return TimeoutError(
@@ -107,13 +125,18 @@ class LoopState:
         "connect_timeout",
         "connections",
         "deadlines",
+        "dialing",
+        "h2",
         "idle",
         "idle_connection_timeout",
+        "kinds",
         "limit",
         "live",
         "loop",
         "max_header_bytes",
         "open",
+        "ping_after",
+        "ping_timeout",
         "routes",
         "waiters",
     )
@@ -127,6 +150,8 @@ class LoopState:
         idle_connection_timeout: float | None,
         max_header_bytes: int,
         forget: Callable[[asyncio.AbstractEventLoop], None],
+        ping_after: float | None = None,
+        ping_timeout: float | None = None,
     ) -> None:
         self.loop = loop
         self.connections: Connections = loop_connections(loop)
@@ -134,11 +159,16 @@ class LoopState:
         self.connect_timeout = connect_timeout
         self.idle_connection_timeout = idle_connection_timeout
         self.max_header_bytes = max_header_bytes
+        self.ping_after = ping_after
+        self.ping_timeout = ping_timeout
         self.idle: dict[Key, list[ClientProtocol]] = {}
+        self.h2: dict[Key, list[H2Connection]] = {}
+        self.kinds: dict[Key, str] = {}
+        self.dialing: dict[Key, asyncio.Future[None]] = {}
         self.open: dict[Key, int] = {}
         self.waiters: dict[Key, deque[asyncio.Future[None]]] = {}
         self.routes: dict[Key, Route] = {}
-        self.live: set[ClientProtocol] = set()
+        self.live: set[Connection] = set()
         self.deadlines: set[Deadline] = set()
         self.closed = False
         self._forget = forget
@@ -151,54 +181,133 @@ class LoopState:
 
     async def acquire(
         self, key: Key, route: Route, deadline: Deadline, span: Any
-    ) -> tuple[ClientProtocol, bool]:
-        """A connection for `key`: an idle one (reused=True) or a new one."""
+    ) -> tuple[Connection, bool]:
+        """A connection for `key`, and whether it was used before.
+
+        HTTP/1.1: an idle connection, or a new one. HTTP/2: the first
+        connection with a free stream; else wait for one being opened (or
+        for its first SETTINGS), else open one. Over every limit, wait.
+        """
+        if route.mode == H1_ONLY:
+            self.kinds[key] = "h1"
+        elif route.mode == PRIOR:
+            self.kinds[key] = "h2"
         while True:
             if self.closed:
                 raise ClientError(
                     "This transport is closed on this event loop.",
                     help_text="Keep the client open while requests run.",
                 )
-            stack = self.idle.get(key)
-            while stack:
-                protocol = stack.pop()
-                protocol.pooled = False
-                if protocol.reusable and not protocol.transport.is_closing():
-                    return protocol, True
-                protocol.close()
+            kind = self.kinds.get(key)
+            if kind != "h1":
+                pending: asyncio.Future[None] | None = None
+                for conn in self.h2.get(key, ()):
+                    if conn.can_take and (conn.settings_received or not conn.active):
+                        return conn, conn.streams_opened > 0
+                    if (
+                        conn.usable
+                        and conn.settings_received
+                        and not conn.active
+                        and conn.remote_max_streams == 0
+                    ):
+                        conn.no_reuse()
+                        raise _no_streams()
+                    if conn.usable and not conn.settings_received:
+                        # Until its first SETTINGS the server's stream limit is
+                        # unknown: one stream goes at once, the rest wait for
+                        # the real limit rather than open another connection.
+                        pending = pending or self._key_waiter(key)
+                if pending is None:
+                    pending = self.dialing.get(key)
+                if pending is not None:
+                    await waiting(deadline, asyncio.shield(pending), idle=False)
+                    continue
+            else:
+                stack = self.idle.get(key)
+                while stack:
+                    protocol = stack.pop()
+                    protocol.pooled = False
+                    if protocol.reusable and not protocol.transport.is_closing():
+                        return protocol, True
+                    protocol.close()
             count = self.open.get(key, 0)
             if self.limit is None or count < self.limit:
                 self.open[key] = count + 1
+                dialed: asyncio.Future[None] | None = None
+                if kind != "h1":
+                    dialed = self.dialing[key] = self.loop.create_future()
                 try:
-                    protocol = await self._open(key, route, deadline, span)
+                    conn = await self._open(key, route, deadline, span)
                 except BaseException:
                     self._slot_freed(key)
                     raise
-                return protocol, False
+                finally:
+                    if dialed is not None:
+                        if self.dialing.get(key) is dialed:
+                            del self.dialing[key]
+                        dialed.set_result(None)
+                if isinstance(conn, H2Connection):
+                    self.kinds[key] = "h2"
+                    if conn.can_take:
+                        return conn, False
+                    if conn.closed:
+                        raise _lost_at_once(conn)
+                    continue  # the server's first SETTINGS allow no stream yet
+                self.kinds[key] = "h1"
+                return conn, False
             await self._wait_for_slot(key, deadline)
+
+    def _key_waiter(self, key: Key) -> asyncio.Future[None]:
+        """A future woken by the next change on `key` (a stream or connection ended, SETTINGS)."""
+        future: asyncio.Future[None] = self.loop.create_future()
+        self.waiters.setdefault(key, deque()).append(future)
+        return future
+
+    def _make(self, http2: bool) -> Connection:
+        if http2:
+            return H2Connection(
+                self.loop,
+                max_header_bytes=self.max_header_bytes,
+                ping_after=self.ping_after or 0.0,
+                ping_timeout=self.ping_timeout or 0.0,
+                idle_close_after=self.idle_connection_timeout or 0.0,
+                settings_timeout=self.connect_timeout or 0.0,
+            )
+        return ClientProtocol(self.loop, max_header_bytes=self.max_header_bytes)
 
     async def _open(
         self, key: Key, route: Route, deadline: Deadline, span: Any
-    ) -> ClientProtocol:
+    ) -> Connection:
         loop = self.loop
-        protocol = ClientProtocol(loop, max_header_bytes=self.max_header_bytes)
         if self.connect_timeout is not None:
             deadline.connect_at = loop.time() + self.connect_timeout
         try:
-            await waiting(deadline, dial(loop, route, protocol, span), idle=False)
+            conn: Connection = await waiting(
+                deadline, dial(loop, route, self._make, span), idle=False
+            )
         finally:
             deadline.connect_at = 0.0
-        protocol.pool_key = key
-        protocol.idle_close_after = self.idle_connection_timeout or 0.0
-        self.connections.watch(protocol, loop)
-        self.live.add(protocol)
-        protocol.on_lost = self._lost
-        if protocol.closed:  # lost between the handshake and here
-            protocol.on_lost = None
-            self._lost(protocol)
+        conn.pool_key = key
+        self.connections.watch(conn, loop)
+        self.live.add(conn)
+        if isinstance(conn, H2Connection):
+            self.h2.setdefault(key, []).append(conn)
+            conn.on_change = self._changed
+            conn.on_lost = self._lost_h2
+            if conn.closed:
+                conn.on_lost = None
+                self._lost_h2(conn)
+            elif self.closed:
+                conn.abort()
+            return conn
+        conn.idle_close_after = self.idle_connection_timeout or 0.0
+        conn.on_lost = self._lost
+        if conn.closed:  # lost between the handshake and here
+            conn.on_lost = None
+            self._lost(conn)
         elif self.closed:
-            protocol.close()
-        return protocol
+            conn.close()
+        return conn
 
     async def _wait_for_slot(self, key: Key, deadline: Deadline) -> None:
         future: asyncio.Future[None] = self.loop.create_future()
@@ -221,6 +330,17 @@ class LoopState:
                 future.set_result(None)
                 return
 
+    def _wake_all(self, key: Key) -> None:
+        queue = self.waiters.pop(key, None)
+        while queue:
+            future = queue.popleft()
+            if not future.done():
+                future.set_result(None)
+
+    def _changed(self, conn: H2Connection) -> None:
+        """An HTTP/2 connection changed (a stream ended, SETTINGS, GOAWAY): waiters look again."""
+        self._wake_all(conn.pool_key)
+
     def _slot_freed(self, key: Key) -> None:
         count = self.open.get(key, 0) - 1
         if count > 0:
@@ -239,6 +359,19 @@ class LoopState:
         protocol.pooled = True
         self.idle.setdefault(key, []).append(protocol)
         self._wake_one(key)
+
+    def _lost_h2(self, conn: H2Connection) -> None:
+        key = conn.pool_key
+        self.connections.unwatch(conn)
+        self.live.discard(conn)
+        conns = self.h2.get(key)
+        if conns is not None:
+            if conn in conns:
+                conns.remove(conn)
+            if not conns:
+                del self.h2[key]
+        self._slot_freed(key)
+        self._wake_all(key)
 
     def _lost(self, protocol: ClientProtocol) -> None:
         """A connection closed (either side): forget it, free its slot."""
@@ -266,18 +399,29 @@ class LoopState:
         loop_alive = not self.loop.is_closed()
         for deadline in list(self.deadlines):
             self.unwatch(deadline)
-        for protocol in list(self.live):
-            protocol.no_reuse()
-            protocol.pooled = False
-            protocol.on_lost = None
-            protocol.deadline = None
-            self.connections.unwatch(protocol)
+        for conn in list(self.live):
+            conn.on_lost = None
+            self.connections.unwatch(conn)
+            if isinstance(conn, H2Connection):
+                conn.on_change = None
+                if loop_alive:
+                    with suppress(Exception):
+                        conn.abort("The transport was closed while this request ran")
+                continue
+            conn.no_reuse()
+            conn.pooled = False
+            conn.deadline = None
             if loop_alive:
                 with suppress(Exception):
-                    protocol.close()
+                    conn.close()
         self.live.clear()
         self.idle.clear()
+        self.h2.clear()
         self.open.clear()
+        for future in self.dialing.values():
+            if not future.done() and loop_alive:
+                future.set_result(None)
+        self.dialing.clear()
         if self.closed:
             return
         self.closed = True
@@ -310,6 +454,35 @@ class LoopState:
         protocol.deadline = None
         protocol.close()
 
+    def expire_stream(self, stream: H2Stream, deadline: Deadline) -> None:
+        """The same for an HTTP/2 response: the stream is reset, the connection stays."""
+        self.unwatch(deadline)
+        stream.deadline = None
+        stream.reset()
+
     def counts(self) -> tuple[int, int]:
         """(open connections, idle connections), for `repr` (read from any thread)."""
-        return len(self.live), sum(len(s) for s in list(self.idle.values()))
+        idle = sum(len(s) for s in list(self.idle.values()))
+        idle += sum(
+            1 for conns in list(self.h2.values()) for c in conns if not c.active
+        )
+        return len(self.live), idle
+
+
+def _no_streams() -> Exception:
+    from stario.http.client.errors import ProtocolError
+
+    return ProtocolError(
+        "The server allows no stream on its HTTP/2 connection "
+        "(SETTINGS_MAX_CONCURRENT_STREAMS is 0)",
+        help_text="The server is refusing work; try again later, or use "
+        "Transport(http2=False).",
+    )
+
+
+def _lost_at_once(conn: H2Connection) -> Exception:
+    from stario.http.client.errors import ProtocolError
+
+    return ProtocolError(
+        f"The new HTTP/2 connection failed at once: {conn.failure or 'closed'}"
+    )

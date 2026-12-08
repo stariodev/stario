@@ -14,6 +14,19 @@ settings.load_profile(
 )
 
 
+# Test-only switch: STARIO_TEST_HTTP2=1 runs every TestClient and every
+# AppTransport over HTTP/2 (prior knowledge, in memory) unless a test passes
+# http2= itself.
+if os.environ.get("STARIO_TEST_HTTP2", "") not in {"", "0"}:
+    from stario.http.client.app import AppTransport
+    from stario.testing.client import TestClient
+
+    for _cls in (TestClient, AppTransport):
+        _defaults = _cls.__init__.__kwdefaults__
+        assert _defaults is not None
+        _defaults["http2"] = True
+
+
 if sys.platform == "win32":
     _SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGBREAK)
 else:

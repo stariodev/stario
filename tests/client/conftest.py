@@ -9,7 +9,7 @@ from tests.client.net import certs, no_leaks  # noqa: F401  (fixtures)
 
 
 def pytest_asyncio_loop_factories(config, item):
-    if item.module.__name__.endswith("test_net_uvloop"):
+    if item.module.__name__.endswith(("test_net_uvloop", "test_net_h2_uvloop")):
         import uvloop
 
         return {"uvloop": uvloop.Loop}

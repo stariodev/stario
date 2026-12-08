@@ -46,7 +46,7 @@ def test_a_public_https_host(url: str) -> None:
 
     status, version, _encoding, size = asyncio.run(job())
     assert status < 400
-    assert version == "HTTP/1.1"
+    assert version == "HTTP/2"  # stage 3; HTTP/1.1 with http2=False (below)
     assert size > 0
 
 
@@ -66,3 +66,53 @@ def test_a_bad_public_certificate_is_refused(url: str, reason: str) -> None:
 
     with pytest.raises(ConnectError, match=reason):
         asyncio.run(job())
+
+
+# -- HTTP/2 (stage 3) ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("url", HOSTS)
+def test_a_public_https_host_over_http2(url: str) -> None:
+    from stario.http.client import Transport
+
+    async def job() -> tuple[str, str, int]:
+        async with Client(timeout=20.0, follow_redirects=True) as api:
+            first = await api.get(url)
+            again = await api.get(url)
+            assert again.status_code == first.status_code
+            assert first.status_code < 400
+        transport = Transport(http2=False)
+        async with Client(
+            timeout=20.0, follow_redirects=True, transport=transport
+        ) as api:
+            forced = await api.get(url)
+            assert forced.status_code < 400
+        return first.http_version, forced.http_version, len(first.content)
+
+    version, forced, size = asyncio.run(job())
+    assert version == "HTTP/2"
+    assert forced == "HTTP/1.1"
+    assert size > 0
+
+
+def test_many_concurrent_requests_to_one_host_share_one_connection() -> None:
+    from stario.http.client import Transport
+
+    async def job() -> tuple[list[int], tuple[int, int, int], set[str]]:
+        transport = Transport()
+        async with Client(
+            base_url="https://www.google.com", timeout=30.0, transport=transport
+        ) as api:
+            rs = await asyncio.gather(
+                *(api.get("/robots.txt", params={"n": str(i)}) for i in range(50))
+            )
+            return (
+                [r.status_code for r in rs],
+                transport.stats(),
+                {r.http_version for r in rs},
+            )
+
+    statuses, (loops, connections, _idle), versions = asyncio.run(job())
+    assert set(statuses) == {200}
+    assert versions == {"HTTP/2"}
+    assert (loops, connections) == (1, 1)

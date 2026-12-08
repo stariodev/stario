@@ -58,8 +58,15 @@ class _TestTransport(AppTransport):
         compression: CompressionConfig,
         requests: RequestPolicy,
         connections: Connections,
+        http2: bool = False,
     ) -> None:
-        super().__init__(app, compression=compression, requests=requests, tracer=tracer)
+        super().__init__(
+            app,
+            compression=compression,
+            requests=requests,
+            tracer=tracer,
+            http2=http2,
+        )
         self.connections = connections
         self._test_tracer = tracer
 
@@ -185,7 +192,7 @@ class TestClient:
     Pass a wired `App` or the bootstrap async generator your program uses in
     production. Enter `async with TestClient(...)` first; `app` is then the
     live application. It is a `stario.Client` on `AppTransport`: every
-    request is written as HTTP/1.1 by the client's writer and fed to the same
+    request is written as HTTP/1.1 (HTTP/2 with `http2=True`) by the client and fed to the same
     `HttpProtocol` that `serve()` runs, on an in-memory connection, and the
     response is read by the client's parser. Routing, 308 / 400 target
     answers, framing, compression, and the request span all come from
@@ -235,6 +242,7 @@ class TestClient:
         requests: RequestPolicy | None = None,
         request_timeout: float | None = 30.0,
         shutdown_timeout: float | None = DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
+        http2: bool = False,
     ) -> None:
         """Wire the client.
 
@@ -257,6 +265,8 @@ class TestClient:
           `STARIO_GRACEFUL_SHUTDOWN_TIMEOUT`, 5 s). Past it, pending tasks are
           cancelled. `None` waits forever — a job that ignores
           `app.shutting_down` then hangs the exit.
+        - `http2`: speak HTTP/2 (prior knowledge, in memory) so the app's
+          HTTP/2 path runs; default HTTP/1.1.
         """
         if isinstance(app_or_bootstrap, App):
             self._app = app_or_bootstrap
@@ -283,6 +293,7 @@ class TestClient:
         )
         self.requests = requests if requests is not None else RequestPolicy()
         self.request_timeout = request_timeout
+        self.http2 = http2
         self._shutdown_timeout = shutdown_timeout
         # One registry for every connection this client opens. Timeouts are
         # off on these protocols, so it never ticks; it holds the Date line.
@@ -321,6 +332,7 @@ class TestClient:
                     compression=self.compression,
                     requests=self.requests,
                     connections=self._connections,
+                    http2=self.http2,
                 ),
             )
             self._entered = True

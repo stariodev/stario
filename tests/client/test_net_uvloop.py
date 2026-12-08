@@ -32,7 +32,7 @@ from tests.client.test_net import (  # noqa: F401  (collected here again)
     test_the_per_host_limit_holds_and_requests_wait,
 )
 from tests.client.test_net_tls import (  # noqa: F401
-    test_a_certificate_from_the_trusted_ca_works_and_http11_is_used,
+    test_a_certificate_from_the_trusted_ca_works_and_h2_is_used,
     test_a_trailing_dot_is_dropped_for_sni_and_verification,
     test_an_untrusted_certificate_is_refused,
     test_sni_is_sent_and_the_host_name_is_checked,

@@ -38,6 +38,20 @@ cdef extern from "nghttp2/nghttp2.h":
         NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE
         NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE
         NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES
+        NGHTTP2_SETTINGS_MAX_FRAME_SIZE
+        NGHTTP2_RST_STREAM
+        NGHTTP2_SETTINGS
+        NGHTTP2_PUSH_PROMISE
+        NGHTTP2_GOAWAY
+        NGHTTP2_WINDOW_UPDATE
+        NGHTTP2_CONTINUATION
+        NGHTTP2_REFUSED_STREAM
+        NGHTTP2_FLOW_CONTROL_ERROR
+        NGHTTP2_HCAT_REQUEST
+        NGHTTP2_HCAT_RESPONSE
+        NGHTTP2_HCAT_PUSH_RESPONSE
+        NGHTTP2_HCAT_HEADERS
+        NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE
 
     ctypedef struct nghttp2_option:
         pass
@@ -74,10 +88,28 @@ cdef extern from "nghttp2/nghttp2.h":
         nghttp2_frame_hd hd
         size_t padlen
 
+    ctypedef struct nghttp2_rst_stream:
+        nghttp2_frame_hd hd
+        uint32_t error_code
+
+    ctypedef struct nghttp2_push_promise:
+        nghttp2_frame_hd hd
+        int32_t promised_stream_id
+
+    ctypedef struct nghttp2_goaway:
+        nghttp2_frame_hd hd
+        int32_t last_stream_id
+        uint32_t error_code
+        uint8_t* opaque_data
+        size_t opaque_data_len
+
     ctypedef union nghttp2_frame:
         nghttp2_frame_hd hd
         nghttp2_headers headers
         nghttp2_data data
+        nghttp2_rst_stream rst_stream
+        nghttp2_push_promise push_promise
+        nghttp2_goaway goaway
 
     ctypedef union nghttp2_data_source:
         int fd
@@ -145,6 +177,20 @@ cdef extern from "nghttp2/nghttp2.h":
         void* user_data,
     )
 
+    ctypedef int (*nghttp2_on_frame_not_send_callback)(
+        nghttp2_session* session,
+        const nghttp2_frame* frame,
+        int lib_error_code,
+        void* user_data,
+    )
+    ctypedef int (*nghttp2_error_callback2)(
+        nghttp2_session* session,
+        int lib_error_code,
+        const char* msg,
+        size_t len,
+        void* user_data,
+    )
+
     int nghttp2_session_callbacks_new(nghttp2_session_callbacks** callbacks_ptr)
     void nghttp2_session_callbacks_del(nghttp2_session_callbacks* callbacks)
     void nghttp2_session_callbacks_set_on_begin_headers_callback(
@@ -176,6 +222,15 @@ cdef extern from "nghttp2/nghttp2.h":
         nghttp2_send_data_callback send_data_callback,
     )
 
+    void nghttp2_session_callbacks_set_on_frame_not_send_callback(
+        nghttp2_session_callbacks* cbs,
+        nghttp2_on_frame_not_send_callback on_frame_not_send_callback,
+    )
+    void nghttp2_session_callbacks_set_error_callback2(
+        nghttp2_session_callbacks* cbs,
+        nghttp2_error_callback2 error_callback2,
+    )
+
     int nghttp2_option_new(nghttp2_option** option_ptr)
     void nghttp2_option_del(nghttp2_option* option)
     void nghttp2_option_set_no_auto_window_update(nghttp2_option* option, int val)
@@ -186,6 +241,30 @@ cdef extern from "nghttp2/nghttp2.h":
         uint64_t burst,
         uint64_t rate,
     )
+
+    void nghttp2_option_set_max_outbound_ack(nghttp2_option* option, size_t val)
+    void nghttp2_option_set_max_settings(nghttp2_option* option, size_t val)
+
+    int nghttp2_session_client_new2(
+        nghttp2_session** session_ptr,
+        const nghttp2_session_callbacks* callbacks,
+        void* user_data,
+        const nghttp2_option* option,
+    )
+    int32_t nghttp2_submit_request(
+        nghttp2_session* session,
+        const void* pri_spec,
+        const nghttp2_nv* nva,
+        size_t nvlen,
+        const nghttp2_data_provider* data_prd,
+        void* stream_user_data,
+    )
+    int nghttp2_session_consume_connection(nghttp2_session* session, size_t size)
+    int nghttp2_session_consume_stream(
+        nghttp2_session* session, int32_t stream_id, size_t size
+    )
+    uint32_t nghttp2_session_get_remote_settings(nghttp2_session* session, int id)
+    int nghttp2_session_check_request_allowed(nghttp2_session* session)
 
     int nghttp2_session_server_new2(
         nghttp2_session** session_ptr,

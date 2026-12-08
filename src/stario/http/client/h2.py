@@ -1,0 +1,158 @@
+"""One HTTP/2 exchange over an `H2Connection`, on any transport.
+
+`start_h2_request` opens the stream (headers, and a bytes body),
+`send_h2_body` streams an async body with backpressure, and `H2Body` reads
+the response under the request's deadlines. The network transport and
+`AppTransport` share all of it; they differ in how they wait and in what
+`finish` and `close` do besides ending the stream.
+
+Ending a response early (`close`, a deadline, cancellation, the finalizer)
+resets its stream with `CANCEL`; the connection stays in use.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterable
+
+from stario.http.client.errors import ProtocolError
+from stario.http.client.h1 import Within, _within, wire_target
+from stario.http.client.models import Request
+from stario.http.headers import Headers
+from stario_cython.client import H2Connection, H2Stream
+
+# Methods whose empty body is still announced with `content-length: 0`.
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "QUERY"})
+
+
+def start_h2_request(
+    conn: H2Connection, request: Request, *, host: str | None = None
+) -> tuple[H2Stream, AsyncIterable[bytes] | None]:
+    """Open a stream for `request`; return it and an async body still to send.
+
+    `host` replaces the URL's authority in `:authority`; only `TestClient`
+    passes one (a test's own `host` header).
+    """
+    target, authority = wire_target(request.url)
+    scheme = request.url.partition(":")[0].encode("ascii")
+    content = request.content
+    stream_body: AsyncIterable[bytes] | None = None
+    body: bytes | None
+    if content is None:
+        body = b"" if request.method in _BODY_METHODS else None
+    elif isinstance(content, bytes):
+        body = content
+    else:
+        body, stream_body = None, content
+    headers = request.headers
+    if not isinstance(headers, Headers):
+        raise TypeError("Request.headers must be a stario Headers object.")
+    if host is not None:
+        authority = host.strip().encode("latin-1")
+        headers = Headers()
+        for name, value in request.headers.unsafe_items():
+            if name != b"host":
+                headers.unsafe_add(name, value)
+    stream = conn.submit(
+        request.method.encode("latin-1"),
+        scheme,
+        authority,
+        target,
+        headers,
+        body,
+        stream_body is not None,
+        host is not None,
+    )
+    return stream, stream_body
+
+
+async def send_h2_body(
+    stream: H2Stream,
+    body: AsyncIterable[bytes],
+    deadline: float | None,
+    idle: float | None,
+    within: Within = _within,
+) -> None:
+    """Send an async body as DATA frames, waiting while too much is unsent.
+
+    Stops early when the stream failed or closed (the server answered or
+    reset it before the body ended).
+    """
+    iterator = aiter(body)
+    while True:
+        try:
+            piece = await within(anext(iterator), deadline, idle)
+        except StopAsyncIteration:
+            break
+        if not isinstance(piece, (bytes, bytearray, memoryview)):
+            raise TypeError(
+                f"An async request body must yield bytes, not {type(piece).__name__}."
+            )
+        if stream.closed or stream.failure is not None or stream.reset_sent:
+            return
+        stream.send(bytes(piece))
+        while (drain := stream.drain_waiter()) is not None:
+            await within(asyncio.shield(drain), deadline, idle)
+    stream.end_body()
+
+
+async def _wait_progress(
+    stream: H2Stream, deadline: float | None, idle: float | None
+) -> None:
+    await _within(stream.wait(), deadline, idle)
+
+
+class H2Body:
+    """The response side of one HTTP/2 exchange: head, then body chunks."""
+
+    __slots__ = ("stream",)
+
+    def __init__(self, stream: H2Stream) -> None:
+        self.stream = stream
+
+    async def _wait(self, deadline: float | None, idle: float | None) -> None:
+        await _wait_progress(self.stream, deadline, idle)
+
+    def _check(self) -> None:
+        failure = self.stream.failure
+        if failure is not None:
+            raise ProtocolError(failure)
+
+    async def head(self, deadline: float | None, idle: float | None) -> None:
+        """Wait for the final response head."""
+        stream = self.stream
+        while not stream.head_ready:
+            self._check()
+            if stream.closed:
+                raise ProtocolError(
+                    "The stream closed before the response head arrived"
+                )
+            await self._wait(deadline, idle)
+
+    async def next_chunk(
+        self, deadline: float | None, idle: float | None
+    ) -> bytes | None:
+        stream = self.stream
+        while True:
+            chunk = stream.read()
+            if chunk is not None:
+                return chunk
+            if stream.done:
+                return None
+            self._check()
+            if stream.closed:
+                raise ProtocolError(
+                    "The stream closed in the middle of the response body"
+                )
+            await self._wait(deadline, idle)
+
+    def _end(self) -> None:
+        """No more of this exchange is wanted: free the stream if it is still open."""
+        if not self.stream.closed:
+            self.stream.reset()
+
+    async def finish(self, deadline: float | None) -> None:
+        self._end()
+
+    async def close(self, deadline: float | None, failed: bool = False) -> None:
+        self._end()

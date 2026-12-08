@@ -13,6 +13,10 @@ async with Client(base_url="https://api.vendor.com", transport=AppTransport(fake
 Bytes written on one end reach the other end's protocol at once; nothing
 leaves the process, so the client treats this channel as secure (as browsers
 treat `localhost`). There is no backpressure between the ends.
+
+`AppTransport(app, http2=True)` speaks HTTP/2 with prior knowledge on each
+connection instead, so the app's HTTP/2 path (nghttp2's server session,
+stream dispatch, flow control) runs.
 """
 
 from __future__ import annotations
@@ -23,11 +27,12 @@ from typing import Any
 
 from stario.http.client.errors import ClientError
 from stario.http.client.h1 import H1Body, send_chunks, start_request
+from stario.http.client.h2 import H2Body, send_h2_body, start_h2_request
 from stario.http.client.models import Request, Response
 from stario.http.compression import CompressionConfig
 from stario.http.config import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, RequestPolicy
 from stario.telemetry.noop import NoOpTracer
-from stario_cython.client import ClientProtocol
+from stario_cython.client import ClientProtocol, H2Connection
 from stario_cython.protocol import Connections, HttpProtocol
 
 
@@ -100,24 +105,27 @@ class _End(asyncio.Transport):
         return None
 
 
-class AppBody(H1Body):
+class AppBody:
     """The response of one in-memory exchange, and the handler task it started.
 
     `finish` (the body was read to the end) waits for the handler, then hangs
     up; `close` hangs up first, then waits. Either way a handler still
     running at the deadline is cancelled, so no handler outlives its request.
+    The reading itself comes from `H1Body` or `H2Body` (`AppH1Body`,
+    `AppH2Body`).
     """
 
-    __slots__ = ("span_id", "task", "transport")
+    transport: _End
+    task: asyncio.Task[Any] | None
+    span_id: Any
 
-    def __init__(self, protocol: ClientProtocol, transport: _End) -> None:
-        super().__init__(protocol)
+    def _init_app(self, transport: _End) -> None:
         self.transport = transport
         # The handler task (None when the protocol answered without a
         # handler, e.g. a 308 or 400 target).
-        self.task: asyncio.Task[Any] | None = None
+        self.task = None
         # The server's request span; set by `TestClient`, which has the tracer.
-        self.span_id: Any = None
+        self.span_id = None
 
     @property
     def disconnected(self) -> bool:
@@ -186,15 +194,32 @@ class AppBody(H1Body):
             task.exception()  # retrieved, so asyncio does not log it as lost
 
 
+class AppH1Body(AppBody, H1Body):
+    """An in-memory HTTP/1.1 exchange."""
+
+    def __init__(self, protocol: ClientProtocol, transport: _End) -> None:
+        H1Body.__init__(self, protocol)
+        self._init_app(transport)
+
+
+class AppH2Body(AppBody, H2Body):
+    """An in-memory HTTP/2 exchange (one stream on its own connection)."""
+
+    def __init__(self, stream: Any, transport: _End) -> None:
+        H2Body.__init__(self, stream)
+        self._init_app(transport)
+
+
 class AppTransport:
-    """A transport whose other end is `app`, in memory, over HTTP/1.1.
+    """A transport whose other end is `app`, in memory, over HTTP/1.1 or HTTP/2.
 
     - `compression`: the server's compression policy (default `CompressionConfig()`).
     - `requests`: the server's request limits (default `RequestPolicy()`).
     - `tracer`: where the app's request spans go (default: nowhere).
+    - `http2`: speak HTTP/2 (prior knowledge) instead of HTTP/1.1.
 
-    Server-side timeouts are off, as in `TestClient`; the client's own
-    deadlines apply.
+    Every request gets its own connection. Server-side timeouts are off, as
+    in `TestClient`; the client's own deadlines apply.
     """
 
     def __init__(
@@ -204,8 +229,10 @@ class AppTransport:
         compression: CompressionConfig | None = None,
         requests: RequestPolicy | None = None,
         tracer: Any = None,
+        http2: bool = False,
     ) -> None:
         self.app = app
+        self.http2 = http2
         self.compression = (
             compression if compression is not None else CompressionConfig()
         )
@@ -236,9 +263,8 @@ class AppTransport:
     def _after_send(self, body: AppBody) -> None:
         """Hook: runs right after the head (and a bytes body) reached the app."""
 
-    async def __call__(self, request: Request) -> Response:
-        loop = asyncio.get_running_loop()
-        server = HttpProtocol(
+    def _server(self, loop: asyncio.AbstractEventLoop) -> HttpProtocol:
+        return HttpProtocol(
             loop,
             self.app,
             self.tracer,
@@ -247,12 +273,18 @@ class AppTransport:
             timeout_cleanup="off",
             **self._policy(),
         )
+
+    async def __call__(self, request: Request) -> Response:
+        if self.http2:
+            return await self._call_h2(request)
+        loop = asyncio.get_running_loop()
+        server = self._server(loop)
         client = ClientProtocol(loop)
         pipe = _Pipe(loop, client, server)
         client_end = _End(pipe, server)
         server.connection_made(_End(pipe, client))
         client.connection_made(client_end)
-        body = AppBody(client, client_end)
+        body = AppH1Body(client, client_end)
         try:
             self._before_send()
             # The app parses synchronously: the request span and the handler
@@ -275,6 +307,45 @@ class AppTransport:
             headers,
             request=request,
             http_version=client.http_version or "HTTP/1.1",
+            body=body,
+        )
+
+    async def _call_h2(self, request: Request) -> Response:
+        loop = asyncio.get_running_loop()
+        server = self._server(loop)
+        conn = H2Connection(loop, max_header_bytes=1 << 20)
+        pipe = _Pipe(loop, conn, server)
+        client_end = _End(pipe, server)
+        server.connection_made(_End(pipe, conn))
+        # Sends the preface and SETTINGS; the server answers at once.
+        conn.connection_made(client_end)
+        body: AppH2Body | None = None
+        try:
+            self._before_send()
+            # The app parses synchronously: the request span and the handler
+            # task exist (or have already finished) when this returns.
+            stream, upload = start_h2_request(conn, request, host=self._host(request))
+            body = AppH2Body(stream, client_end)
+            body.task = server.last_task
+            self._after_send(body)
+            if upload is not None:
+                await send_h2_body(
+                    stream, upload, request.deadline, request.idle_timeout
+                )
+            await body.head(request.deadline, request.idle_timeout)
+        except BaseException:
+            if body is not None:
+                await body.close(request.deadline, failed=True)
+            else:
+                client_end.close()
+            raise
+        headers = stream.headers
+        assert headers is not None
+        return Response(
+            stream.status_code,
+            headers,
+            request=request,
+            http_version="HTTP/2",
             body=body,
         )
 

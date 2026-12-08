@@ -69,8 +69,8 @@ class HttpxLane(Lane):
     @classmethod
     def available(cls):
         try:
-            import httpx  # noqa: F401
             import h2  # noqa: F401
+            import httpx  # noqa: F401
         except ImportError as exc:
             return f"{exc}: run with --with 'httpx[http2]'"
         return None
@@ -226,14 +226,23 @@ class StarioLane(Lane):
             from stario import Transport
         except ImportError:
             from stario.client import Transport
+        from stario.http.client import tls_context as stario_tls_context
+
         cleartext = not base_url.startswith("https")
         # `async with Client(...)` is the documented form (design, section 3).
+        # A private CA starts from the client's own context (it carries the
+        # ALPN list; a bare ssl context offers none, which means HTTP/1.1).
         self._ctx = Client(
             base_url=base_url,
             headers=HEADERS,
             timeout=30.0,
             transport=Transport(
-                tls=tls_context(ca_file), http2=self.http2,
+                tls=(
+                    stario_tls_context(cafile=ca_file, http2=self.http2)
+                    if ca_file
+                    else None
+                ),
+                http2=self.http2,
                 cleartext_http2=self.http2 and cleartext,
             ),
         )

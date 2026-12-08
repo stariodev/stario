@@ -30,21 +30,26 @@ def version_app() -> App:
     return app
 
 
-async def test_a_certificate_from_the_trusted_ca_works_and_http11_is_used(
+async def test_a_certificate_from_the_trusted_ca_works_and_h2_is_used(
     certs: Certs,
 ) -> None:
-    # The server offers h2 first; the client offers only http/1.1 for now.
+    # Stage 3: both sides offer h2 first, so HTTP/2 is used (stage 2 offered
+    # only http/1.1); tls_context(http2=False) still gets HTTP/1.1.
     async with serve_app(version_app(), tls=certs.server_context()) as served:
-        transport = Transport(tls=certs.client_context())
-        async with Client(
-            base_url=f"https://127.0.0.1:{served.port}", transport=transport
-        ) as api:
-            r = await api.get("/")
-            assert r.text == "1.1"
-            assert r.http_version == "HTTP/1.1"
-            assert (await api.get("/")).text == "1.1"
-            assert served.accepted == 1  # reused over TLS too
-        await transport.aclose()
+        for context, version in (
+            (certs.client_context(), "2"),
+            (tls_context(cafile=certs.ca, http2=False), "1.1"),
+        ):
+            transport = Transport(tls=context, http2=version == "2")
+            async with Client(
+                base_url=f"https://127.0.0.1:{served.port}", transport=transport
+            ) as api:
+                r = await api.get("/")
+                assert r.text == version
+                assert r.http_version == ("HTTP/2" if version == "2" else "HTTP/1.1")
+                assert (await api.get("/")).text == version
+            await transport.aclose()
+        assert served.accepted == 2  # each reused over TLS too
         await settle(2)
 
 
@@ -142,8 +147,8 @@ def test_there_is_no_flag_that_turns_checking_off(value: Any) -> None:
 async def test_a_callers_context_is_used_as_given_and_never_changed(
     certs: Certs,
 ) -> None:
-    """A context offering h2 meets a server that prefers h2: the client refuses
-    to go on (it speaks HTTP/1.1 only), and the context still offers h2."""
+    """A context offering h2 meets a server that prefers h2: the client speaks
+    HTTP/2 (stage 3), refuses with http2=False, and the context still offers h2."""
     context = certs.client_context()
     context.set_alpn_protocols(["h2", "http/1.1"])
     async with serve_app(version_app(), tls=certs.server_context()) as served:
@@ -151,7 +156,13 @@ async def test_a_callers_context_is_used_as_given_and_never_changed(
         async with Client(
             base_url=f"https://127.0.0.1:{served.port}", transport=transport
         ) as api:
-            with pytest.raises(ConnectError, match="cannot speak yet"):
+            assert (await api.get("/")).text == "2"
+        await transport.aclose()
+        transport = Transport(tls=context, http2=False)
+        async with Client(
+            base_url=f"https://127.0.0.1:{served.port}", transport=transport
+        ) as api:
+            with pytest.raises(ConnectError, match="does not speak"):
                 await api.get("/")
         await transport.aclose()
         # A plain handshake with the same context still negotiates h2.

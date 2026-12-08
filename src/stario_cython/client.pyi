@@ -10,6 +10,8 @@ FIRED_IDLE: int
 FIRED_CONNECT: int
 FIRED_UNREAD: int
 
+def h2_error_name(code: int) -> str: ...
+
 class Deadline:
     """One request's deadlines, compared by the loop's tick."""
 
@@ -20,6 +22,7 @@ class Deadline:
     fired: int
     on_expire: Any
     idle_on: bool
+    unread_after: float
     def __init__(
         self,
         at: float = 0.0,
@@ -76,3 +79,87 @@ class ClientProtocol(asyncio.Protocol):
     @property
     def received(self) -> bool: ...
     def no_reuse(self) -> None: ...
+
+class H2Stream:
+    """One request on an `H2Connection`: its response, as `ClientProtocol` reads one."""
+
+    connection: H2Connection
+    stream_id: int
+    status_code: int
+    headers: Headers | None
+    failure: str | None
+    closed: bool
+    done: bool
+    retry: bool
+    received: bool
+    reset_sent: bool
+    buffered: int
+    error_code: int
+    send_pending: int
+    deadline: Deadline | None
+    @property
+    def http_version(self) -> str: ...
+    @property
+    def head_ready(self) -> bool: ...
+    def send(self, data: bytes) -> None: ...
+    def end_body(self) -> None: ...
+    def drain_waiter(self) -> asyncio.Future[None] | None: ...
+    def wait(self) -> asyncio.Future[None]: ...
+    def read(self) -> bytes | None: ...
+    def reset(self) -> None: ...
+
+class H2Connection(asyncio.Protocol):
+    """One HTTP/2 client connection: many `H2Stream` requests at once."""
+
+    transport: Any
+    closed: bool
+    failure: str | None
+    goaway: bool
+    goaway_last_id: int
+    goaway_code: int
+    goaway_debug: bytes
+    settings_received: bool
+    ping_after: float
+    ping_timeout: float
+    idle_close_after: float
+    settings_timeout: float
+    connect_failed: bool
+    buffered: int
+    streams_opened: int
+    pings_sent: int
+    pushes_refused: int
+    on_lost: Any
+    on_change: Any
+    pool_key: Any
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        max_header_bytes: int = ...,
+        ping_after: float = 0.0,
+        ping_timeout: float = 0.0,
+        idle_close_after: float = 0.0,
+        settings_timeout: float = 0.0,
+    ) -> None: ...
+    @property
+    def remote_max_streams(self) -> int: ...
+    @property
+    def active(self) -> int: ...
+    @property
+    def can_take(self) -> bool: ...
+    @property
+    def usable(self) -> bool: ...
+    def no_reuse(self) -> None: ...
+    def submit(
+        self,
+        method: bytes,
+        scheme: bytes,
+        authority: bytes,
+        path: bytes,
+        headers: Headers,
+        body: bytes | None = None,
+        streaming: bool = False,
+        authority_as_header: bool = False,
+    ) -> H2Stream: ...
+    def close(self) -> None: ...
+    def abort(self, why: str | None = None) -> None: ...

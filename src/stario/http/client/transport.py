@@ -6,11 +6,13 @@ status checks), and it raises only when there is no response. Client
 middleware turns a `Send` into a `Send`, as server middleware wraps a
 handler.
 
-`Transport` opens real connections: TCP and TLS over asyncio, HTTP/1.1 with
-a pool per event loop (one request per connection, no pipelining). Its
-state on a loop is stored on the loop object, one attribute per transport
-(design, section 7); every deadline is a field on the loop's `Connections`
-tick.
+`Transport` opens real connections: TCP and TLS over asyncio. Over TLS the
+server picks HTTP/2 or HTTP/1.1 by ALPN; `http://` is HTTP/1.1 unless
+`cleartext_http2=True`. HTTP/2 carries every request to an origin on one
+connection per event loop; HTTP/1.1 has a pool per event loop (one request
+per connection, no pipelining). Its state on a loop is stored on the loop
+object, one attribute per transport (design, section 7); every deadline is
+a field on the loop's `Connections` tick.
 """
 
 from __future__ import annotations
@@ -29,13 +31,21 @@ from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
-from stario.http.client.dial import Route
+from stario.http.client.dial import ALPN as BY_ALPN
+from stario.http.client.dial import H1_ONLY, PRIOR, Route
 from stario.http.client.errors import ConnectError, ProtocolError
 from stario.http.client.h1 import H1Body, send_chunks, start_request
+from stario.http.client.h2 import H2Body, send_h2_body, start_h2_request
 from stario.http.client.models import Request, Response
 from stario.http.client.pool import Key, LoopState, timeout_error, waiting
 from stario.http.client.proxy import ProxyRules
-from stario_cython.client import DEFAULT_MAX_HEADER_BYTES, ClientProtocol, Deadline
+from stario_cython.client import (
+    DEFAULT_MAX_HEADER_BYTES,
+    ClientProtocol,
+    Deadline,
+    H2Connection,
+    H2Stream,
+)
 
 type Send = Callable[[Request], Awaitable[Response]]
 type ClientMiddleware = Callable[[Send], Send]
@@ -56,8 +66,8 @@ _ids_lock = threading.Lock()
 # address, or an IPv6 address (with an optional zone).
 _HOST = re.compile(r"[A-Za-z0-9._-]+|[0-9A-Fa-f:.]+(%[A-Za-z0-9._~-]+)?")
 _CONTROL = re.compile(r"[\x00-\x20\x7f]")
-# The ALPN protocols this client can speak (HTTP/2 comes with stage 3).
-ALPN = ("http/1.1",)
+# The ALPN protocols this client speaks, in the order it prefers them.
+ALPN = ("h2", "http/1.1")
 # Waiting for other loops to close their connections at `aclose`.
 _CLOSE_WAIT = 5.0
 
@@ -67,17 +77,26 @@ def tls_context(
     cafile: str | os.PathLike[str] | None = None,
     capath: str | os.PathLike[str] | None = None,
     cadata: str | bytes | None = None,
+    http2: bool = True,
 ) -> ssl.SSLContext:
     """The client's TLS context: start here for a private CA or a client certificate.
 
     The system trust store (or `cafile` / `capath` / `cadata` instead), TLS
     1.2 or newer, certificates and host names checked, and the ALPN list
-    this client speaks. Add a client certificate with
-    `context.load_cert_chain(...)`, then pass it as `Transport(tls=context)`.
+    this client speaks (`h2`, then `http/1.1`; only `http/1.1` with
+    `http2=False`, for `Transport(http2=False)`). Add a client certificate
+    with `context.load_cert_chain(...)`, then pass it as
+    `Transport(tls=context)`.
     """
-    context = ssl.create_default_context(cafile=cafile, capath=capath, cadata=cadata)
+    return _context(
+        ALPN if http2 else ALPN[1:], cafile=cafile, capath=capath, cadata=cadata
+    )
+
+
+def _context(alpn: tuple[str, ...], **trust: Any) -> ssl.SSLContext:
+    context = ssl.create_default_context(**trust)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.set_alpn_protocols(list(ALPN))
+    context.set_alpn_protocols(list(alpn))
     return context
 
 
@@ -112,6 +131,67 @@ def _wire_url(url: str) -> str:
     from stario.http.client.client import absolute_url
 
     return absolute_url(url)
+
+
+class H2NetBody(H2Body):
+    """The response side of one HTTP/2 exchange on the network.
+
+    Ending it early resets the stream; the connection stays. A body
+    collected before it was finished or closed resets its stream (and takes
+    its deadline off the tick) and warns.
+    """
+
+    __slots__ = ("deadline", "ended", "state")
+
+    def __init__(self, stream: H2Stream, state: LoopState, deadline: Deadline) -> None:
+        super().__init__(stream)
+        self.state = state
+        self.deadline = deadline
+        self.ended = False
+
+    async def _wait(self, deadline: float | None, idle: float | None) -> None:
+        await waiting(self.deadline, self.stream.wait())
+
+    async def next_chunk(
+        self, deadline: float | None, idle: float | None
+    ) -> bytes | None:
+        if self.deadline.fired:
+            raise timeout_error(self.deadline, ended=True)
+        self.deadline.unread_after = 0.0  # someone reads: the caller's to finish
+        return await super().next_chunk(deadline, idle)
+
+    def _done(self) -> None:
+        self.ended = True
+        self.deadline.unread_after = 0.0
+        self.state.unwatch(self.deadline)
+        self.stream.deadline = None
+
+    def __del__(self) -> None:
+        if self.ended:
+            return
+        self.ended = True
+        warnings.warn(
+            "A response was collected before it was read to the end or closed; "
+            "its HTTP/2 stream was reset. Read it (`await response.body()`), use "
+            "`async with client.stream(...)`, or call `await response.aclose()`.",
+            ResourceWarning,
+            stacklevel=1,
+        )
+        state, stream, deadline = self.state, self.stream, self.deadline
+        loop = state.loop
+        if asyncio._get_running_loop() is loop:
+            state.expire_stream(stream, deadline)
+        elif not loop.is_closed():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(state.expire_stream, stream, deadline)
+
+    async def finish(self, deadline: float | None) -> None:
+        self._done()
+        self._end()
+
+    async def close(self, deadline: float | None, failed: bool = False) -> None:
+        self._done()
+        self._end()
 
 
 class NetBody(H1Body):
@@ -189,8 +269,13 @@ class Transport:
       `ssl.SSLContext` replaces it and is used exactly as given; one that
       allows less than TLS 1.2, or is made for servers, is refused. There is
       no flag that turns checking off: that takes a context that says so.
-    - `http2`, `cleartext_http2`: accepted; HTTP/2 is not built yet, so ALPN
-      offers only `http/1.1` and every response says `HTTP/1.1` (or 1.0).
+    - `http2`: True (default) offers `h2` then `http/1.1` by ALPN over TLS
+      and speaks what the server picks; False forces HTTP/1.1 (the default
+      context then offers only `http/1.1`). A caller's own context is never
+      changed: whatever its ALPN picks that this transport speaks is used,
+      and no ALPN at all means HTTP/1.1.
+    - `cleartext_http2`: `http://` origins use HTTP/2 with prior knowledge,
+      with no fallback (not through an HTTP proxy, which speaks HTTP/1.1).
     - `connect_timeout`: DNS, TCP and TLS (and a proxy's CONNECT) together.
     - `idle_connection_timeout`: an unused connection closes after this.
     - `max_connections_per_host`: none by default. When set, counted per
@@ -198,8 +283,11 @@ class Transport:
     - `proxy`: an `http://` proxy URL for every request; by default
       `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` (read once, here), unless
       `trust_env=False`.
-    - `max_header_bytes`: a larger response head fails.
-    - `ping_after`, `ping_timeout`: HTTP/2 only (not built yet).
+    - `max_header_bytes`: a larger response head fails (on HTTP/2, counted
+      as HPACK decodes it, 32 bytes per field on top).
+    - `ping_after`, `ping_timeout`: an HTTP/2 connection with open streams
+      that heard nothing for `ping_after` is pinged; no answer within
+      `ping_timeout` closes it and fails its streams. None turns pings off.
 
     Settings are frozen when the transport is built. One transport may be
     shared by several clients (`Client(transport=...)`, `client.derive`);
@@ -241,7 +329,7 @@ class Transport:
         if max_header_bytes < 1024:
             raise ValueError("max_header_bytes must be at least 1024.")
         # A caller's context is used exactly as given, never changed.
-        self.tls = tls if tls is not None else tls_context()
+        self.tls = tls if tls is not None else _context(ALPN if http2 else ALPN[1:])
         self.http2 = http2
         self.cleartext_http2 = cleartext_http2
         self.connect_timeout = connect_timeout
@@ -281,6 +369,8 @@ class Transport:
             idle_connection_timeout=self.idle_connection_timeout,
             max_header_bytes=self.max_header_bytes,
             forget=self._forget,
+            ping_after=self.ping_after,
+            ping_timeout=self.ping_timeout,
         )
         with self._states_lock:
             self._states[loop] = state
@@ -307,8 +397,14 @@ class Transport:
                     help_text="Fix HTTPS_PROXY / HTTP_PROXY, pass proxy=, or "
                     "trust_env=False to ignore the environment.",
                 ) from None
+            if not self.http2:
+                mode = H1_ONLY
+            elif scheme == "https":
+                mode = BY_ALPN
+            else:
+                mode = PRIOR if self.cleartext_http2 and proxy is None else H1_ONLY
             route = Route(
-                scheme, host, port, proxy, self.tls if scheme == "https" else None
+                scheme, host, port, proxy, self.tls if scheme == "https" else None, mode
             )
             state.routes[key] = route
         return route
@@ -386,6 +482,23 @@ class Transport:
             protocol, reused = await state.acquire(key, route, deadline, span)
             if reused and span is not None:
                 span.event("client.connection_reused")
+            if isinstance(protocol, H2Connection):
+                try:
+                    return await self._exchange_h2(
+                        state, protocol, request, deadline, span
+                    )
+                except _StreamFailed as exc:
+                    if (
+                        attempt == 1
+                        and replayable
+                        and not deadline.fired
+                        and (
+                            exc.unprocessed
+                            or (reused and retry_allowed and exc.nothing_received)
+                        )
+                    ):
+                        continue  # the server did not process it: once more
+                    raise ProtocolError(str(exc)) from None
             protocol.deadline = deadline
             body: NetBody | None = None
             try:
@@ -445,6 +558,70 @@ class Transport:
                 http_version=protocol.http_version or "HTTP/1.1",
                 body=body,
             )
+
+    async def _exchange_h2(
+        self,
+        state: LoopState,
+        conn: H2Connection,
+        request: Request,
+        deadline: Deadline,
+        span: Any,
+    ) -> Response:
+        stream: H2Stream | None = None
+        body: H2NetBody | None = None
+        try:
+            try:
+                stream, upload = start_h2_request(conn, request)
+            except RuntimeError as exc:  # closed under us: nothing was sent
+                raise _StreamFailed(str(exc), unprocessed=True) from None
+            stream.deadline = deadline
+            body = H2NetBody(stream, state, deadline)
+            if upload is not None:
+                await send_h2_body(
+                    stream, upload, None, None, lambda aw, _d, _i: waiting(deadline, aw)
+                )
+            await body.head(None, None)
+        except ProtocolError as exc:
+            if body is not None:
+                body.ended = True
+            if stream is None:
+                raise
+            stream.deadline = None
+            stream.reset()
+            if conn.connect_failed:
+                raise ConnectError(
+                    conn.failure or str(exc),
+                    help_text="Check that the server speaks HTTP/2 on this port "
+                    "(cleartext_http2=True needs prior knowledge).",
+                ) from None
+            raise _StreamFailed(
+                str(exc),
+                unprocessed=stream.retry,
+                nothing_received=not stream.received and conn.closed,
+            ) from None
+        except BaseException:
+            if body is not None:
+                body.ended = True
+            if stream is not None:
+                stream.deadline = None
+                stream.reset()
+            raise
+        if span is not None:
+            span.event("client.first_byte")
+        # From here nobody may be waiting: a deadline that passes resets the
+        # stream itself (a response nobody reads or closes), and so does
+        # idle_connection_timeout for a response nobody starts to read.
+        deadline.on_expire = partial(state.expire_stream, stream, deadline)
+        deadline.unread_after = self.idle_connection_timeout or 0.0
+        headers = stream.headers
+        assert headers is not None
+        return Response(
+            stream.status_code,
+            headers,
+            request=request,
+            http_version="HTTP/2",
+            body=body,
+        )
 
     # -- closing --------------------------------------------------------------
 
@@ -511,6 +688,17 @@ class Transport:
         loops, n_open, n_idle = self.stats()
         closed = " closed" if self._closed else ""
         return f"<Transport{closed} loops={loops} connections={n_open} idle={n_idle}>"
+
+
+class _StreamFailed(ProtocolError):
+    """An HTTP/2 exchange failed; whether it may be sent again."""
+
+    def __init__(
+        self, message: str, *, unprocessed: bool, nothing_received: bool = False
+    ) -> None:
+        super().__init__(message)
+        self.unprocessed = unprocessed
+        self.nothing_received = nothing_received
 
 
 def _closed_error() -> Exception:
