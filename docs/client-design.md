@@ -351,6 +351,42 @@ The client never picks a loop for the caller. There are three cases:
 A loop that ends closes its own connections: the client hooks the loop's
 shutdown, so `asyncio.run(job())` in a thread leaves no socket behind.
 
+### How a request finds its connections
+
+There are two lookups, one for each kind of path, and `App` already uses the
+same pair (`_task_local` for the task set, a locked dictionary for the
+per-loop shutdown future):
+
+```python
+class Transport:
+    def __init__(self, ...):
+        self._local = threading.local()   # hot path: the state of this thread's loop
+        self._states = {}                 # cold path: loop -> state, for close and repr
+        self._states_lock = threading.Lock()
+
+    def _state(self) -> LoopState:
+        loop = asyncio.get_running_loop()             # raises outside a coroutine
+        state = getattr(self._local, "state", None)
+        if state is None or state.loop is not loop:   # first call on this loop
+            state = self._open_state(loop)            # takes the lock once, hooks the loop's shutdown
+            self._local.state = state
+        return state
+```
+
+- **Every request** reads the thread-local slot: no lock, and no memory that
+  another thread writes. `LoopState` holds that loop's table of origins and
+  connections, its `Connections` tick, and what it learned about cleartext
+  origins.
+- **The first request on a loop** registers the state in the dictionary under
+  the lock. Only closing and `repr` read that dictionary.
+- **`state.loop is not loop`** covers a thread that runs a second loop after
+  the first has ended, as a test suite or repeated `asyncio.run` does.
+
+A connection never has to work out which loop it is on. It is created by that
+loop, keeps a reference to it as `HttpProtocol.loop` does, and can only be
+reached through that loop's state. A stream keeps the same reference and
+compares it with the running loop when it is read.
+
 ### Who owns what
 
 | State | Owner | Access |
