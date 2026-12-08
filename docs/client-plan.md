@@ -23,12 +23,18 @@ Stages are built by sub-agents, each in its own git worktree on a branch cut
 from `client-design`. The diff of a stage is reviewed and its gate is run
 again by someone other than its author before it is merged into the branch.
 
+Stario's own suite is not enough proof for `TestClient`. The first build of
+stage 1 passed all 2,231 Stario tests and still broke seven app suites: the
+apps assign to `client.cookies`, import `stario.testing.cookies`, send a
+`host` header and expect their cookies, and read one stream in several goes.
+Each of those now has a test in Stario too.
+
 ## Stages
 
 | # | Stage | What is built | Gate |
 | --- | --- | --- | --- |
 | 0 | Harness | `benchmarks/client/`: one local server (JSON, a 50 KB page, a server-sent stream; HTTP/1.1 and HTTP/2; with and without TLS) and client lanes for `httpx`, `aiohttp` and Stario. Speed, time to first byte, memory. | It runs and prints the `httpx` and `aiohttp` baseline on this machine. Done, 8 December. |
-| 1 | HTTP/1.1 in memory, and `TestClient` on it | `Client`, `Transport`, `Request`, `Response`, streams, middleware, redirects, cookies, errors. `stario_cython.client`: request writer and llhttp response parser. `AppTransport` (the in-memory pair). `TestClient` rebuilt on these; its own writer and reader deleted. | Stario's existing suite passes with no test changed. New tests for the HTTP/1.1 rows of section 3. Lint and types clean. `import stario` loads no more than before. |
+| 1 | HTTP/1.1 in memory, and `TestClient` on it | `Client`, `Transport`, `Request`, `Response`, streams, middleware, redirects, cookies, errors. `stario_cython.client`: request writer and llhttp response parser. `AppTransport` (the in-memory pair). `TestClient` rebuilt on these; its own writer and reader deleted. | Stario's existing suite passes with no test changed. The test suites of the apps in Mono pass against the branch with no app file changed (`uv run --with-editable <branch> pytest` in each app). New tests for the HTTP/1.1 rows of section 3. Lint and types clean. `import stario` loads no more than before. |
 | 2 | Real connections | TCP and TLS with ALPN, the HTTP/1.1 pool, every deadline on the loop's tick, proxies (`CONNECT`, environment), decoding, limits. | Client against a Stario server on loopback, with and without TLS. Malformed responses against the parser. An opt-in run against real hosts. |
 | 3 | HTTP/2 | nghttp2 client session, multiplexing, flow control, pings, `GOAWAY` and refused streams, `cleartext_http2`, `TestClient(http2=True)`. | The HTTP/2 rows of section 3. The existing suite also passes with `TestClient(http2=True)` wherever a test does not depend on HTTP/1.1 framing. |
 | 4 | Free threading | State on the loop, immortal types, both closing paths, the gated test module. | The gated module passes on 3.14t. N loops through one client do close to N times the work of one. A thread-sanitizer run is clean. |
