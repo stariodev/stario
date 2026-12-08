@@ -294,6 +294,63 @@ then called from handlers on every loop, at the same time, with no GIL. The
 rules below follow `docs/free-threading.md`: affinity is the invariant, and
 nothing loop-owned is ever shared.
 
+### The model
+
+**A `Client` is one object. Its connections belong to event loops: every
+running loop that calls it gets its own.**
+
+That one sentence is the whole model, and it is the one a developer needs:
+
+| How many | Of what | Per what |
+| --- | --- | --- |
+| One | `Client`: settings, default headers, middleware, the cookie jar if there is one | Per outside service, for the whole process |
+| One set | Connections, and so HTTP/2 multiplexing and the connection limit | Per event loop that has called the client |
+| One | Request, response, stream | Per call; it stays on the loop that made it |
+
+The unit is the event loop, not the thread. A Stario worker has one loop per
+thread, so there the two are the same. But a thread with no loop cannot await
+anything, and a thread that runs one loop after another has had two.
+
+With the default `STARIO_THREADS=1` there is one loop, so this reads as "one
+client, one HTTP/2 connection per host". The table only starts to matter with
+more worker loops.
+
+Why not the two other shapes:
+
+- **A client per loop, made by the developer.** Bootstrap runs once and the
+  page objects it builds are shared by every loop, so each handler would have
+  to look up "the client of my loop". That is this design with the lookup
+  moved into every app.
+- **One set of connections on one loop, with the other threads handing
+  requests over.** Simple to picture, but every request pays two thread hops
+  and all outside I/O runs on one core. It also breaks the server's rule that
+  work never moves between loops.
+
+The client makes the strange cases impossible or loud: connections are not
+objects a developer can hold or pass around; a stream read from another loop
+raises; settings cannot change after opening. `repr(client)` says how many
+loops and connections it has, for logs.
+
+### Calling from another thread
+
+The client never picks a loop for the caller. There are three cases:
+
+1. **A coroutine on any event loop** (a handler, `app.create_task`, a job
+   scheduler with its own loop in its own thread): `await api.get(...)`. It
+   uses that loop's connections, opening them on first use. Nothing to set up.
+2. **Blocking code in a thread** (`asyncio.to_thread`, a writer thread): it
+   has no loop, so it does not call the client. The rule is the one Stario
+   already has for database writes: do the network call in the coroutine,
+   before or after the thread part, and pass the data in or out. Threads
+   compute; loops do I/O.
+3. **Blocking code that must wait for a call**: hand it to a loop on purpose,
+   with the standard tool, and wait: `asyncio.run_coroutine_threadsafe(api.get(url), loop).result()`.
+   The request runs on that loop, on that loop's connections. The developer
+   chose the loop; the client did not guess.
+
+A loop that ends closes its own connections: the client hooks the loop's
+shutdown, so `asyncio.run(job())` in a thread leaves no socket behind.
+
 ### Who owns what
 
 | State | Owner | Access |
