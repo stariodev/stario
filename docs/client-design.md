@@ -2,7 +2,7 @@
 
 Status: design, December 2026. Nothing here is built. This note proposes the
 client's public surface and the change to `TestClient`, and keeps the reasons.
-Section 10 lists what is decided and what is still open.
+Section 11 lists what is decided and what is still open.
 
 ## 1. The idea
 
@@ -50,7 +50,7 @@ Checked against `go doc net/http` (Go 1.25) and `httpx` 0.28.1.
 | httpx | Method names and arguments: `get`, `post`, `stream`, `params`, `json`, `data`, `files`, `content`, `headers`, `cookies`, `base_url`, `follow_redirects`. | The same names. `TestClient` already uses them. |
 | httpx | `Timeout(5.0)` applies to each connect, read and write, not to the whole call. A slow drip never times out. | A total `timeout`, and a separate `idle_timeout` for gaps. |
 | httpx | `http2=False` unless an extra is installed. | HTTP/2 is the default and needs nothing installed. |
-| httpx | Sync and async clients, 20 exception classes, `Limits`, `mounts`, `event_hooks`, `auth` flows. | Async only, 5 errors, one limit, middleware in place of hooks and auth. |
+| httpx | Sync and async clients, more than 20 exception classes, `Limits`, `mounts`, `event_hooks`, `auth` flows. | Async only, 5 errors, one limit, middleware in place of hooks and auth. |
 
 ## 3. Public surface
 
@@ -69,7 +69,7 @@ async def bootstrap(app: App, span: Span):
   opens them only when a request needs one) and not a session (it keeps no
   state unless a cookie jar is given). Go and httpx use the same word.
 - **`Client` sits beside `App`** in the root import. It is exported lazily, so
-  `import stario` does not load it (section 7).
+  `import stario` does not load it (section 8).
 - **One per outside service,** opened in bootstrap and passed to the objects
   that use it, like a database. Never module state, and no global default
   client.
@@ -137,7 +137,7 @@ redirect leaves the host; a redirect from `https` to `http` is not followed;
 | `connect_timeout` | 10 s | DNS, TCP and TLS together. |
 | `idle_connection_timeout` | 90 s | An unused connection closes after this. Go's number. |
 | `ping_after`, `ping_timeout` | 15 s, 15 s | HTTP/2: a connection with open streams that hears nothing gets a ping; no answer closes it. |
-| `max_connections_per_host` | 8 | HTTP/1.1 opens up to this many. HTTP/2 opens one, and another only when the server's stream limit is reached. |
+| `max_connections_per_host` | 8 | Counted per worker loop (section 7). HTTP/1.1 opens up to this many. HTTP/2 opens one, and another only when the server's stream limit is reached. |
 | `proxy` | from the environment | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`. A URL sets it; `trust_env=False` ignores the environment. HTTP proxies with `CONNECT`; no SOCKS. |
 | `max_header_bytes` | 64 KiB | A response head larger than this is refused. |
 
@@ -217,9 +217,10 @@ setting.
   server answers the preface with an HTTP/1.1 error or closes; the transport
   then reconnects with HTTP/1.1 and remembers that for the origin. The
   preface is not a request, so nothing can run twice. The cost is one wasted
-  connection per HTTP/1.1-only origin per process. `http2=False` skips it.
+  connection per HTTP/1.1-only origin per worker loop. `http2=False` skips it.
 - **One connection, many requests.** Requests to one origin share one HTTP/2
-  connection. There is no pool to size and no handshake per parallel call.
+  connection per worker loop (section 7). There is no pool to size and no
+  handshake per parallel call.
 - **Dead connections are found.** Pings are on (section 3). A client that
   waits forever on a connection the network dropped is the known failure of
   HTTP/2 clients.
@@ -272,10 +273,8 @@ unchanged. Virtual time keeps working (section 6).
   ping, idle connection) are fields on the same `Connections` tick the server
   uses. No `TimerHandle` per request, and `VirtualTimeLoop` tests of client
   timeouts do not wait. (`docs/time-design.md`)
-- **One loop per thread.** A `Client` is built once in bootstrap and shared.
-  Its connections belong to the loop that opened them, so each worker loop has
-  its own, and nothing crosses threads on the request path.
-  (`docs/free-threading.md`)
+- **One loop per thread.** A `Client` is built once in bootstrap and shared
+  by every worker loop. Section 7 says what that takes.
 - **Cython.** A new extension, `stario_cython.client`: a client protocol on
   the existing `HttpConnection` base, llhttp in response mode, and an nghttp2
   client session with request submission and a data provider for request
@@ -287,7 +286,93 @@ unchanged. Virtual time keeps working (section 6).
   defines them. Reading Datastar events from them stays in `stario.datastar`
   and `stario.testing`.
 
-## 7. Memory budget
+## 7. Free threading
+
+With `STARIO_THREADS=N` on a free-threaded build, N event loops run in N
+threads and bootstrap runs once. So one `Client` is built on thread 0 and
+then called from handlers on every loop, at the same time, with no GIL. The
+rules below follow `docs/free-threading.md`: affinity is the invariant, and
+nothing loop-owned is ever shared.
+
+### Who owns what
+
+| State | Owner | Access |
+| --- | --- | --- |
+| Policy: base URL, default headers, timeouts, redirect rule, middleware chain | The `Client`, frozen when it opens | Read from any thread, no lock. Changing it after opening is refused; `derive()` makes a new client. |
+| Transport settings, proxy settings, the TLS context | The `Transport`, frozen when it opens | Read from any thread, no lock. The context is built once and never changed. |
+| Connections, their llhttp parser or nghttp2 session, the per-origin table, the cleartext protocol memory, the connection limit | **Each worker loop** | Only that loop's thread touches them. Found through a thread-local slot, as the exchange pool is: no lock and no dictionary shared between threads on the request path. |
+| Deadlines | That loop's `Connections` tick | As for the server: one clock per loop. |
+| A `Request`, and a `Response` being read | The task that made it | A finished `Response` is plain data and may cross threads. A stream may not: reading it from another loop raises. |
+| Cookie jar | The `Client`, shared by all loops | The only shared state that changes. Readers take the current snapshot with no lock; a response that sets a cookie builds a new snapshot and swaps it in under a `threading.Lock`, held for the swap only and never across an `await`. |
+| Closed flag | The `Client` | Set once. A request after it raises. |
+
+What follows from that table:
+
+- **A request never changes threads.** It is written, sent and read on the
+  loop of the handler that made it. There is no hop to a "client thread", so
+  outside calls scale with the worker loops, and no `Task` or `Future` is
+  ever touched from a second thread.
+- **"One connection per origin" means per loop.** With N worker loops a busy
+  origin has up to N HTTP/2 connections, and the cleartext probe of section 4
+  runs once per loop. A loop that never calls an origin opens nothing. One
+  connection shared by all loops would need a thread hop for every request
+  and would put all outside I/O on one core; it is not offered.
+- **Default headers are a snapshot.** `Headers` is not shared between
+  threads, so the client keeps its defaults as immutable pairs and builds a
+  fresh `Headers` for each request.
+
+### Closing
+
+Connections can only be closed by the loop that owns them, and bootstrap
+teardown runs on thread 0 after the workers have stopped. So there are two
+closers, both safe to run twice:
+
+- **The owning loop, at drain.** Client connections are registered with the
+  loop's `Connections` registry beside the server's. When a worker drains, it
+  closes its idle client connections at once and the busy ones when their
+  handlers finish or are cancelled. No worker loop stops with a client socket
+  open.
+- **`Client` exit.** It sets the closed flag, closes what the current loop
+  owns, and asks any other loop that is still running to close its share with
+  `call_soon_threadsafe`, swallowing the error from a loop that has already
+  closed. It waits for those with a deadline and holds no lock while waiting.
+
+### Cython rules for the new extension
+
+The same ones the server follows, checked before the module is marked
+`freethreading_compatible`:
+
+- No process-global free lists. Pooled client exchanges, parser structs and
+  buffers are per thread (`_Thread_local`, or one spare on the connection).
+- One-time setup (the llhttp settings for response mode) runs once under a
+  lock and is immutable afterwards.
+- Decoders come from the codec pools, which are already per thread.
+- The extension imports nothing that turns the GIL back on.
+
+### Rules for code on top
+
+- **Middleware runs on N loops at once.** State it shares (a token being
+  refreshed, a rate limit) needs a `threading.Lock` held only around the
+  change, never across an `await`. An `asyncio.Lock` or `asyncio.Semaphore`
+  belongs to one loop, so it limits per loop, not per process.
+- **A stream stays on its loop.** Hand the data on through `Relay`, which is
+  Stario's one way to wake another thread's handler.
+
+### Proof
+
+`TestClient` and the in-memory transport stay single-loop, and the suite does
+not need a free-threaded build. A gated module (skipped unless the GIL is
+really off) adds: N loops sharing one `Client` against a loopback server over
+HTTP/1.1 and HTTP/2; a shared cookie jar written from every loop; close from
+thread 0 while other loops are mid-request; thread-local pool recycling; and
+a run under the thread sanitizer.
+
+To verify before building: that one `ssl.SSLContext` may wrap connections
+from several threads at once on a free-threaded build. If not, each loop
+builds its own from the same settings, at the cost of loading the trust
+store N times.
+
+## 8. Memory budget
 
 Measured today on one machine: a bare interpreter is 19 MB, `import asyncio`
 brings it to 27 MB, and any Stario import brings it to 37 MB, because every
@@ -300,12 +385,14 @@ Budgets this design commits to, each guarded by a test:
 2. Importing the client alone stays within 3 MB of `import asyncio` (a
    proposed number; nothing has been measured for it yet).
 3. An idle HTTP/2 connection and an open stream each have a measured cost.
+   With N worker loops an origin can hold N connections, so this number is
+   multiplied by the loops that call out.
 
 Budget 2 needs the import graph untangled first: today the Cython modules
 pull in the whole package. That work also lowers the 10 MB every app pays,
 and is worth doing on its own.
 
-## 8. The benchmark
+## 9. The benchmark
 
 `httpx` is the bar, with `http2=True` and its `h2` extra, on the same run as
 Stario's client, added to `benchmarks/`:
@@ -314,13 +401,15 @@ Stario's client, added to `benchmarks/`:
   requests to one origin, over HTTP/1.1 and HTTP/2, with TLS;
 - time to first byte on a new connection and on a reused one;
 - a server-sent stream of 10,000 events;
-- memory: import, an idle connection, 100 open streams.
+- memory: import, an idle connection, 100 open streams;
+- the same lines with `STARIO_THREADS` at 1 and at the core count, on 3.14
+  and on 3.14t.
 
 The client ships when it is at least level with `httpx` on every line.
 `aiohttp` runs in the same table as the fastest HTTP/1.1 client in Python,
 for reference and not as a gate.
 
-## 9. Left out, and what sits on top
+## 10. Left out, and what sits on top
 
 Left out: HTTP/3, WebSockets, SOCKS proxies, a sync API, response caching,
 cookie persistence to disk, and a public-suffix list for the cookie jar. Each
@@ -336,7 +425,7 @@ deadline, events from a stream, cancellation, and a middleware for retries on
 The `stario-outside-api` skill in `stario-create` would move from `httpx` to
 this client and to fake apps in tests.
 
-## 10. Decisions
+## 11. Decisions
 
 Made by Adam, 8 December 2026:
 
@@ -346,6 +435,8 @@ Made by Adam, 8 December 2026:
 - Redirect following, a cookie jar and similar behaviour are options.
 - Async only.
 - `httpx` is the benchmark.
+- The client is safe under free threading, to the same standard as the
+  server.
 
 Still open:
 
@@ -359,4 +450,8 @@ Still open:
 4. **Proof before release.** Proposed: the existing suites unchanged; client
    against server over memory and loopback, HTTP/1.1 and HTTP/2, with and
    without TLS; malformed responses against the parser; an opt-in run against
-   real hosts; the memory budgets; the benchmark table.
+   real hosts; the gated free-threading module of section 7; the memory
+   budgets; the benchmark table.
+5. **A shared cookie jar.** Section 7 makes the jar the one shared, changing
+   object. The alternative is a jar per loop, which needs no lock but lets a
+   login on one loop be invisible on another; that looks wrong for a user.
