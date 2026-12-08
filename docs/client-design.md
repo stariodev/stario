@@ -353,48 +353,76 @@ shutdown, so `asyncio.run(job())` in a thread leaves no socket behind.
 
 ### How a request finds its connections
 
-There are two lookups, one for each kind of path, and `App` already uses the
-same pair (`_task_local` for the task set, a locked dictionary for the
-per-loop shutdown future):
+The state of a loop is stored **on the loop object itself**, one attribute
+per transport. A request asks for the running loop and reads that attribute:
 
 ```python
-class _PerThread(threading.local):
-    state: LoopState | None = None        # the default every thread starts with
-
-
 class Transport:
     def __init__(self, ...):
-        self._local = _PerThread()        # hot path: the state of this thread's loop
-        self._states = {}                 # cold path: loop -> state, for close and repr
+        self._slot = f"_stario_client_{next(_ids)}"   # this transport's attribute on every loop
+        self._states = {}                             # cold path: loop -> state, for close and repr
         self._states_lock = threading.Lock()
 
-    def _state(self) -> LoopState:
-        loop = asyncio.get_running_loop()             # raises outside a coroutine
-        state = self._local.state
-        if state is None or state.loop is not loop:   # first call on this loop
-            state = self._open_state(loop)            # takes the lock once, hooks the loop's shutdown
-            self._local.state = state
-        return state
+    def _state(self, _running=asyncio.get_running_loop) -> LoopState:
+        loop = _running()                             # raises outside a coroutine
+        try:
+            return getattr(loop, self._slot)
+        except AttributeError:
+            return self._open_state(loop)             # first call on this loop: takes the lock once
 ```
 
-An attribute set on a plain `threading.local()` exists only in the thread that
-set it; in any other thread, reading it raises `AttributeError`. A subclass
-with a class attribute gives every thread a default, so the read is a plain,
-typed attribute with no `getattr`.
+There is no thread-local, no lock and no dictionary shared between threads on
+the request path, and nothing to check: the state lives and dies with its
+loop, so a thread that runs a second loop simply finds no attribute on it.
+asyncio loops and uvloop loops both accept attributes (checked on uvloop
+0.23). A loop type that refuses them falls back to the dictionary, which is
+the third-fastest row below.
 
-- **Every request** reads the thread-local slot: no lock, and no memory that
-  another thread writes. `LoopState` holds that loop's table of origins and
-  connections, its `Connections` tick, and what it learned about cleartext
-  origins.
-- **The first request on a loop** registers the state in the dictionary under
-  the lock. Only closing and `repr` read that dictionary.
-- **`state.loop is not loop`** covers a thread that runs a second loop after
-  the first has ended, as a test suite or repeated `asyncio.run` does.
+This was chosen by measurement (`benchmarks/client/lookup.py`; Python 3.14
+on an Apple M-series machine; pure-Python stand-ins, so the order matters and
+the absolute numbers do not). Nanoseconds added to a method call on the
+client:
 
-A connection never has to work out which loop it is on. It is created by that
-loop, keeps a reference to it as `HttpProtocol.loop` does, and can only be
-reached through that loop's state. A stream keeps the same reference and
-compares it with the running loop when it is read.
+| Lookup | 3.14, one thread | 3.14t, one thread | 3.14t, 8 threads |
+| --- | ---: | ---: | ---: |
+| Attribute on the loop (chosen) | 13 | 14 | 31 |
+| Dictionary on the loop, keyed by client | 26 | 21 | 39 |
+| Shared dictionary keyed by loop | 29 | 23 | 45 |
+| `threading.local` | 34 | 39 | 558 |
+| `threading.local`, checked against the running loop | 57 | 60 | 618 |
+| Shared dictionary under a lock | 102 | 100 | 1552 |
+
+`threading.local` was this note's first choice and is the second-worst once
+threads run in parallel: on 3.14.0t it does not scale even when the object is
+immortal.
+
+### Two rules that matter more than the lookup
+
+The same benchmark shows that, without the GIL, which shared objects a call
+touches costs far more than how the state is found:
+
+| A call from 8 threads at once | ns |
+| --- | ---: |
+| A method call on a normal shared object | 1375 |
+| The same call when the object is immortal | 46 |
+| `asyncio.get_running_loop()` reached through the module name | 1185 |
+| The same function held as a direct reference | 68 |
+
+Every thread that calls a shared object writes its reference count, and all
+of them write the same cache line. `docs/free-threading.md` found the same for
+markup and fixed it with `stario_immortalize`. For the client:
+
+1. **A `Client`, its `Transport` and what they hold are made immortal** when
+   they open, on a free-threaded build whose server runs more than one loop.
+   At that moment only thread 0 has seen them. They are never freed
+   afterwards, which is right for an object opened in bootstrap. With one
+   loop, with the GIL, and in tests, nothing is made immortal.
+2. **The request path reaches nothing through a module name.** In Cython
+   that means C calls and module-level references that are immortal, as the
+   markup caches are.
+
+Without rule 1, every outside call costs about 1.4 µs more with 8 loops than
+with one, and the cost grows with the number of loops.
 
 ### Who owns what
 
@@ -402,7 +430,7 @@ compares it with the running loop when it is read.
 | --- | --- | --- |
 | Policy: base URL, default headers, timeouts, redirect rule, middleware chain | The `Client`, frozen when it opens | Read from any thread, no lock. Changing it after opening is refused; `derive()` makes a new client. |
 | Transport settings, proxy settings, the TLS context | The `Transport`, frozen when it opens | Read from any thread, no lock. The context is built once and never changed. |
-| Connections, their llhttp parser or nghttp2 session, the per-origin table, the cleartext protocol memory, the connection limit | **Each worker loop** | Only that loop's thread touches them. Found through a thread-local slot, as the exchange pool is: no lock and no dictionary shared between threads on the request path. |
+| Connections, their llhttp parser or nghttp2 session, the per-origin table, the cleartext protocol memory, the connection limit | **Each worker loop** | Only that loop's thread touches them. Stored on the loop object: no lock and no dictionary shared between threads on the request path. |
 | Deadlines | That loop's `Connections` tick | As for the server: one clock per loop. |
 | A `Request`, and a `Response` being read | The task that made it | A finished `Response` is plain data and may cross threads. A stream may not: reading it from another loop raises. |
 | Cookie jar | The `Client`, shared by all loops | The only shared state that changes. Readers take the current snapshot with no lock; a response that sets a cookie builds a new snapshot and swaps it in under a `threading.Lock`, held for the swap only and never across an `await`. |
@@ -450,6 +478,8 @@ The same ones the server follows, checked before the module is marked
   lock and is immutable afterwards.
 - Decoders come from the codec pools, which are already per thread.
 - The extension imports nothing that turns the GIL back on.
+- Shared objects on the request path are immortal, and the path reaches
+  nothing through a module name (the two rules above).
 
 ### Rules for code on top
 
@@ -466,8 +496,10 @@ The same ones the server follows, checked before the module is marked
 not need a free-threaded build. A gated module (skipped unless the GIL is
 really off) adds: N loops sharing one `Client` against a loopback server over
 HTTP/1.1 and HTTP/2; a shared cookie jar written from every loop; close from
-thread 0 while other loops are mid-request; thread-local pool recycling; and
-a run under the thread sanitizer.
+thread 0 while other loops are mid-request; thread-local pool recycling; a
+run under the thread sanitizer; and a scaling check like the one markup has:
+N loops calling out through one client must do close to N times the work of
+one.
 
 To verify before building: that one `ssl.SSLContext` may wrap connections
 from several threads at once on a free-threaded build. If not, each loop
