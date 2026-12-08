@@ -358,20 +358,29 @@ same pair (`_task_local` for the task set, a locked dictionary for the
 per-loop shutdown future):
 
 ```python
+class _PerThread(threading.local):
+    state: LoopState | None = None        # the default every thread starts with
+
+
 class Transport:
     def __init__(self, ...):
-        self._local = threading.local()   # hot path: the state of this thread's loop
+        self._local = _PerThread()        # hot path: the state of this thread's loop
         self._states = {}                 # cold path: loop -> state, for close and repr
         self._states_lock = threading.Lock()
 
     def _state(self) -> LoopState:
         loop = asyncio.get_running_loop()             # raises outside a coroutine
-        state = getattr(self._local, "state", None)
+        state = self._local.state
         if state is None or state.loop is not loop:   # first call on this loop
             state = self._open_state(loop)            # takes the lock once, hooks the loop's shutdown
             self._local.state = state
         return state
 ```
+
+An attribute set on a plain `threading.local()` exists only in the thread that
+set it; in any other thread, reading it raises `AttributeError`. A subclass
+with a class attribute gives every thread a default, so the read is a plain,
+typed attribute with no `getattr`.
 
 - **Every request** reads the thread-local slot: no lock, and no memory that
   another thread writes. `LoopState` holds that loop's table of origins and
