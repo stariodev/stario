@@ -88,6 +88,9 @@ response.json(), response.ok, response.raise_for_status()
 response.http_version, response.elapsed, response.url, response.history
 ```
 
+`cookies=` on one call sends those cookies with that request only: they are
+added to what the jar would send, and they are not stored.
+
 `request`, `get`, `query`, `head`, `post`, `put`, `patch`, `delete` and
 `options` take `params`, `headers`, `cookies`, `json`, `data`, `files`,
 `content`, `follow_redirects`, `timeout` and `span`. `content` also accepts an
@@ -115,7 +118,7 @@ connection closes. Cancelling the task does the same.
 | `idle_timeout` | none | The longest gap between bytes. For streams that run long but must not stall. |
 | `follow_redirects` | `False` | `True`, or a function `(next_request, history) -> bool`. |
 | `max_redirects` | 10 | Go's number. |
-| `cookies` | none | `True` for a jar in memory, or a `CookieJar`. The jar scopes cookies by domain, path, `Secure` and expiry. |
+| `cookies` | none | `True` for a jar in memory, or a `CookieJar`. The jar scopes cookies by domain, path, `Secure` and expiry, and every loop shares it. |
 | `max_response_bytes` | 10 MiB | For whole responses. Streams are not limited. |
 | `middleware` | none | See below. |
 | `transport` | a new `Transport()` | Pass one to share connections between clients. |
@@ -134,10 +137,11 @@ redirect leaves the host; a redirect from `https` to `http` is not followed;
 | --- | --- | --- |
 | `tls` | system trust store, TLS 1.2+ | `ssl.create_default_context()`. An `ssl.SSLContext` replaces it. There is no "do not verify" flag: turning verification off takes a context that says so. |
 | `http2` | `True` | `False` forces HTTP/1.1. See section 4. |
+| `cleartext_http2` | `False` | `True`: `http://` origins use HTTP/2 with prior knowledge. |
 | `connect_timeout` | 10 s | DNS, TCP and TLS together. |
 | `idle_connection_timeout` | 90 s | An unused connection closes after this. Go's number. |
 | `ping_after`, `ping_timeout` | 15 s, 15 s | HTTP/2: a connection with open streams that hears nothing gets a ping; no answer closes it. |
-| `max_connections_per_host` | 8 | Counted per worker loop (section 7). HTTP/1.1 opens up to this many. HTTP/2 opens one, and another only when the server's stream limit is reached. |
+| `max_connections_per_host` | none | No limit, as in Go. When set, it is counted per worker loop (section 7), and a request over the limit waits for a free connection. HTTP/2 opens one connection, and another only when the server's stream limit is reached. |
 | `proxy` | from the environment | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`. A URL sets it; `trust_env=False` ignores the environment. HTTP proxies with `CONNECT`; no SOCKS. |
 | `max_header_bytes` | 64 KiB | A response head larger than this is refused. |
 
@@ -203,24 +207,24 @@ connect, TLS, a reused connection and the first byte. Without it there is no
 span and no cost. The query string and headers are not recorded: they carry
 keys.
 
-## 4. HTTP/2
+## 4. HTTP/2 and HTTP/1.1
 
-The rule is to use the best protocol the other side supports, with no
-setting.
+The rule is Go's: HTTP/2 wherever it can be negotiated, HTTP/1.1 everywhere
+else, with no setting.
 
 - **`https://`**: TLS offers `h2`, then `http/1.1`, and the server picks. All
   five model vendors we probed pick `h2`.
-- **`http://`**: there is no negotiation without TLS. Go, httpx and curl all
-  stay on HTTP/1.1 here unless told otherwise. This design goes one step
-  further: the first connection to a cleartext origin opens with the HTTP/2
-  preface. A server that speaks HTTP/2 (Stario does) carries on. Any other
-  server answers the preface with an HTTP/1.1 error or closes; the transport
-  then reconnects with HTTP/1.1 and remembers that for the origin. The
-  preface is not a request, so nothing can run twice. The cost is one wasted
-  connection per HTTP/1.1-only origin per worker loop. `http2=False` skips it.
-- **One connection, many requests.** Requests to one origin share one HTTP/2
+- **`http://`**: HTTP/1.1, because there is no negotiation without TLS. Go,
+  httpx and curl do the same. `Transport(cleartext_http2=True)` makes
+  `http://` origins use HTTP/2 directly, for calls between apps that are
+  known to speak it; there is no fallback in that mode.
+- **HTTP/2: one connection, many requests.** Requests to one origin share one
   connection per worker loop (section 7). There is no pool to size and no
   handshake per parallel call.
+- **HTTP/1.1: a pool, one request per connection.** A request takes an idle
+  connection or opens a new one. Requests are never queued behind each other
+  on one connection (no pipelining). A finished connection goes back to the
+  pool and closes after `idle_connection_timeout`.
 - **Dead connections are found.** Pings are on (section 3). A client that
   waits forever on a connection the network dropped is the known failure of
   HTTP/2 clients.
@@ -412,11 +416,14 @@ Every thread that calls a shared object writes its reference count, and all
 of them write the same cache line. `docs/free-threading.md` found the same for
 markup and fixed it with `stario_immortalize`. For the client:
 
-1. **A `Client`, its `Transport` and what they hold are made immortal** when
-   they open, on a free-threaded build whose server runs more than one loop.
-   At that moment only thread 0 has seen them. They are never freed
-   afterwards, which is right for an object opened in bootstrap. With one
-   loop, with the GIL, and in tests, nothing is made immortal.
+1. **A `Client`, its `Transport` and what they hold are made immortal as
+   they are constructed**, on a free-threaded build whose server runs more
+   than one loop. It has to happen inside the constructor: CPython only lets
+   an object that nothing else references yet become immortal, and
+   `stario_immortalize` checks that. So these are Cython types that do it
+   in their own setup, as `Tag` does. They are never freed afterwards, which
+   is right for an object opened in bootstrap. With one loop, with the GIL,
+   and in tests, nothing is made immortal.
 2. **The request path reaches nothing through a module name.** In Cython
    that means C calls and module-level references that are immortal, as the
    markup caches are.
@@ -430,7 +437,7 @@ with one, and the cost grows with the number of loops.
 | --- | --- | --- |
 | Policy: base URL, default headers, timeouts, redirect rule, middleware chain | The `Client`, frozen when it opens | Read from any thread, no lock. Changing it after opening is refused; `derive()` makes a new client. |
 | Transport settings, proxy settings, the TLS context | The `Transport`, frozen when it opens | Read from any thread, no lock. The context is built once and never changed. |
-| Connections, their llhttp parser or nghttp2 session, the per-origin table, the cleartext protocol memory, the connection limit | **Each worker loop** | Only that loop's thread touches them. Stored on the loop object: no lock and no dictionary shared between threads on the request path. |
+| Connections, their llhttp parser or nghttp2 session, the per-origin table and pool, the connection limit | **Each worker loop** | Only that loop's thread touches them. Stored on the loop object: no lock and no dictionary shared between threads on the request path. |
 | Deadlines | That loop's `Connections` tick | As for the server: one clock per loop. |
 | A `Request`, and a `Response` being read | The task that made it | A finished `Response` is plain data and may cross threads. A stream may not: reading it from another loop raises. |
 | Cookie jar | The `Client`, shared by all loops | The only shared state that changes. Readers take the current snapshot with no lock; a response that sets a cookie builds a new snapshot and swaps it in under a `threading.Lock`, held for the swap only and never across an `await`. |
@@ -443,8 +450,8 @@ What follows from that table:
   outside calls scale with the worker loops, and no `Task` or `Future` is
   ever touched from a second thread.
 - **"One connection per origin" means per loop.** With N worker loops a busy
-  origin has up to N HTTP/2 connections, and the cleartext probe of section 4
-  runs once per loop. A loop that never calls an origin opens nothing. One
+  origin has up to N HTTP/2 connections, and each loop has its own HTTP/1.1
+  pool. A loop that never calls an origin opens nothing. One
   connection shared by all loops would need a thread hop for every request
   and would put all outside I/O on one core; it is not offered.
 - **Default headers are a snapshot.** `Headers` is not shared between
@@ -501,10 +508,11 @@ run under the thread sanitizer; and a scaling check like the one markup has:
 N loops calling out through one client must do close to N times the work of
 one.
 
-To verify before building: that one `ssl.SSLContext` may wrap connections
-from several threads at once on a free-threaded build. If not, each loop
-builds its own from the same settings, at the cost of loading the trust
-store N times.
+Checked on 3.14.0t with OpenSSL 3.5: one client `ssl.SSLContext` and one
+server context shared by 8 threads completed 3,200 parallel in-memory
+handshakes with ALPN and no error, and importing `ssl` left the GIL off. So
+the transport builds one context and every loop uses it. The gated module
+repeats this check.
 
 ## 8. Memory budget
 
@@ -564,28 +572,18 @@ this client and to fake apps in tests.
 Made by Adam, 8 December 2026:
 
 - `Client` sits beside `App`.
-- Defaults aim for the best protocol and performance; TLS is always obeyed.
+- HTTP/2 wherever it can be negotiated; `http://` stays on HTTP/1.1, as in
+  Go. HTTP/1.1 uses a pool with one request per connection.
+- TLS is always obeyed.
 - The interface follows httpx; the structure and the parameters follow Go.
-- Redirect following, a cookie jar and similar behaviour are options.
+- Redirect following and a cookie jar are options. The jar is shared by all
+  loops, and one request can carry its own cookies.
+- Proxies come from the environment by default, as in Go.
 - Async only.
 - `httpx` is the benchmark.
 - The client is safe under free threading, to the same standard as the
   server.
+- The client and the `TestClient` change ship in the next 5.x minor.
+- The aim is a small, thin library that is secure and fast by default.
 
-Still open:
-
-1. **Cleartext HTTP/2 by trying first** (section 4). It is the fastest
-   default and no mainstream client does it. The alternative is HTTP/1.1 for
-   `http://` unless `http2=True` is written.
-2. **Proxies from the environment by default.** Go and httpx do it. It means
-   a variable set on the host changes where an app's calls go.
-3. **Release.** An addition in a 5.x minor, with the `TestClient` change in
-   the same release or the one after.
-4. **Proof before release.** Proposed: the existing suites unchanged; client
-   against server over memory and loopback, HTTP/1.1 and HTTP/2, with and
-   without TLS; malformed responses against the parser; an opt-in run against
-   real hosts; the gated free-threading module of section 7; the memory
-   budgets; the benchmark table.
-5. **A shared cookie jar.** Section 7 makes the jar the one shared, changing
-   object. The alternative is a jar per loop, which needs no lock but lets a
-   login on one loop be invisible on another; that looks wrong for a user.
+The order of work and the proof are in `docs/client-plan.md`.
