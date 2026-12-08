@@ -269,6 +269,31 @@ else, with no setting.
   waits forever on a connection the network dropped is the known failure of
   HTTP/2 clients.
 - **Server push is refused.** `SETTINGS_ENABLE_PUSH` is 0.
+- **Memory has a bound.** Body bytes are acknowledged to the server, for the
+  stream and for the connection, only as the caller reads them. So an unread
+  stream holds at most its 1 MiB window, and one connection holds at most its
+  16 MiB window unread, however many streams it carries. A stalled stream
+  holds up the others only when the caller keeps more than 16 MiB unread on
+  that connection.
+- **A server that does not speak HTTP/2 is found.** Until the server's first
+  `SETTINGS` frame arrives, the connection is still being made, so
+  `connect_timeout` covers the wait. The first request is sent at once and
+  does not wait a round trip.
+- **Headers.** HTTP/2 forbids the connection-specific headers `connection`,
+  `keep-alive`, `proxy-connection`, `upgrade`, and `te` with any value but
+  `trailers`, so they are left out of the request. Thus `Connection: close`
+  does not force a new connection over HTTP/2. `host`, `content-length` and
+  `transfer-encoding` are refused, as over HTTP/1.1. `authorization` and
+  `proxy-authorization` go out as never-indexed literals, so they never enter
+  the header compression table.
+- **The server and a reset.** When a client resets a stream, Stario's server
+  cancels the handler at once. When an HTTP/1.1 connection drops, the handler
+  only sees `c.disconnected`. The cancel protects the server against the
+  rapid-reset attack: a reset stream no longer counts against the stream
+  limit, so handlers that kept running after a reset could pile up without
+  bound. A handler that uses `c.alive()` or `finally` behaves the same on both
+  protocols. A handler that polls `c.disconnected` loses the code after its
+  loop on a reset.
 
 ## 5. `TestClient` on the same client
 

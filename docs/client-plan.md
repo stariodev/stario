@@ -48,7 +48,7 @@ bodies through every coding.
 | 0 | Harness | `benchmarks/client/`: one local server (JSON, a 50 KB page, a server-sent stream; HTTP/1.1 and HTTP/2; with and without TLS) and client lanes for `httpx`, `aiohttp` and Stario. Speed, time to first byte, memory. | It runs and prints the `httpx` and `aiohttp` baseline on this machine. Done, 8 December. |
 | 1 | HTTP/1.1 in memory, and `TestClient` on it | `Client`, `Transport`, `Request`, `Response`, streams, middleware, redirects, cookies, errors. `stario_cython.client`: request writer and llhttp response parser. `AppTransport` (the in-memory pair). `TestClient` rebuilt on these; its own writer and reader deleted. | Stario's existing suite passes with no test changed. The test suites of the apps in Mono pass against the branch with no app file changed (`uv run --with-editable <branch> pytest` in each app). New tests for the HTTP/1.1 rows of section 3. Lint and types clean. `import stario` loads no more than before. Done, 8 December. |
 | 2 | Real connections | TCP and TLS with ALPN, the HTTP/1.1 pool, every deadline on the loop's tick, proxies (`CONNECT`, environment), decoding, limits. | Client against a Stario server on loopback, with and without TLS. Malformed responses against the parser. An opt-in run against real hosts. Done, 8 December. |
-| 3 | HTTP/2 | nghttp2 client session, multiplexing, flow control, pings, `GOAWAY` and refused streams, `cleartext_http2`, `TestClient(http2=True)`. | The HTTP/2 rows of section 3. The existing suite also passes with `TestClient(http2=True)` wherever a test does not depend on HTTP/1.1 framing. |
+| 3 | HTTP/2 | nghttp2 client session, multiplexing, flow control, pings, `GOAWAY` and refused streams, `cleartext_http2`, `TestClient(http2=True)`. | The HTTP/2 rows of section 3. The existing suite also passes with `TestClient(http2=True)` wherever a test does not depend on HTTP/1.1 framing. Done, 8 December. |
 | 4 | Free threading | State on the loop, immortal types, both closing paths, the gated test module. | The gated module passes on 3.14t. N loops through one client do close to N times the work of one. A thread-sanitizer run is clean. |
 | 5 | Imports and memory | Untangle the import graph so the client and the server load separately. | The three budgets of the design's section 8, each as a test. |
 | 6 | Speed | Tuning against the harness; client cases added to the PGO training run. | Faster than `httpx` on every line, at least level with `aiohttp` over HTTP/1.1, and no more memory than `httpx`. |
@@ -75,7 +75,18 @@ harness (`benchmarks/client/bench.py`):
 | One idle connection (MB) | 0.05 | 0.03 | 0.32 |
 | Each open stream (KB) | 60 | 356 | 360 |
 
-The request lines meet the speed gate already. Three lines do not meet a gate
+After stage 3, quick mode, over TLS:
+
+| Measure | httpx h2 | Stario h2 | Stario h1 |
+| --- | ---: | ---: | ---: |
+| Small JSON, one at a time (requests/s) | 1,547 | 14,908 | 12,940 |
+| Small JSON, 100 at a time (requests/s) | 1,815 | 30,590 | 22,418 |
+| 50 KB page, 100 at a time (requests/s) | 1,022 | 16,772 | 14,307 |
+| First byte, reused connection (ms) | 0.524 | 0.065 | 0.087 |
+| Server-sent events (events/s) | 721,923 | 220,884 | 365,609 |
+| Each open stream (KB) | 7 | 6 | 359 |
+
+Over HTTP/2 an open stream now costs less than with httpx. The request lines meet the speed gate already. Three lines do not meet a gate
 yet and belong to stages 5 and 6: server-sent events (Stario parses every
 event; the other two lanes only count lines, so the lanes are not yet doing
 equal work), the memory of an idle connection, and the memory of an open
