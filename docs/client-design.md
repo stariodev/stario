@@ -45,7 +45,7 @@ Checked against `go doc net/http` (Go 1.25) and `httpx` 0.28.1.
 | Go | A request is retried only on a connection that worked before, when it is idempotent (GET, HEAD, OPTIONS, TRACE, or it carries `Idempotency-Key`) and its body can be sent again. | The same rule, plus HTTP/2 streams the server says it did not process. |
 | Go | Proxies come from `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` by default. httpx does the same (`trust_env=True`). | The same, with `trust_env=False` to turn it off. |
 | Go | HTTP/2 over TLS by default. An HTTP/2 connection can die silently unless pings are configured, and they are off by default. | HTTP/2 over TLS by default, and pings on by default. |
-| Go | Compression is transparent, unless the caller set `Accept-Encoding`; then the caller gets the raw bytes. | The same rule, with zstd, Brotli and gzip. |
+| Go | Compression is transparent, unless the caller set `Accept-Encoding`; then the caller gets the raw bytes. | A body with a known `Content-Encoding` (zstd, Brotli, gzip) is always decoded, as httpx does: `TestClient` already promised that. The transport adds `Accept-Encoding` unless the caller set it. |
 | Go | `httptrace` reports DNS, connect, TLS, connection reuse and first byte. | The same moments, as events on the request's span. |
 | httpx | Method names and arguments: `get`, `post`, `stream`, `params`, `json`, `data`, `files`, `content`, `headers`, `cookies`, `base_url`, `follow_redirects`. | The same names. `TestClient` already uses them. |
 | httpx | `Timeout(5.0)` applies to each connect, read and write, not to the whole call. A slow drip never times out. | A total `timeout`, and a separate `idle_timeout` for gaps. |
@@ -89,7 +89,27 @@ response.http_version, response.elapsed, response.url, response.history
 ```
 
 `cookies=` on one call sends those cookies with that request only: they are
-added to what the jar would send, and they are not stored.
+added to what the jar would send, and they are not stored. A `cookie` header
+that the caller sets is sent too, with the others appended to it.
+
+### What a call may address
+
+A client with a `base_url` talks to that origin and to nothing else:
+
+- The argument of a call is a path, with an optional query, under the base
+  URL. It is joined as text. The result always has the scheme, host and port
+  of the base, and its path starts with the base path.
+- An argument with a scheme, a `//`, a backslash, or a `.` or `..` segment is
+  refused. So a value that an app puts into a path cannot move the request to
+  another host, where it would carry the client's keys. For another host, use
+  `derive(base_url=...)` or another client.
+- A client with no `base_url` takes absolute `http` or `https` URLs.
+- A query that the caller wrote is sent byte for byte. `params` are encoded
+  and appended to it.
+- A host name with a character that the two IDNA standards treat differently
+  (ß, ς, and the zero-width joiners) is refused; pass the `xn--` form. The
+  standard library only knows the older standard, and a silent difference
+  from what a browser would reach is not acceptable.
 
 `request`, `get`, `query`, `head`, `post`, `put`, `patch`, `delete` and
 `options` take `params`, `headers`, `cookies`, `json`, `data`, `files`,
@@ -127,9 +147,17 @@ connection closes. Cancelling the task does the same.
 the same transport: one set of connections, several views of it.
 
 Redirects, when on, follow these rules whatever the function says:
-`Authorization`, `Cookie` and `Proxy-Authorization` are dropped when the
-redirect leaves the host; a redirect from `https` to `http` is not followed;
-303 becomes a GET; 307 and 308 repeat the body only if it can be sent again.
+
+- When a redirect leaves the origin (another scheme, host or port), the
+  client's default headers and params are not sent at all. Of the headers the
+  caller passed on that call, `Authorization`, `Cookie` and
+  `Proxy-Authorization` are dropped.
+- A redirect from `https` to `http` is not followed.
+- 303 becomes a GET; 301 and 302 turn a POST into a GET; 307 and 308 repeat
+  the body only if it can be sent again.
+
+The jar never lets a response over `http` replace or remove a cookie that was
+set with `Secure`.
 
 ### Transport: connections
 

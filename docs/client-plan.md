@@ -53,7 +53,14 @@ sent; "fail" means `ProtocolError` and a closed connection.
 ### Requests
 
 - A URL must be `http` or `https` with a host. Userinfo in a URL is refused
-  (credentials belong in a header). Non-ASCII hosts are encoded with IDNA.
+  (credentials belong in a header). Non-ASCII hosts are encoded with IDNA; a
+  host that the two IDNA standards map differently is refused.
+- With a `base_url`, a call's argument is a path under it: a scheme, `//`, a
+  backslash or a dot segment is refused, and the request cannot leave the
+  base origin. A caller's query is sent byte for byte.
+- A multipart field name, file name or content type with a CR, an LF or a
+  control character is refused.
+- The exchange deadline and the idle timeout also cover sending the body.
 - A method, header name or header value with a control character, a CR or an
   LF is refused. So is a path or query with a raw space or control character.
 - `Host` (HTTP/1.1) and `:authority` (HTTP/2) come from the URL and cannot be
@@ -71,15 +78,22 @@ sent; "fail" means `ProtocolError` and a closed connection.
 - A response with both `Content-Length` and `Transfer-Encoding`, with two
   different `Content-Length` values, or with a malformed chunk size fails.
   These are the request-smuggling shapes, and the parser refuses each one.
-- A head larger than `max_header_bytes` fails. A whole body larger than
-  `max_response_bytes` raises `ResponseTooLarge`; the limit counts decoded
-  bytes, so a small compressed body cannot expand past it.
+- A head larger than `max_header_bytes` fails; every byte of the head counts,
+  the status line included. More than 10 interim (1xx) responses before the
+  final one fail. A chunk-size line longer than 16 KiB fails.
+- A whole body larger than `max_response_bytes` raises `ResponseTooLarge`.
+  The limit counts decoded bytes and bounds memory: decoding goes in steps,
+  so a small compressed body cannot expand past the limit before the check.
+  A stream is decoded piece by piece and never far ahead of its reader.
+- A status code below 100, a version other than HTTP/1.0 or HTTP/1.1, or a
+  `Transfer-Encoding` other than a single `chunked` fails.
 - `HEAD`, 204 and 304 have no body whatever the headers say. 1xx responses
   are skipped, except 101, which fails (no upgrade is asked for).
 - A body shorter than its `Content-Length`, or a connection closed mid-chunk,
   fails; it is never returned as a complete response.
 - Decoding handles zstd, Brotli and gzip, and a stream is decoded as it
-  arrives. An unknown `Content-Encoding` is returned as it is.
+  arrives. An unknown `Content-Encoding` is returned as it is. Concatenated
+  gzip members are all decoded; bytes after the end of any coding fail.
 - Trailers are read and dropped.
 
 ### Connections
@@ -100,15 +114,17 @@ sent; "fail" means `ProtocolError` and a closed connection.
 
 ### Redirects and cookies
 
-- Off by default. When on: at most `max_redirects`; `Authorization`, `Cookie`
-  and `Proxy-Authorization` are dropped when the host changes; `https` to
+- Off by default. When on: at most `max_redirects`; when the origin changes,
+  the client's default headers are not sent and `Authorization`, `Cookie`
+  and `Proxy-Authorization` are dropped from the caller's; `https` to
   `http` is not followed; 303 becomes a GET; 301 and 302 turn a POST into a
   GET; 307 and 308 repeat the body only if it can be sent again.
 - A `Location` with a scheme other than `http` or `https` is not followed.
 - The jar stores a cookie for the host that set it, or for a parent domain
   only when the response's host is inside that domain. It honours `Path`,
   `Secure`, `Max-Age` and `Expires`. A `Secure` cookie is never sent over
-  `http`. Cookies given on one request are sent with it and not stored.
+  `http`, and a response over `http` cannot replace or remove one. A
+  malformed attribute never raises. Cookies given on one request are sent with it and not stored.
 
 ### HTTP/2
 
