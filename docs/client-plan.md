@@ -47,7 +47,7 @@ bodies through every coding.
 | --- | --- | --- | --- |
 | 0 | Harness | `benchmarks/client/`: one local server (JSON, a 50 KB page, a server-sent stream; HTTP/1.1 and HTTP/2; with and without TLS) and client lanes for `httpx`, `aiohttp` and Stario. Speed, time to first byte, memory. | It runs and prints the `httpx` and `aiohttp` baseline on this machine. Done, 8 December. |
 | 1 | HTTP/1.1 in memory, and `TestClient` on it | `Client`, `Transport`, `Request`, `Response`, streams, middleware, redirects, cookies, errors. `stario_cython.client`: request writer and llhttp response parser. `AppTransport` (the in-memory pair). `TestClient` rebuilt on these; its own writer and reader deleted. | Stario's existing suite passes with no test changed. The test suites of the apps in Mono pass against the branch with no app file changed (`uv run --with-editable <branch> pytest` in each app). New tests for the HTTP/1.1 rows of section 3. Lint and types clean. `import stario` loads no more than before. Done, 8 December. |
-| 2 | Real connections | TCP and TLS with ALPN, the HTTP/1.1 pool, every deadline on the loop's tick, proxies (`CONNECT`, environment), decoding, limits. | Client against a Stario server on loopback, with and without TLS. Malformed responses against the parser. An opt-in run against real hosts. |
+| 2 | Real connections | TCP and TLS with ALPN, the HTTP/1.1 pool, every deadline on the loop's tick, proxies (`CONNECT`, environment), decoding, limits. | Client against a Stario server on loopback, with and without TLS. Malformed responses against the parser. An opt-in run against real hosts. Done, 8 December. |
 | 3 | HTTP/2 | nghttp2 client session, multiplexing, flow control, pings, `GOAWAY` and refused streams, `cleartext_http2`, `TestClient(http2=True)`. | The HTTP/2 rows of section 3. The existing suite also passes with `TestClient(http2=True)` wherever a test does not depend on HTTP/1.1 framing. |
 | 4 | Free threading | State on the loop, immortal types, both closing paths, the gated test module. | The gated module passes on 3.14t. N loops through one client do close to N times the work of one. A thread-sanitizer run is clean. |
 | 5 | Imports and memory | Untangle the import graph so the client and the server load separately. | The three budgets of the design's section 8, each as a test. |
@@ -56,6 +56,31 @@ bodies through every coding.
 
 Stage 0 runs beside stage 1. Stages 1 to 4 are in order. Stage 5 can start
 once stage 1 is merged.
+
+## Numbers so far
+
+After stage 2, on an Apple M1, over TLS and HTTP/1.1, quick mode of the
+harness (`benchmarks/client/bench.py`):
+
+| Measure | httpx | aiohttp | Stario |
+| --- | ---: | ---: | ---: |
+| Small JSON, one at a time (requests/s) | 1,550 | 12,205 | 14,224 |
+| Small JSON, 100 at a time (requests/s) | 537 | 20,399 | 25,383 |
+| 50 KB page, one at a time (requests/s) | 844 | 8,211 | 9,584 |
+| 50 KB page, 100 at a time (requests/s) | 500 | 13,592 | 15,237 |
+| First byte, new connection (ms) | 2.57 | 1.84 | 1.66 |
+| First byte, reused connection (ms) | 0.482 | 0.086 | 0.074 |
+| Server-sent events (events/s) | 1,298,355 | 550,776 | 378,357 |
+| Import, over a bare process (MB) | 5.5 | 18.2 | 7.9 |
+| One idle connection (MB) | 0.05 | 0.03 | 0.32 |
+| Each open stream (KB) | 60 | 356 | 360 |
+
+The request lines meet the speed gate already. Three lines do not meet a gate
+yet and belong to stages 5 and 6: server-sent events (Stario parses every
+event; the other two lanes only count lines, so the lanes are not yet doing
+equal work), the memory of an idle connection, and the memory of an open
+HTTP/1.1 stream, where each stream is its own TLS connection. HTTP/2 in stage
+3 puts all streams on one connection.
 
 ## Wire behaviour: the list the tests are written from
 
@@ -112,7 +137,14 @@ sent; "fail" means `ProtocolError` and a closed connection.
 
 - TLS: the certificate chain and the host name are checked, TLS 1.2 is the
   floor, SNI is sent, ALPN offers `h2` then `http/1.1`. There is no flag that
-  turns checking off.
+  turns checking off. A caller's context is never changed; one below TLS 1.2
+  is refused; one that does not verify gives a warning. A trailing dot on a
+  host is dropped for SNI and verification. An ALPN result the client cannot
+  speak fails the connection.
+- A response that nobody closes cannot hold its connection or stay on the
+  tick: at its deadline, when it is dropped, or after
+  `idle_connection_timeout` if it was never read.
+- Port 0, and a host with an invisible character, are refused.
 - An HTTP/1.1 connection is reused only after its response was read to the
   end and neither side sent `Connection: close`. A response that was not read
   to the end closes its connection.

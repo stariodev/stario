@@ -163,7 +163,7 @@ set with `Secure`.
 
 | Argument | Default | Notes |
 | --- | --- | --- |
-| `tls` | system trust store, TLS 1.2+ | `ssl.create_default_context()`. An `ssl.SSLContext` replaces it. There is no "do not verify" flag: turning verification off takes a context that says so. |
+| `tls` | `tls_context()` | The system trust store, a TLS 1.2 floor, and the client's ALPN list. An `ssl.SSLContext` replaces it: it is used exactly as given and never changed, a floor below TLS 1.2 is refused, and one that does not check certificates or host names is allowed with a warning. `tls_context(cafile=...)` is the starting point for a private CA. There is no "do not verify" flag. |
 | `http2` | `True` | `False` forces HTTP/1.1. See section 4. |
 | `cleartext_http2` | `False` | `True`: `http://` origins use HTTP/2 with prior knowledge. |
 | `connect_timeout` | 10 s | DNS, TCP and TLS together. |
@@ -172,6 +172,18 @@ set with `Secure`.
 | `max_connections_per_host` | none | No limit, as in Go. When set, it is counted per worker loop (section 7), and a request over the limit waits for a free connection. HTTP/2 opens one connection, and another only when the server's stream limit is reached. |
 | `proxy` | from the environment | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`. A URL sets it; `trust_env=False` ignores the environment. HTTP proxies with `CONNECT`; no SOCKS. |
 | `max_header_bytes` | 64 KiB | A response head larger than this is refused. |
+
+A response cannot hold a connection by being forgotten. The tick ends it
+when its deadline passes. One that is dropped unread is closed by a finalizer,
+with a `ResourceWarning`. One that is kept but never read is ended after
+`idle_connection_timeout`. A response that someone has started to read is the
+caller's to finish. Closing a transport aborts the requests still running on
+it; they fail with a clear error.
+
+The idle timeout is measured from the last byte that moved, never early and
+at most one tick late. It does not run while a connection is being made or
+while a request waits for a pool slot: `connect_timeout` and the exchange
+timeout cover those.
 
 ### One contract, and middleware
 
