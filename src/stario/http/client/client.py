@@ -1,0 +1,664 @@
+"""`Client`: policy (base URL, headers, deadlines, redirects, cookies, limits).
+
+Connections are the transport's business; the client builds requests, runs
+them through its middleware to the transport, follows redirects, keeps the
+cookie jar and reads bodies under `max_response_bytes`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from types import TracebackType
+from typing import Any, Self
+from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
+
+from stario.cookies import morsels_from_lines
+from stario.http.client.app import AppTransport
+from stario.http.client.cookies import CookieJar, CookieStore, serialize_cookie_header
+from stario.http.client.encode import encode_request_body, expand_pairs
+from stario.http.client.errors import ClientError
+from stario.http.client.models import Request, Response
+from stario.http.client.transport import ClientMiddleware, Send, Transport
+from stario.http.client.types import (
+    CookieMap,
+    FileData,
+    FormData,
+    HeaderMap,
+    QueryParamInput,
+)
+from stario.http.headers import Headers
+
+DEFAULT_TIMEOUT = 30.0
+DEFAULT_MAX_REDIRECTS = 10
+DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+
+type RedirectRule = bool | Callable[[Request, list[Response]], bool]
+
+
+class _Unset:
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET: Any = _Unset()
+
+# Dropped from a redirect that leaves the origin.
+_CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
+# Path characters kept as they are; anything else is percent-encoded.
+_PATH_SAFE = "/%!$&'()*+,;=:@~"
+# Query characters kept as they are: every visible ASCII character, so the
+# caller's query goes out byte for byte (only spaces and non-ASCII change).
+_QUERY_SAFE = "".join(chr(c) for c in range(0x21, 0x7F))
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+# Characters IDNA2003 (the standard library) and IDNA2008 (browsers) map
+# differently: `faß.de` would reach `fass.de` here and `xn--fa-hia.de` there.
+_IDNA_AMBIGUOUS = frozenset("\u00df\u03c2\u200c\u200d")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _user_agent() -> str:
+    from stario import __version__
+
+    return f"stario/{__version__}"
+
+
+def _refuse_controls(url: str) -> None:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(
+            f"The URL {url!r} holds a control character; percent-encode it."
+        )
+
+
+def _with_params(query: str, params: Sequence[QueryParamInput | None]) -> str:
+    pairs: list[tuple[str, str]] = []
+    for extra in params:
+        if extra is not None:
+            pairs.extend(expand_pairs(extra))
+    if not pairs:
+        return query
+    added = urlencode(pairs, doseq=True)
+    return f"{query}&{added}" if query else added
+
+
+def absolute_url(url: str, params: Sequence[QueryParamInput | None] = ()) -> str:
+    """Check and encode an absolute http(s) URL as it goes on the wire.
+
+    The path is percent-encoded (existing `%XX` escapes kept), the query is
+    kept as written (spaces and non-ASCII percent-encoded), a non-ASCII host
+    is IDNA-encoded, and `params` are appended to the query.
+    """
+    _refuse_controls(url)
+    if "\\" in url:
+        raise ValueError(f"The URL {url!r} holds a backslash; percent-encode it.")
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(
+            f"{url!r} is not an absolute http:// or https:// URL with a host "
+            "(or set base_url on the client and pass a path)."
+        )
+    if "@" in parts.netloc:
+        raise ValueError(
+            f"The URL {url!r} carries credentials; send them in a header "
+            "(for example with a middleware that sets `authorization`)."
+        )
+    netloc = parts.netloc
+    if not netloc.isascii():
+        hostname = parts.hostname
+        if _IDNA_AMBIGUOUS & set(hostname):
+            raise ValueError(
+                f"The host {hostname!r} holds a character that the two IDNA "
+                "standards map differently; pass its xn-- form instead."
+            )
+        host = hostname.encode("idna").decode("ascii")
+        netloc = host if parts.port is None else f"{host}:{parts.port}"
+    path = quote(parts.path or "/", safe=_PATH_SAFE)
+    query = _with_params(quote(parts.query, safe=_QUERY_SAFE), params)
+    return urlunsplit((parts.scheme, netloc, path, query, ""))
+
+
+def build_url(
+    base_url: str,
+    url: str,
+    params: Sequence[QueryParamInput | None] = (),
+) -> str:
+    """The wire URL for `url`: a path under `base_url`, or absolute without one.
+
+    With a `base_url`, `url` is a path (and query) joined to the base path as
+    text: the result always has the base's scheme, host and port. A scheme,
+    a leading `//`, a backslash, or a `.` / `..` segment (also as `%2e`) is
+    refused, so no path can move a request, with the client's default
+    headers, to another host.
+    """
+    if not base_url:
+        return absolute_url(url, params)
+    _refuse_controls(url)
+    url = url.partition("#")[0]
+    path, sep, query = url.partition("?")
+    relative = path[1:] if path.startswith("/") else path
+    if (
+        _SCHEME.match(url)
+        or "\\" in url
+        or relative.startswith("/")
+        or any(unquote(segment) in (".", "..") for segment in relative.split("/"))
+    ):
+        raise ValueError(
+            f"{url!r} is not a path under base_url {base_url!r}. For another "
+            "host, use client.derive(base_url=...) or another client."
+        )
+    base = urlsplit(base_url)
+    joined = f"{base.path.rstrip('/')}/{relative}" + (f"?{query}" if sep else "")
+    return absolute_url(f"{base.scheme}://{base.netloc}{joined}", params)
+
+
+def origin_of(url: str) -> tuple[str, str, int | None]:
+    parts = urlsplit(url)
+    return (
+        parts.scheme,
+        (parts.hostname or "").lower(),
+        parts.port or _DEFAULT_PORTS.get(parts.scheme),
+    )
+
+
+def merge_headers(target: Headers, incoming: HeaderMap | None) -> None:
+    """Merge fields into `target`; later values replace earlier ones for the same name."""
+    if incoming is None:
+        return
+    for name, value in incoming.items():
+        target.set(name, value)
+
+
+class Client:
+    """An HTTP client: one per outside service, opened in bootstrap.
+
+    ```python
+    async with Client(base_url="https://api.example.com", headers={"x-api-key": key}) as api:
+        response = await api.get("/books", params={"q": q})
+    ```
+
+    - `base_url`: requests then take a path (and query) under it, never a
+      URL: the base's scheme, host and port always hold. Without it, pass
+      absolute http(s) URLs.
+    - `headers`, `params`: merged into every request to the base origin; a
+      redirect that leaves the origin does not carry them.
+    - `timeout`: seconds for one whole exchange (redirects and body
+      included); `None` means none.
+    - `idle_timeout`: the longest gap between bytes (default: no limit).
+    - `follow_redirects`: off by default; `True`, or a function
+      `(next_request, history) -> bool`. `max_redirects` caps the chain.
+    - `cookies`: `True` for a jar in memory, or a `CookieJar`; none by default.
+      (Any object with `cookies_for` and `store`, as `CookieJar` has, works.)
+    - `max_response_bytes`: the largest whole body, counted decoded;
+      `None` means no limit. Streams are not limited.
+    - `middleware`: `ClientMiddleware` functions; the first runs first.
+    - `transport`: where requests go (`AppTransport(app)` for an app in
+      memory). A transport passed in is shared, so this client does not
+      close it.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "",
+        headers: HeaderMap | None = None,
+        params: QueryParamInput | None = None,
+        timeout: float | None = DEFAULT_TIMEOUT,
+        idle_timeout: float | None = None,
+        follow_redirects: RedirectRule = False,
+        max_redirects: int = DEFAULT_MAX_REDIRECTS,
+        cookies: bool | CookieStore | None = None,
+        max_response_bytes: int | None = DEFAULT_MAX_RESPONSE_BYTES,
+        middleware: Sequence[ClientMiddleware] = (),
+        transport: Send | None = None,
+    ) -> None:
+        if base_url:
+            if "?" in base_url or "#" in base_url:
+                raise ValueError(
+                    f"base_url {base_url!r} holds a query or a fragment, which would "
+                    "be dropped; pass query parameters with params= instead."
+                )
+            build_url(base_url, "/")  # fails early on a bad base URL
+        self.base_url = base_url
+        default_headers = Headers()
+        merge_headers(default_headers, headers)
+        # Kept as pairs: a Headers object is not shared between requests.
+        self._headers: tuple[tuple[bytes, bytes], ...] = tuple(
+            default_headers.unsafe_items()
+        )
+        self.params = params
+        self.timeout = timeout
+        self.idle_timeout = idle_timeout
+        self.follow_redirects = follow_redirects
+        self.max_redirects = max_redirects
+        self.cookies: CookieStore | None = (
+            CookieJar()
+            if cookies is True
+            else (None if cookies is None or cookies is False else cookies)
+        )
+        self.max_response_bytes = max_response_bytes
+        self.middleware = tuple(middleware)
+        self._owns_transport = transport is None
+        self.transport: Send = transport if transport is not None else Transport()
+        # The in-memory pair never leaves the process: a secure channel.
+        self._memory = isinstance(transport, AppTransport)
+        send = self.transport
+        for wrap in reversed(self.middleware):
+            send = wrap(send)
+        self._send = send
+        self._closed = False
+
+    def derive(self, **changes: Any) -> Client:
+        """A client with other policy on the same transport (one set of connections)."""
+        settings: dict[str, Any] = {
+            "base_url": self.base_url,
+            "headers": Headers({k: v for k, v in self._headers}),
+            "params": self.params,
+            "timeout": self.timeout,
+            "idle_timeout": self.idle_timeout,
+            "follow_redirects": self.follow_redirects,
+            "max_redirects": self.max_redirects,
+            "cookies": self.cookies,
+            "max_response_bytes": self.max_response_bytes,
+            "middleware": self.middleware,
+            "transport": self.transport,
+        }
+        unknown = set(changes) - set(settings)
+        if unknown:
+            raise TypeError(f"derive() got unknown settings: {sorted(unknown)}")
+        settings.update(changes)
+        return Client(**settings)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Refuse new requests; close the transport if this client made it."""
+        self._closed = True
+        if self._owns_transport and isinstance(self.transport, Transport):
+            await self.transport.aclose()
+
+    def __repr__(self) -> str:
+        return f"<Client {self.base_url or '(no base_url)'}>"
+
+    # -- building ---------------------------------------------------------------
+
+    def build_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: QueryParamInput | None = None,
+        headers: HeaderMap | None = None,
+        json: Any | None = None,
+        data: FormData | bytes | str | None = None,
+        files: FileData | None = None,
+        content: bytes | str | AsyncIterable[bytes] | None = None,
+        timeout: float | None = UNSET,
+        idle_timeout: float | None = UNSET,
+        span: Any = None,
+    ) -> Request:
+        """The `Request` a method call would send (cookies are added per hop)."""
+        if json is not None and any(v is not None for v in (data, files, content)):
+            raise ValueError("Use only one of `json`, `data`, `files`, or `content`.")
+        if files is not None and content is not None:
+            raise ValueError(
+                "Use `files` with optional form `data`, not raw `content`."
+            )
+        request_headers = Headers()
+        for name, value in self._headers:
+            request_headers.unsafe_add(name, value)
+        merge_headers(request_headers, headers)
+        body: bytes | AsyncIterable[bytes] | None
+        if content is not None and not isinstance(content, (bytes, str)):
+            body, content_type = content, None
+        else:
+            body, content_type = encode_request_body(
+                json=json, data=data, files=files, content=content
+            )
+        if content_type is not None and "content-type" not in request_headers:
+            request_headers.set("content-type", content_type)
+        request_headers.setdefault("user-agent", _user_agent())
+        return Request(
+            method.upper(),
+            self._url(url, (self.params, params)),
+            headers=request_headers,
+            content=body if body != b"" else None,
+            timeout=self.timeout if timeout is UNSET else timeout,
+            idle_timeout=self.idle_timeout if idle_timeout is UNSET else idle_timeout,
+            span=span,
+        )
+
+    def _url(self, url: str, params: Sequence[QueryParamInput | None]) -> str:
+        return build_url(self.base_url, url, params)
+
+    # -- sending ----------------------------------------------------------------
+
+    async def send(self, request: Request) -> Response:
+        """Run `request` through the middleware to the transport.
+
+        No redirects and no cookies; the body is not read. Read it with
+        `await response.body()` and end it with `await response.aclose()`.
+        """
+        if self._closed:
+            raise ClientError(
+                "This client is closed.",
+                help_text="Open the client in bootstrap and keep it open while handlers use it.",
+            )
+        if request.deadline is None and request.timeout is not None:
+            request.deadline = asyncio.get_running_loop().time() + request.timeout
+        return await self._send(request)
+
+    def _secure(self, url: str) -> bool:
+        return self._memory or url.startswith("https:")
+
+    # A caller's own `cookie` header is sent, with the jar's and the call's
+    # cookies after it (as Go does). TestClient keeps 5.x: it is replaced.
+    _keep_caller_cookie = True
+
+    async def _hop(
+        self, request: Request, cookies: dict[str, str], caller_cookie: str | None
+    ) -> Response:
+        """One request on the wire: cookie header in, `Set-Cookie` stored."""
+        parts = urlsplit(request.url)
+        host = parts.hostname or ""
+        secure = self._secure(request.url)
+        merged: dict[str, str] = {}
+        if self.cookies is not None:
+            merged.update(self.cookies.cookies_for(host, parts.path or "/", secure))
+        merged.update(cookies)
+        value = serialize_cookie_header(merged) if merged else ""
+        if caller_cookie and (self._keep_caller_cookie or not value):
+            value = f"{caller_cookie}; {value}" if value else caller_cookie
+        if value:
+            request.headers.set("cookie", value)
+        response = await self.send(request)
+        if self.cookies is not None:
+            self.cookies.store(
+                host, parts.path or "/", secure, response.headers.getlist("set-cookie")
+            )
+        return response
+
+    def _leaves_origin(self, url: str, target: str) -> bool:
+        return origin_of(url) != origin_of(target)
+
+    def _next_request(
+        self, request: Request, response: Response, call_headers: Headers
+    ) -> Request | None:
+        """The request a redirect asks for, or None when the rules say stop.
+
+        Leaving the origin, only the headers the caller passed on this call
+        go along (the client's defaults belong to its base origin), and never
+        `Authorization`, `Cookie` or `Proxy-Authorization`.
+        """
+        location = response.headers.get("location") or ""
+        try:
+            target = absolute_url(urljoin(request.url, location))
+        except ValueError:
+            return None  # not http(s), credentials, or garbage: not followed
+        if request.url.startswith("https:") and target.startswith("http:"):
+            return None
+        method, content = request.method, request.content
+        status = response.status_code
+        if (status == 303 and method != "HEAD") or (
+            status in (301, 302) and method == "POST"
+        ):
+            method, content = "GET", None
+        elif content is not None and not isinstance(content, bytes):
+            return None  # a streamed body cannot be sent again
+        headers = Headers()
+        if self._leaves_origin(request.url, target):
+            for name, value in call_headers.unsafe_items():
+                headers.unsafe_add(name, value)
+            for name in _CREDENTIAL_HEADERS:
+                headers.remove(name)
+            content_type = request.headers.get("content-type")
+            if content is not None and content_type is not None:
+                headers.setdefault("content-type", content_type)
+            headers.setdefault("user-agent", _user_agent())
+        else:
+            for name, value in request.headers.unsafe_items():
+                headers.unsafe_add(name, value)
+            headers.remove("cookie")  # set again for the new URL
+        if content is None:
+            headers.remove("content-type")
+        return Request(
+            method,
+            target,
+            headers=headers,
+            content=content,
+            timeout=request.timeout,
+            idle_timeout=request.idle_timeout,
+            deadline=request.deadline,
+            span=request.span,
+        )
+
+    async def _follow(
+        self,
+        request: Request,
+        follow: RedirectRule,
+        cookies: CookieMap | None,
+        call_headers: Headers,
+        *,
+        whole: bool,
+    ) -> Response:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        if request.deadline is None and request.timeout is not None:
+            request.deadline = started + request.timeout
+        # Cookies given for this call: sent with every hop on the same host,
+        # updated by the responses' Set-Cookie, never stored.
+        call_cookies = dict(cookies) if cookies else {}
+        caller_cookie = call_headers.get("cookie")
+        history: list[Response] = []
+        response: Response | None = None
+        try:
+            while True:
+                hop = request
+                response = await self._hop(hop, call_cookies, caller_cookie)
+                response.history = list(history)
+                nxt = (
+                    self._next_request(hop, response, call_headers)
+                    if follow and response.is_redirect
+                    else None
+                )
+                if (
+                    nxt is not None
+                    and callable(follow)
+                    and not follow(nxt, [*history, response])
+                ):
+                    nxt = None
+                if nxt is None:
+                    if whole:
+                        await self._read_whole(response)
+                    response.elapsed = timedelta(seconds=loop.time() - started)
+                    return response
+                if len(history) >= self.max_redirects:
+                    raise ClientError(
+                        f"Too many redirects. Exceeded configured limit of {self.max_redirects}.",
+                        context={"url": hop.url},
+                        help_text="Raise max_redirects, or pass follow_redirects=False to see the redirect.",
+                    )
+                await self._read_whole(response)
+                response.elapsed = timedelta(seconds=loop.time() - started)
+                history.append(response)
+                if self._leaves_origin(hop.url, nxt.url):
+                    call_cookies, caller_cookie = {}, None
+                else:
+                    _apply_set_cookie(call_cookies, response)
+                request = nxt
+                response = None
+        except TimeoutError as exc:
+            if response is not None:
+                await response._abort()
+            if exc.args:
+                raise
+            status = response.status_code if response is not None else "no headers"
+            raise TimeoutError(
+                f"No complete response within {request.timeout}s ({status} so far)."
+            ) from None
+        except BaseException:
+            if response is not None:
+                await response._abort()
+            raise
+
+    async def _read_whole(self, response: Response) -> None:
+        response._content = await response._read(self.max_response_bytes)
+        await response._finish()
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: QueryParamInput | None = None,
+        headers: HeaderMap | None = None,
+        cookies: CookieMap | None = None,
+        json: Any | None = None,
+        data: FormData | bytes | str | None = None,
+        files: FileData | None = None,
+        content: bytes | str | AsyncIterable[bytes] | None = None,
+        follow_redirects: RedirectRule | None = None,
+        timeout: float | None = UNSET,
+        span: Any = None,
+    ) -> Response:
+        """Send a request and return the response with its body read."""
+        request = self.build_request(
+            method,
+            url,
+            params=params,
+            headers=headers,
+            json=json,
+            data=data,
+            files=files,
+            content=content,
+            timeout=timeout,
+            span=span,
+        )
+        follow = self.follow_redirects if follow_redirects is None else follow_redirects
+        if span is None:
+            return await self._follow(
+                request, follow, cookies, _headers_of(headers), whole=True
+            )
+        step = span.step(
+            "client.request",
+            {"http.method": request.method, "url.path": request.path},
+        )
+        try:
+            response = await self._follow(
+                request, follow, cookies, _headers_of(headers), whole=True
+            )
+        except BaseException as exc:
+            step.exception(exc)
+            step.end()
+            raise
+        step.attrs(
+            {
+                "http.status_code": response.status_code,
+                "http.version": response.http_version,
+                "http.response.bytes": len(response.content),
+            }
+        )
+        step.end()
+        return response
+
+    @asynccontextmanager
+    async def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: QueryParamInput | None = None,
+        headers: HeaderMap | None = None,
+        cookies: CookieMap | None = None,
+        json: Any | None = None,
+        data: FormData | bytes | str | None = None,
+        files: FileData | None = None,
+        content: bytes | str | AsyncIterable[bytes] | None = None,
+        follow_redirects: RedirectRule | None = None,
+        timeout: float | None = UNSET,
+        idle_timeout: float | None = UNSET,
+        span: Any = None,
+    ) -> AsyncGenerator[Response]:
+        """Yield the response at its headers; read the body inside the block.
+
+        Leaving the block (or cancelling the task) ends the exchange; on
+        HTTP/1.1 the connection closes. `timeout` covers the whole block's
+        reading, `idle_timeout` each gap between bytes.
+        """
+        request = self.build_request(
+            method,
+            url,
+            params=params,
+            headers=headers,
+            json=json,
+            data=data,
+            files=files,
+            content=content,
+            timeout=timeout,
+            idle_timeout=idle_timeout,
+            span=span,
+        )
+        follow = self.follow_redirects if follow_redirects is None else follow_redirects
+        response = await self._follow(
+            request, follow, cookies, _headers_of(headers), whole=False
+        )
+        try:
+            yield response
+        except BaseException:
+            await response._abort()
+            raise
+        await response.aclose()
+
+    # --- Shortcuts: same keyword arguments as `request` ---
+
+    async def get(self, url: str, **kwargs: Any) -> Response:
+        return await self.request("GET", url, **kwargs)
+
+    async def query(self, url: str, **kwargs: Any) -> Response:
+        return await self.request("QUERY", url, **kwargs)
+
+    async def head(self, url: str, **kwargs: Any) -> Response:
+        return await self.request("HEAD", url, **kwargs)
+
+    async def post(self, url: str, **kwargs: Any) -> Response:
+        return await self.request("POST", url, **kwargs)
+
+    async def put(self, url: str, **kwargs: Any) -> Response:
+        return await self.request("PUT", url, **kwargs)
+
+    async def patch(self, url: str, **kwargs: Any) -> Response:
+        return await self.request("PATCH", url, **kwargs)
+
+    async def delete(self, url: str, **kwargs: Any) -> Response:
+        return await self.request("DELETE", url, **kwargs)
+
+    async def options(self, url: str, **kwargs: Any) -> Response:
+        return await self.request("OPTIONS", url, **kwargs)
+
+
+def _headers_of(headers: HeaderMap | None) -> Headers:
+    """The headers the caller passed on one call, as `Headers`."""
+    out = Headers()
+    merge_headers(out, headers)
+    return out
+
+
+def _apply_set_cookie(cookies: dict[str, str], response: Response) -> None:
+    for name, morsel in morsels_from_lines(response.headers.getlist("set-cookie")):
+        if morsel["max-age"] == "0" or morsel.value == "":
+            cookies.pop(name, None)
+        else:
+            cookies[name] = morsel.value

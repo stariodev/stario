@@ -5,6 +5,9 @@ bytes, fed to a real `HttpProtocol` on a `MemoryTransport`. The protocol
 parses, routes, dispatches, frames, and compresses exactly as `serve()`
 does; `ResponseReader` parses the bytes it writes back. What a test sees is
 what a browser would get.
+
+Kept from 5.9 for code that imports it; `TestClient` now runs on
+`stario.Client` and `AppTransport` and does not use this module.
 """
 
 from __future__ import annotations

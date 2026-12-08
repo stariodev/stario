@@ -1,41 +1,40 @@
-"""In-process async HTTP test client on the production protocol."""
+"""In-process async HTTP test client: a `Client` whose transport is the app."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from uuid import UUID
 
+from stario.cookies import morsels_from_lines
 from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
-from stario.http.compression import CompressionConfig
-from stario.http.config import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, RequestPolicy
-from stario.http.drain import cancel_pending, record_cancelled
-from stario.http.headers import Headers
-from stario.telemetry.core import Span
-from stario.testing.cookies import merge_cookie_jar
-from stario.testing.encode import decode_content_encoding, parse_response_cookies
-from stario.testing.load import aload_run
-from stario.testing.models import ClientRequest
-from stario.testing.request import merge_headers, prepare_request
-from stario.testing.response import TestResponse, TestStreamResponse
-from stario.testing.tracer import TestTracer
-from stario.testing.types import (
+from stario.http.client.app import AppBody, AppTransport
+from stario.http.client.client import Client, absolute_url, merge_headers
+from stario.http.client.models import Request, Response
+from stario.http.client.types import (
     CookieMap,
     FileData,
     FormData,
     HeaderMap,
     QueryParamInput,
 )
-from stario.testing.wire import Exchange, open_exchange, request_bytes
+from stario.http.compression import CompressionConfig
+from stario.http.config import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, RequestPolicy
+from stario.http.drain import record_cancelled, task_name
+from stario.http.headers import Headers
+from stario.telemetry.core import Span
+from stario.testing.load import aload_run
+from stario.testing.models import ClientRequest
+from stario.testing.response import TestResponse, TestStreamResponse
+from stario.testing.tracer import TestTracer
 from stario_cython.protocol import Connections
 
 
@@ -47,15 +46,157 @@ class TestExchange:
     response: TestResponse
 
 
+class _TestTransport(AppTransport):
+    """`AppTransport` that records each request's span id from the test tracer,
+    and sends a test's own `host` header as the `Host` line."""
+
+    def __init__(
+        self,
+        app: App,
+        *,
+        tracer: TestTracer,
+        compression: CompressionConfig,
+        requests: RequestPolicy,
+        connections: Connections,
+    ) -> None:
+        super().__init__(app, compression=compression, requests=requests, tracer=tracer)
+        self.connections = connections
+        self._test_tracer = tracer
+
+    def _host(self, request: Request) -> str | None:
+        return request.headers.get("host")
+
+    def _before_send(self) -> None:
+        self._test_tracer.last_created = None
+
+    def _after_send(self, body: AppBody) -> None:
+        span_id = self._test_tracer.last_created
+        if span_id is None:
+            raise RuntimeError("The protocol did not open a request span.")
+        body.span_id = span_id
+
+
+class _TestCookies(dict[str, str]):
+    """The 5.x flat jar: every cookie on every request, `Set-Cookie` stored by name."""
+
+    __test__ = False
+
+    def cookies_for(self, host: str, path: str, secure: bool) -> list[tuple[str, str]]:
+        return list(self.items())
+
+    def store(self, host: str, path: str, secure: bool, lines: Iterable[str]) -> None:
+        for name, morsel in morsels_from_lines(lines):
+            if morsel["max-age"] == "0" or morsel.value == "":
+                self.pop(name, None)
+            else:
+                self[name] = morsel.value
+
+
+class _TestClientCore(Client):
+    """`Client` with `TestClient`'s 5.x redirect rules.
+
+    Every host is the same app here, so nothing is dropped when a redirect
+    changes host, and 301 / 302 / 303 turn any method but HEAD into GET.
+    """
+
+    _keep_caller_cookie = False
+
+    def _url(self, url: str, params: Sequence[QueryParamInput | None]) -> str:
+        # 5.x join: a path is joined to base_url (a leading "/" is dropped).
+        return absolute_url(
+            urljoin(self.base_url.rstrip("/") + "/", url.lstrip("/")), params
+        )
+
+    def _leaves_origin(self, url: str, target: str) -> bool:
+        return False
+
+    def _next_request(
+        self, request: Request, response: Response, call_headers: Headers
+    ) -> Request | None:
+        try:
+            target = absolute_url(
+                urljoin(response.url, response.headers.get("location") or "")
+            )
+        except ValueError:
+            return None
+        method, content = request.method, request.content
+        headers = Headers()
+        for name, value in request.headers.unsafe_items():
+            headers.unsafe_add(name, value)
+        headers.remove("cookie")  # set again from the jar for the next hop
+        if response.status_code in (301, 302, 303) and method != "HEAD":
+            method, content = "GET", None
+            headers.remove("content-type")
+        return Request(
+            method,
+            target,
+            headers=headers,
+            content=content,
+            timeout=request.timeout,
+            idle_timeout=request.idle_timeout,
+            deadline=request.deadline,
+            span=request.span,
+        )
+
+    async def _follow(self, *args: Any, **kwargs: Any) -> Response:
+        try:
+            return await super()._follow(*args, **kwargs)
+        except TimeoutError as exc:
+            message = str(exc)
+            if message.startswith("No complete response"):
+                raise TimeoutError(f"TestClient: no{message[2:]}") from None
+            raise
+
+
+def _client_request(request: Request) -> ClientRequest:
+    """The request as 5.x recorded it: headers include host, length and cookie."""
+    parts = urlsplit(request.url)
+    headers = Headers()
+    cookie = None
+    for name, value in request.headers.unsafe_items():
+        if name == b"cookie":
+            cookie = value
+        else:
+            headers.unsafe_add(name, value)
+    body = request.content if isinstance(request.content, bytes) else b""
+    if body:
+        headers.set("content-length", str(len(body)))
+    headers.setdefault("host", parts.netloc)
+    if cookie is not None:
+        headers.unsafe_set(b"cookie", cookie)
+    return ClientRequest(
+        method=request.method,
+        url=request.url,
+        path=parts.path,
+        query_string=parts.query,
+        headers=headers,
+        content=body,
+    )
+
+
+def _app_body(response: Response) -> AppBody | None:
+    body = response._body
+    return body if isinstance(body, AppBody) else None
+
+
 class TestClient:
     """Async HTTP client that drives an `App` through the real server protocol.
 
     Pass a wired `App` or the bootstrap async generator your program uses in
     production. Enter `async with TestClient(...)` first; `app` is then the
-    live application. Every request is serialized to HTTP/1.1 bytes and fed to
-    the same `HttpProtocol` that `serve()` runs, on an in-memory
-    connection. Routing, 308 / 400 target answers, framing, compression, and
-    the request span all come from production code.
+    live application. It is a `stario.Client` on `AppTransport`: every
+    request is written as HTTP/1.1 by the client's writer and fed to the same
+    `HttpProtocol` that `serve()` runs, on an in-memory connection, and the
+    response is read by the client's parser. Routing, 308 / 400 target
+    answers, framing, compression, and the request span all come from
+    production code.
+
+    Cookies are a flat jar (`client.cookies`, a dict): every cookie goes
+    with every request, whatever its host, and a `Set-Cookie` with an empty
+    value or `Max-Age=0` removes one. A `host` header is sent as given, so
+    routes on `//{sub}.example.com/...` can be tested; the URL stays
+    `base_url`. Redirects keep the 5.x rules: 301 / 302 / 303 turn any method
+    but HEAD into GET, and headers and cookies follow every hop.
 
     Buffered requests — `get` / `post` / … return a `TestResponse` once the
     handler has finished: the whole body is in `content` and the request span
@@ -128,7 +269,7 @@ class TestClient:
             self._app_factory = app_factory
             self._owns_shutdown = False
         self.base_url = base_url.rstrip("/") or "http://testserver"
-        self.cookies: dict[str, str] = dict(cookies or {})
+        self.cookies = _TestCookies(cookies or {})
         self.default_follow_redirects = follow_redirects
         self.default_headers = Headers()
         merge_headers(self.default_headers, headers)
@@ -146,6 +287,9 @@ class TestClient:
         # One registry for every connection this client opens. Timeouts are
         # off on these protocols, so it never ticks; it holds the Date line.
         self._connections = Connections()
+        self._client: Client | None = None
+        # What the last drain left running after cancelling it.
+        self._stuck: list[str] = []
         self._async_app_cm: AbstractAsyncContextManager[AppRun] | None = None
         self._run: AppRun | None = None
         self._entered = False
@@ -163,6 +307,22 @@ class TestClient:
                 self._app = self._run.app
             now = format_datetime(datetime.now(UTC), usegmt=True).encode("ascii")
             self._connections.pin_date(b"date: " + now + b"\r\n")
+            assert self._app is not None
+            self._client = _TestClientCore(
+                base_url=self.base_url,
+                cookies=self.cookies,
+                follow_redirects=self.default_follow_redirects,
+                max_redirects=self.max_redirects,
+                timeout=self.request_timeout,
+                max_response_bytes=None,
+                transport=_TestTransport(
+                    self._app,
+                    tracer=self.tracer,
+                    compression=self.compression,
+                    requests=self.requests,
+                    connections=self._connections,
+                ),
+            )
             self._entered = True
             return self
         except BaseException:
@@ -193,6 +353,8 @@ class TestClient:
                 if span is not None:
                     span.attr("server.shutdown.cancelled_tasks", len(cancelled))
                     record_cancelled(span, cancelled)
+                    for what in self._stuck:
+                        span.event("server.shutdown.still_running", {"what": what})
                     if owned:
                         span.end()
             if self._async_app_cm is not None:
@@ -202,7 +364,12 @@ class TestClient:
                 self._app = None
         finally:
             self._entered = False
+            self._client = None
             self.tracer.__exit__(exc_type, exc_val, exc_tb)
+        if exc_type is None:
+            # An error already leaving the block is not masked; the
+            # server.shutdown span carries the same facts as events.
+            self._raise_stuck()
 
     def _begin_shutdown(self, app: App, *, failed: bool) -> tuple[Span | None, bool]:
         """Signal shutdown and open `server.shutdown`, like `Server` before its drain.
@@ -235,6 +402,16 @@ class TestClient:
         `app.create_task` (can deadlock).
         """
         await self._drain(timeout)
+        self._raise_stuck()
+
+    def _raise_stuck(self) -> None:
+        if self._stuck:
+            raise RuntimeError(
+                "TestClient: still running after cancellation: "
+                + ", ".join(self._stuck)
+                + ". A handler or task ignored asyncio.CancelledError; let it "
+                "propagate (re-raise it after cleanup)."
+            )
 
     async def _drain(
         self, timeout: float | None, *, open_span: UUID | None = None
@@ -254,17 +431,28 @@ class TestClient:
                 "TestClient has no wired app (enter `async with TestClient(...)` before drain_tasks)."
             )
         loop = asyncio.get_running_loop()
-        deadline = None if timeout is None else loop.time() + max(timeout, 0.0)
+        grace = None if timeout is None else max(timeout, 0.0)
+        deadline = None if grace is None else loop.time() + grace
         cancelled: list[str] = []
+        self._stuck = []
+        given_up: set[asyncio.Task[Any]] = set()  # cancelled, still running
+        turns = 0
         while True:
             # Poll the set so tasks scheduled while draining still count.
             while True:
-                pending = [task for task in app.tasks if not task.done()]
+                pending = [
+                    task
+                    for task in app.tasks
+                    if not task.done() and task not in given_up
+                ]
                 if not pending:
                     break
                 remaining = None if deadline is None else deadline - loop.time()
                 if remaining is not None and remaining <= 0:
-                    cancelled += await cancel_pending(pending)
+                    cancelled += await self._cancel(pending, grace or 0.0)
+                    given_up.update(task for task in pending if not task.done())
+                    # Spans of what was just cancelled get the grace again.
+                    deadline = loop.time() + (grace or 0.0)
                     break
                 wait_timeout = 0.05 if remaining is None else min(0.05, remaining)
                 await asyncio.wait(
@@ -274,7 +462,29 @@ class TestClient:
                 )
             if not self.tracer.has_open_spans(besides=open_span):
                 return cancelled
-            await asyncio.sleep(0)
+            if deadline is not None and loop.time() >= deadline:
+                # A handler still running after its exchange ended (one that
+                # ignored cancellation): leave, and say so.
+                self._stuck.append("a request span that never ended")
+                return cancelled
+            # Spans usually close within a few loop turns; past those, wait
+            # on a timer so virtual time can move to the deadline.
+            turns += 1
+            await asyncio.sleep(0 if turns < 100 else 0.05)
+
+    async def _cancel(
+        self, pending: list[asyncio.Task[Any]], grace: float
+    ) -> list[str]:
+        """Cancel `pending`; wait `grace` for them; note any that ignore it."""
+        names = [task_name(task) for task in pending]
+        for task in pending:
+            task.cancel()
+        if grace > 0:
+            await asyncio.wait(pending, timeout=grace)
+        for task in pending:
+            if not task.done():
+                self._stuck.append(f"task {task_name(task)!r}")
+        return names
 
     @property
     def app(self) -> App:
@@ -291,83 +501,22 @@ class TestClient:
             )
         return self._app
 
-    # --- one connection -------------------------------------------------
+    # --- requests ------------------------------------------------------
 
-    def _open(
-        self,
-        method: str,
-        url: str,
-        *,
-        params: QueryParamInput | None,
-        headers: HeaderMap | None,
-        cookies: CookieMap | None,
-        json: Any | None,
-        data: FormData | bytes | str | None,
-        files: FileData | None,
-        content: bytes | str | None,
-    ) -> tuple[Exchange, ClientRequest]:
-        pm, purl, ppath, pqs, phdrs, pbody = prepare_request(
-            method=method,
-            url=url,
-            base_url=self.base_url,
-            base_headers=self.default_headers,
-            request_headers=headers,
-            client_cookies=self.cookies,
-            request_cookies=cookies,
-            params=params,
-            json=json,
-            data=data,
-            files=files,
-            content=content,
-        )
-        policy = self.requests
-        exchange = open_exchange(
-            app=self.app,
-            tracer=self.tracer,
-            compression=self.compression,
-            connections=self._connections,
-            policy={
-                "max_header_bytes": policy.max_header_bytes,
-                "max_body_bytes": policy.max_body_bytes,
-                "header_timeout": policy.header_timeout,
-                "keep_alive_timeout": policy.keep_alive_timeout,
-                "body_timeout": policy.body_timeout,
-                "max_pipelined_requests": policy.max_pipelined_requests,
-                "write_timeout": policy.write_timeout,
-            },
-            raw=request_bytes(pm, ppath, pqs, phdrs, pbody),
-            head_request=pm == "HEAD",
-        )
-        request = ClientRequest(
-            method=pm,
-            url=purl,
-            path=ppath,
-            query_string=pqs,
-            headers=phdrs,
-            content=pbody,
-        )
-        return exchange, request
-
-    def _deadline(self, timeout: float | None) -> float | None:
-        seconds = self.request_timeout if timeout is None else timeout
-        if seconds is None:
-            return None
-        return asyncio.get_running_loop().time() + seconds
-
-    async def _timed_out(
-        self, exchange: Exchange, seconds: float | None
-    ) -> TimeoutError:
-        """Hang up and cancel the handler, then describe the timeout."""
-        exchange.disconnect()
-        exchange.cancel()
-        if exchange.task is not None:
-            await asyncio.gather(exchange.task, return_exceptions=True)
-        return TimeoutError(
-            f"TestClient: no complete response within {seconds}s "
-            f"({exchange.reader.status_code or 'no headers'} so far)."
-        )
-
-    # --- streaming ------------------------------------------------------
+    def _prepare(
+        self, url: str, headers: HeaderMap | None
+    ) -> tuple[Client, str, Headers]:
+        """The client, the URL, and the defaults merged with this call's headers."""
+        client = self._client
+        if client is None or not self._entered:
+            raise RuntimeError(
+                "TestClient must be used as an async context manager. "
+                "Use `async with TestClient(...) as client:` before calling request helpers."
+            )
+        merged = Headers()
+        merge_headers(merged, self.default_headers)
+        merge_headers(merged, headers)
+        return client, url, merged
 
     @asynccontextmanager
     async def stream(
@@ -389,47 +538,25 @@ class TestClient:
         Does not follow redirects (inspect `Location` yourself). Leaving the
         block hangs up this connection and waits for the handler coroutine.
         `timeout` caps the whole exchange, including body iteration after
-        headers. Send `Accept-Encoding: identity` when reading `iter_bytes`
-        so the body is not compressed.
+        headers. Known `Content-Encoding`s are decoded as the body arrives.
         """
-        exchange, request = self._open(
+        client, url, merged = self._prepare(url, headers)
+        async with client.stream(
             method,
             url,
             params=params,
-            headers=headers,
+            headers=merged,
             cookies=cookies,
             json=json,
             data=data,
             files=files,
             content=content,
-        )
-        seconds = self.request_timeout if timeout is None else timeout
-        deadline = self._deadline(timeout)
-        reader = exchange.reader
-        try:
-            try:
-                status_code, response_headers = await reader.wait_headers(deadline)
-            except TimeoutError:
-                raise await self._timed_out(exchange, seconds) from None
-            merge_cookie_jar(self.cookies, response_headers)
-            yield TestStreamResponse(
-                status_code=status_code,
-                url=request.url,
-                headers=response_headers,
-                request=request,
-                span_id=exchange.span_id,
-                cookies=parse_response_cookies(response_headers),
-                _exchange=exchange,
-                _deadline=deadline,
+            follow_redirects=False,
+            timeout=self.request_timeout if timeout is None else timeout,
+        ) as response:
+            yield TestStreamResponse._of(
+                response, _app_body(response), _client_request(response.request)
             )
-        finally:
-            exchange.disconnect()
-            # A handler that ignores the hang-up until the deadline is
-            # cancelled; the test's own assertions decide the outcome.
-            with contextlib.suppress(TimeoutError):
-                await exchange.finish(deadline)
-
-    # --- buffered -------------------------------------------------------
 
     async def request(
         self,
@@ -446,65 +573,44 @@ class TestClient:
         follow_redirects: bool | None = None,
         timeout: float | None = None,
     ) -> TestResponse:
-        """Issue an arbitrary HTTP method and return a fully buffered `TestResponse`."""
-        redirect_mode = (
-            self.default_follow_redirects
-            if follow_redirects is None
-            else follow_redirects
-        )
-        current_method = method.upper()
-        current_url = url
-        current_params = params
-        current_json = json
-        current_data = data
-        current_files = files
-        current_content = content
-        current_headers = headers
-        current_cookies: dict[str, str] | None = (
-            dict(cookies) if cookies is not None else None
+        """Issue an arbitrary HTTP method and return a fully buffered `TestResponse`.
+
+        Each hop returns once its handler has finished, so post-response work
+        in the handler is done (`app.create_task` work is not; see
+        `drain_tasks`).
+        """
+        client, url, merged = self._prepare(url, headers)
+        response = await client.request(
+            method,
+            url,
+            params=params,
+            headers=merged,
+            cookies=cookies,
+            json=json,
+            data=data,
+            files=files,
+            content=content,
+            follow_redirects=(
+                self.default_follow_redirects
+                if follow_redirects is None
+                else follow_redirects
+            ),
+            timeout=self.request_timeout if timeout is None else timeout,
         )
         history: list[TestResponse] = []
-
-        for _ in range(self.max_redirects + 1):
-            response = await self._send_once(
-                current_method,
-                current_url,
-                params=current_params,
-                headers=current_headers,
-                cookies=current_cookies,
-                json=current_json,
-                data=current_data,
-                files=current_files,
-                content=current_content,
-                timeout=timeout,
+        for hop in response.history:
+            converted = TestResponse._of(
+                hop, _app_body(hop), _client_request(hop.request)
             )
-            response.history = list(history)
-            if not redirect_mode or not response.is_redirect:
-                return response
-
-            history.append(response)
-            current_url = urljoin(response.url, response.headers.get("location", ""))
-            current_params = None
-            nh = Headers()
-            merge_headers(nh, current_headers)
-            current_headers = nh
-
-            if response.status_code in {301, 302, 303} and current_method != "HEAD":
-                current_method = "GET"
-                current_json = None
-                current_data = None
-                current_files = None
-                current_content = None
-                current_headers.remove("content-type")
-                current_headers.remove("content-length")
-            if current_cookies is not None:
-                updated_cookies = dict(current_cookies)
-                merge_cookie_jar(updated_cookies, response.headers)
-                current_cookies = updated_cookies
-
-        raise RuntimeError(
-            f"Too many redirects. Exceeded configured limit of {self.max_redirects}."
+            converted.history = list(history)
+            history.append(converted)
+        result = TestResponse._of(
+            response, _app_body(response), _client_request(response.request)
         )
+        result.history = list(history)
+        for hop in [*history, result]:
+            self.exchanges.append(TestExchange(request=hop.request, response=hop))
+        return result
 
     # --- Shortcuts: same `**kwargs` as `request` ---
 
@@ -531,56 +637,3 @@ class TestClient:
 
     async def options(self, url: str, **kwargs: Any) -> TestResponse:
         return await self.request("OPTIONS", url, **kwargs)
-
-    async def _send_once(
-        self,
-        method: str,
-        url: str,
-        *,
-        params: QueryParamInput | None = None,
-        headers: HeaderMap | None = None,
-        cookies: CookieMap | None = None,
-        json: Any | None = None,
-        data: FormData | bytes | str | None = None,
-        files: FileData | None = None,
-        content: bytes | str | None = None,
-        timeout: float | None = None,
-    ) -> TestResponse:
-        exchange, request = self._open(
-            method,
-            url,
-            params=params,
-            headers=headers,
-            cookies=cookies,
-            json=json,
-            data=data,
-            files=files,
-            content=content,
-        )
-        seconds = self.request_timeout if timeout is None else timeout
-        deadline = self._deadline(timeout)
-        reader = exchange.reader
-        try:
-            # The whole response, then the handler itself: post-response work
-            # (`app.create_task` excepted) is done when this returns.
-            status_code, response_headers = await reader.wait_headers(deadline)
-            body = await reader.body(deadline)
-            await exchange.finish(deadline)
-        except TimeoutError:
-            raise await self._timed_out(exchange, seconds) from None
-        finally:
-            exchange.disconnect()
-        merge_cookie_jar(self.cookies, response_headers)
-        response = TestResponse(
-            status_code=status_code,
-            url=request.url,
-            headers=response_headers,
-            content=decode_content_encoding(
-                body, response_headers.get("content-encoding")
-            ),
-            request=request,
-            span_id=exchange.span_id,
-            cookies=parse_response_cookies(response_headers),
-        )
-        self.exchanges.append(TestExchange(request=request, response=response))
-        return response

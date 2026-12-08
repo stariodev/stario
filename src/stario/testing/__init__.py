@@ -1,9 +1,10 @@
 """HTTP testing: the production protocol on an in-memory connection, no port.
 
-`TestClient` turns each call into HTTP/1.1 bytes and feeds them to the same
-`HttpProtocol` that `serve()` runs. Routing, target validation (308 /
-400), framing, compression, the request span, `c.disconnect`: all production
-code. The client only builds requests and parses responses.
+`TestClient` is a `stario.Client` whose transport is the app
+(`AppTransport`): the client's HTTP/1.1 writer and parser on one end, the
+same `HttpProtocol` that `serve()` runs on the other. Routing, target
+validation (308 / 400), framing, compression, the request span,
+`c.disconnect`: all production code.
 
 Public surface: `TestClient`, `TestResponse`, `TestStreamResponse`,
 `TestTracer`, `aload_app` (bootstrap loading for integration tests),

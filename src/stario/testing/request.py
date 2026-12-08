@@ -1,4 +1,8 @@
-"""Build the request a test asked for: URL, headers, cookies, encoded body."""
+"""Build the request a test asked for: URL, headers, cookies, encoded body.
+
+Kept from 5.9 for code that imports it; `TestClient` now builds
+requests with `stario.Client` and does not use this module.
+"""
 
 from __future__ import annotations
 

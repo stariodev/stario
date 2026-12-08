@@ -18,6 +18,7 @@ from stario_cython.compression_buf cimport (
     stario_brotli_decoder_free,
     stario_brotli_decoder_new,
     stario_brotli_decoder_push_borrowed,
+    stario_brotli_decoder_push_bounded,
     stario_brotli_decoder_version,
     stario_brotli_decompress_borrowed,
     stario_brotli_finish_borrowed,
@@ -28,6 +29,7 @@ from stario_cython.compression_buf cimport (
     stario_zstd_decoder_free,
     stario_zstd_decoder_new,
     stario_zstd_decoder_push_borrowed,
+    stario_zstd_decoder_push_bounded,
     stario_zstd_decompress_borrowed,
     stario_zstd_finish_borrowed,
     stario_zstd_release,
@@ -208,9 +210,16 @@ cdef class ZstdEncoder:
 
 
 cdef class BrotliDecoder:
+    """Streaming decoder. ``decompress(data, max_length)`` returns at most
+    ``max_length`` bytes (0: no bound) and keeps the input it did not take in
+    ``unconsumed_tail``, like ``zlib.decompressobj``. Call again with that
+    tail (or ``b""`` to drain held output) while the output came back full."""
+
     cdef StarioBrotliDecoder* _dec
+    cdef readonly bytes unconsumed_tail
 
     def __cinit__(self):
+        self.unconsumed_tail = b""
         self._dec = stario_brotli_decoder_new()
         if self._dec == NULL:
             raise StarioError("brotli decoder init failed")
@@ -220,15 +229,26 @@ cdef class BrotliDecoder:
             stario_brotli_decoder_free(self._dec)
             self._dec = NULL
 
-    def decompress(self, bytes data) -> bytes:
+    def decompress(self, bytes data, Py_ssize_t max_length=0) -> bytes:
         cdef const unsigned char* out = NULL
         cdef size_t out_len = 0
+        cdef size_t consumed = 0
         cdef const unsigned char* ptr
         cdef size_t n
+        if max_length < 0:
+            raise ValueError("max_length must be 0 (no bound) or positive")
         with cython.critical_section(self):
             ptr = _bytes_ptr(data, &n)
-            if stario_brotli_decoder_push_borrowed(self._dec, ptr, n, &out, &out_len) != 0:
+            if max_length == 0:
+                if stario_brotli_decoder_push_borrowed(self._dec, ptr, n, &out, &out_len) != 0:
+                    raise StarioError("brotli decompression failed")
+                self.unconsumed_tail = b""
+                return _owned_bytes(out, out_len)
+            if stario_brotli_decoder_push_bounded(
+                self._dec, ptr, n, <size_t>max_length, &consumed, &out, &out_len
+            ) != 0:
                 raise StarioError("brotli decompression failed")
+            self.unconsumed_tail = data[consumed:] if consumed < n else b""
             return _owned_bytes(out, out_len)
 
     def is_finished(self) -> bool:
@@ -237,9 +257,16 @@ cdef class BrotliDecoder:
 
 
 cdef class ZstdDecoder:
+    """Streaming decoder. ``decompress(data, max_length)`` returns at most
+    ``max_length`` bytes (0: no bound) and keeps the input it did not take in
+    ``unconsumed_tail``, like ``zlib.decompressobj``. Call again with that
+    tail (or ``b""`` to drain held output) while the output came back full."""
+
     cdef StarioZstdDecoder* _dec
+    cdef readonly bytes unconsumed_tail
 
     def __cinit__(self):
+        self.unconsumed_tail = b""
         self._dec = stario_zstd_decoder_new()
         if self._dec == NULL:
             raise StarioError("zstd decoder init failed")
@@ -249,15 +276,26 @@ cdef class ZstdDecoder:
             stario_zstd_decoder_free(self._dec)
             self._dec = NULL
 
-    def decompress(self, bytes data) -> bytes:
+    def decompress(self, bytes data, Py_ssize_t max_length=0) -> bytes:
         cdef const unsigned char* out = NULL
         cdef size_t out_len = 0
+        cdef size_t consumed = 0
         cdef const unsigned char* ptr
         cdef size_t n
+        if max_length < 0:
+            raise ValueError("max_length must be 0 (no bound) or positive")
         with cython.critical_section(self):
             ptr = _bytes_ptr(data, &n)
-            if stario_zstd_decoder_push_borrowed(self._dec, ptr, n, &out, &out_len) != 0:
+            if max_length == 0:
+                if stario_zstd_decoder_push_borrowed(self._dec, ptr, n, &out, &out_len) != 0:
+                    raise StarioError("zstd decompression failed")
+                self.unconsumed_tail = b""
+                return _owned_bytes(out, out_len)
+            if stario_zstd_decoder_push_bounded(
+                self._dec, ptr, n, <size_t>max_length, &consumed, &out, &out_len
+            ) != 0:
                 raise StarioError("zstd decompression failed")
+            self.unconsumed_tail = data[consumed:] if consumed < n else b""
             return _owned_bytes(out, out_len)
 
     def is_finished(self) -> bool:

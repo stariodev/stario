@@ -35,12 +35,19 @@ cdef extern from "llhttp.h":
 
     enum llhttp_type:
         HTTP_REQUEST
+        HTTP_RESPONSE
 
     enum llhttp_errno:
         HPE_OK
+        HPE_PAUSED
 
     void llhttp_init(llhttp_t* parser, llhttp_type type, const llhttp_settings_t* settings)
     int llhttp_execute(llhttp_t* parser, const char* data, size_t len)
+    int llhttp_finish(llhttp_t* parser)
+    int llhttp_get_status_code(llhttp_t* parser)
+    const char* llhttp_get_error_reason(const llhttp_t* parser)
+    const char* llhttp_get_error_pos(const llhttp_t* parser)
+    void llhttp_resume(llhttp_t* parser)
     int llhttp_should_keep_alive(const llhttp_t* parser)
     uint8_t llhttp_get_method(llhttp_t* parser)
     uint8_t llhttp_get_http_major(llhttp_t* parser)

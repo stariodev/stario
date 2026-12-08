@@ -1,0 +1,517 @@
+"""`Request` and `Response`: plain values that every transport and middleware share."""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import zlib
+from collections.abc import AsyncIterable, AsyncIterator
+from datetime import timedelta
+from http import HTTPStatus
+from typing import Any, Protocol, Self
+from urllib.parse import urlsplit
+
+from stario.exceptions import StarioError
+from stario.http.client.cookies import parse_set_cookie_headers
+from stario.http.client.errors import ClientError, ProtocolError, ResponseTooLarge
+from stario.http.headers import Headers
+from stario.json import loads as json_loads
+from stario_cython.codecs import BrotliDecoder, ZstdDecoder
+
+# Decoding that needs no input yields to the loop after this many bytes.
+YIELD_EVERY = 1024 * 1024
+
+# Decoded bytes per step. Decoding stops after each piece and the size limit
+# is checked before the next, so a small body that inflates holds at most
+# the limit plus one piece in memory.
+DECODE_PIECE = 64 * 1024
+
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+class StatusError(ClientError):
+    """`raise_for_status()` on a 4xx or 5xx; `response` is the response."""
+
+    __slots__ = ("response",)
+
+    def __init__(self, message: str, *, response: Response) -> None:
+        super().__init__(message)
+        self.response = response
+
+
+class Request:
+    """One request as the transport will send it.
+
+    `content` is bytes, an async iterator of bytes (sent chunked on HTTP/1.1),
+    or None for no body. `deadline` is the event loop time when the whole
+    exchange must be over (`timeout` after it started); the client sets it.
+    """
+
+    __slots__ = (
+        "content",
+        "deadline",
+        "headers",
+        "idle_timeout",
+        "method",
+        "span",
+        "timeout",
+        "url",
+    )
+
+    def __init__(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Headers | None = None,
+        content: bytes | AsyncIterable[bytes] | None = None,
+        timeout: float | None = None,
+        idle_timeout: float | None = None,
+        deadline: float | None = None,
+        span: Any = None,
+    ) -> None:
+        self.method = method
+        self.url = url
+        self.headers = headers if headers is not None else Headers()
+        self.content = content
+        self.timeout = timeout
+        self.idle_timeout = idle_timeout
+        self.deadline = deadline
+        self.span = span
+
+    @property
+    def path(self) -> str:
+        return urlsplit(self.url).path or "/"
+
+    @property
+    def query_string(self) -> str:
+        return urlsplit(self.url).query
+
+    @property
+    def text(self) -> str:
+        return self._bytes().decode("utf-8")
+
+    def json(self) -> Any:
+        return json_loads(self._bytes())
+
+    def _bytes(self) -> bytes:
+        if isinstance(self.content, bytes):
+            return self.content
+        if self.content is None:
+            return b""
+        raise ClientError("This request's body is a stream; it has no bytes to read.")
+
+    def __repr__(self) -> str:
+        return f"<Request {self.method} {self.url}>"
+
+
+class Body(Protocol):
+    """What a transport hands a `Response`: the body bytes as they arrive.
+
+    `next_chunk` returns raw (still encoded) bytes, or None at the end, and
+    raises `ProtocolError` or `TimeoutError`. `finish` is called after the
+    body was read to the end, `close` when the caller stops early (`failed`
+    when it stops because of an error); a connection that can be used again
+    goes back to its pool there.
+    """
+
+    async def next_chunk(
+        self, deadline: float | None, idle: float | None
+    ) -> bytes | None: ...
+    async def finish(self, deadline: float | None) -> None: ...
+    async def close(self, deadline: float | None, failed: bool = False) -> None: ...
+
+
+def _charset(headers: Headers) -> str:
+    if ct := headers.get("content-type"):
+        for part in ct.split(";")[1:]:
+            key, _, value = part.strip().partition("=")
+            if key.lower() == "charset" and value:
+                return value.strip()
+    return "utf-8"
+
+
+class _Decoder:
+    """Content-Encoding decoding in bounded steps (zstd, Brotli, gzip, deflate).
+
+    `push` hands over compressed bytes; each `step` returns at most
+    `DECODE_PIECE` decoded bytes and keeps the input it has not used yet.
+    gzip members that follow each other are decoded in full; any other bytes
+    after the end of the stream are an error.
+    """
+
+    __slots__ = ("_d", "_full", "_tail", "_zlib", "encoding")
+
+    def __init__(self, encoding: str) -> None:
+        self.encoding = encoding
+        self._zlib = encoding in ("gzip", "deflate")
+        self._tail = b""
+        self._full = False
+        if encoding == "gzip":
+            self._d: Any = zlib.decompressobj(wbits=31)
+        elif encoding == "deflate":
+            self._d = zlib.decompressobj()
+        elif encoding == "br":
+            self._d = BrotliDecoder()
+        else:
+            self._d = ZstdDecoder()
+
+    def push(self, data: bytes) -> None:
+        self._tail = self._tail + data if self._tail else data
+
+    @property
+    def has_work(self) -> bool:
+        return bool(self._tail) or self._full
+
+    def step(self) -> bytes:
+        try:
+            if self._zlib and self._d.eof:
+                rest = self._tail
+                if not rest:
+                    self._full = False
+                    return b""
+                if self.encoding != "gzip":
+                    raise self._broken()
+                self._d = zlib.decompressobj(wbits=31)  # the next member
+                self._tail = rest
+            piece = self._d.decompress(self._tail, DECODE_PIECE)
+        except (zlib.error, StarioError) as exc:
+            raise self._broken() from exc
+        # At the end of a zlib stream CPython puts the rest of the input in
+        # unused_data and (with a max_length) also in unconsumed_tail: take
+        # it once, from unused_data.
+        if self._zlib and self._d.eof:
+            self._tail = self._d.unused_data
+        else:
+            self._tail = self._d.unconsumed_tail
+        self._full = len(piece) >= DECODE_PIECE
+        return piece
+
+    def end(self) -> None:
+        finished = self._d.eof if self._zlib else self._d.is_finished()
+        if self.has_work or not finished:
+            raise self._broken()
+
+    def _broken(self) -> ProtocolError:
+        return ProtocolError(
+            f"The response body is not valid {self.encoding} (corrupt, cut short, "
+            "or followed by other bytes)",
+            help_text="Send `accept-encoding: identity` to receive the raw bytes.",
+        )
+
+
+def decoder_for(headers: Headers) -> _Decoder | None:
+    """A decoder for a known `Content-Encoding`; None for identity or unknown ones."""
+    encoding = (headers.get("content-encoding") or "").strip().lower()
+    if encoding in ("gzip", "deflate", "br", "zstd"):
+        return _Decoder(encoding)
+    return None
+
+
+class Response:
+    """A response: status and headers at once, the body as it is read.
+
+    A whole request (`client.get`, …) returns it with `content` read. A
+    `client.stream` block yields it at the headers; read the rest with
+    `body`, `iter_bytes`, `iter_lines` or `iter_events`. Known
+    `Content-Encoding`s are decoded; the header stays as the server sent it.
+    """
+
+    __slots__ = (
+        "_body",
+        "_closed",
+        "_content",
+        "_deadline",
+        "_decided",
+        "_decoder",
+        "_ended",
+        "_events",
+        "_idle",
+        "_lines",
+        "_lines_decoder",
+        "_reading",
+        "_unyielded",
+        "elapsed",
+        "headers",
+        "history",
+        "http_version",
+        "request",
+        "status_code",
+        "url",
+    )
+
+    def __init__(
+        self,
+        status_code: int,
+        headers: Headers,
+        *,
+        request: Request,
+        http_version: str = "HTTP/1.1",
+        body: Body | None = None,
+        content: bytes | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.headers = headers
+        self.request = request
+        self.url = request.url
+        self.http_version = http_version
+        self.history: list[Response] = []
+        self.elapsed = timedelta(0)
+        self._body = body
+        self._content = content
+        self._deadline = request.deadline
+        self._idle = request.idle_timeout
+        self._decoder: _Decoder | None = None
+        self._decided = False
+        self._reading = False
+        self._unyielded = 0
+        self._ended = body is None
+        self._closed = body is None
+        # Read but not yet handed out: a reader that stops and starts again
+        # loses nothing (input the decoder holds, a partial event or line).
+        self._events = b""
+        self._lines = ""
+        self._lines_decoder: codecs.IncrementalDecoder | None = None
+
+    # -- the body -------------------------------------------------------------
+
+    @property
+    def content(self) -> bytes:
+        if self._content is None:
+            raise ClientError(
+                "The response body has not been read yet.",
+                help_text="Inside `client.stream(...)`, call `await response.body()` first.",
+            )
+        return self._content
+
+    async def body(self) -> bytes:
+        """Read the rest of the body (decoded) and return all of it."""
+        if self._content is None:
+            self._content = await self._read(None)
+        return self._content
+
+    async def _read(self, limit: int | None) -> bytes:
+        parts: list[bytes] = []
+        size = 0
+        async for piece in self.iter_bytes():
+            size += len(piece)
+            if limit is not None and size > limit:
+                raise ResponseTooLarge(
+                    f"The response body is larger than max_response_bytes ({limit} bytes)",
+                    context={"url": self.url},
+                    help_text="Raise max_response_bytes, or read it with client.stream().",
+                )
+            parts.append(piece)
+        return b"".join(parts)
+
+    async def iter_bytes(self) -> AsyncIterator[bytes]:
+        """Yield the body as it arrives, decoded.
+
+        Stopping (`break`) and calling again goes on where it stopped. Two
+        readers waiting on one response at the same time is an error.
+        """
+        if self._content is not None:
+            if self._content:
+                yield self._content
+            return
+        while (piece := await self._next_piece()) is not None:
+            yield piece
+
+    async def _next_piece(self) -> bytes | None:
+        """The next decoded piece of the body, or None at its end."""
+        while True:
+            decoder = self._decoder
+            if decoder is not None and decoder.has_work:
+                # Decoding without waiting for input: let the loop run, and
+                # hold the deadline, at least once per YIELD_EVERY bytes.
+                self._unyielded += DECODE_PIECE
+                if self._unyielded >= YIELD_EVERY:
+                    self._unyielded = 0
+                    await asyncio.sleep(0)
+                    if self._deadline is not None and (
+                        asyncio.get_running_loop().time() >= self._deadline
+                    ):
+                        raise TimeoutError
+                if piece := decoder.step():
+                    return piece
+                continue
+            self._unyielded = 0
+            if self._ended:
+                return None
+            if self._closed or self._body is None:
+                raise ClientError("The response was closed before its body was read.")
+            if self._reading:
+                raise ClientError(
+                    "Another reader is already waiting on this response body.",
+                    help_text="Read a response from one task at a time.",
+                )
+            self._reading = True
+            try:
+                raw = await self._body.next_chunk(self._deadline, self._idle)
+            finally:
+                self._reading = False
+            if raw is None:
+                self._ended = True
+                if decoder is not None:
+                    self._decoder = None
+                    decoder.end()
+                continue
+            if not raw:
+                continue
+            if not self._decided:
+                # Decided at the first body byte: an empty body (HEAD, 204,
+                # 304) is never decoded.
+                self._decoder = decoder = decoder_for(self.headers)
+                self._decided = True
+            if decoder is None:
+                return raw
+            decoder.push(raw)
+
+    async def iter_lines(self) -> AsyncIterator[str]:
+        """Yield the body as text lines, without their line endings."""
+        if self._content is not None:
+            lines = self.text.split("\n")
+            if lines[-1] == "":
+                lines.pop()
+            for line in lines:
+                yield line.removesuffix("\r")
+            return
+        if self._lines_decoder is None:
+            self._lines_decoder = codecs.getincrementaldecoder(_charset(self.headers))(
+                errors="replace"
+            )
+        while True:
+            line, sep, rest = self._lines.partition("\n")
+            if sep:
+                self._lines = rest
+                yield line.removesuffix("\r")
+                continue
+            chunk = await self._next_piece()
+            if chunk is None:
+                tail = self._lines + self._lines_decoder.decode(b"", final=True)
+                self._lines = ""
+                if tail:
+                    yield tail.removesuffix("\r")
+                return
+            self._lines += self._lines_decoder.decode(chunk)
+
+    async def iter_events(self) -> AsyncIterator[dict[str, str]]:
+        """Parse `text/event-stream` into dicts (keys such as `event`, `id`, `data`)."""
+        if self._content is not None:
+            for raw in _split_events(self._content)[0]:
+                yield _parse_event(raw)
+            return
+        while True:
+            events, self._events = _split_events(self._events, first_only=True)
+            if events:
+                yield _parse_event(events[0])
+                continue
+            chunk = await self._next_piece()
+            if chunk is None:
+                return
+            self._events += chunk
+
+    async def _finish(self) -> None:
+        """The body was read to the end: release the connection."""
+        if not self._closed and self._body is not None:
+            self._closed = True
+            await self._body.finish(self._deadline)
+
+    async def aclose(self) -> None:
+        """Stop reading: the exchange ends here (on HTTP/1.1 the connection closes)."""
+        if not self._closed and self._body is not None:
+            self._closed = True
+            await self._body.close(self._deadline)
+
+    async def _abort(self) -> None:
+        """End the exchange because of an error: nothing waits."""
+        if not self._closed and self._body is not None:
+            self._closed = True
+            await self._body.close(self._deadline, failed=True)
+
+    # -- reading the result ---------------------------------------------------
+
+    @property
+    def text(self) -> str:
+        return self.content.decode(_charset(self.headers), errors="replace")
+
+    def json(self) -> Any:
+        return json_loads(self.content)
+
+    @property
+    def ok(self) -> bool:
+        return self.status_code < 400
+
+    @property
+    def reason_phrase(self) -> str:
+        try:
+            return HTTPStatus(self.status_code).phrase
+        except ValueError:
+            return ""
+
+    @property
+    def is_redirect(self) -> bool:
+        return (
+            self.status_code in REDIRECT_STATUSES
+            and self.headers.get("location") is not None
+        )
+
+    @property
+    def cookies(self) -> dict[str, str]:
+        """Cookies this response set (name → value; empty values left out)."""
+        return parse_set_cookie_headers(self.headers.getlist("set-cookie"))
+
+    def raise_for_status(self) -> Self:
+        if self.status_code >= 400:
+            raise StatusError(
+                f"{self.status_code} {self.reason_phrase}: {self.text}", response=self
+            )
+        return self
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} [{self.status_code}] {self.url}>"
+
+
+def _split_events(
+    buffer: bytes, *, first_only: bool = False
+) -> tuple[list[bytes], bytes]:
+    """Complete events at the front of `buffer` (blank-line separated), and the rest."""
+    events: list[bytes] = []
+    while True:
+        idx = buffer.find(b"\r\n\r\n")
+        sep_len = 4
+        if idx < 0:
+            idx = buffer.find(b"\n\n")
+            sep_len = 2
+        if idx < 0:
+            return events, buffer
+        events.append(buffer[:idx])
+        buffer = buffer[idx + sep_len :]
+        if first_only:
+            return events, buffer
+
+
+def _parse_event(raw: bytes) -> dict[str, str]:
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    data_lines: list[str] = []
+    ev: dict[str, str] = {}
+    for line in text.split("\n"):
+        if not line or line.startswith(":"):
+            continue
+        if line.startswith(" "):
+            if data_lines:
+                data_lines[-1] += line[1:]
+            continue
+        if ":" in line:
+            fld, _, rest = line.partition(":")
+            rest = rest.lstrip(" ")
+        else:
+            fld, rest = line, ""
+        fld = fld.strip()
+        if fld == "data":
+            data_lines.append(rest)
+        elif fld in ("event", "id"):
+            ev[fld] = rest
+    if data_lines:
+        ev["data"] = "\n".join(data_lines)
+    return ev

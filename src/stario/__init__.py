@@ -14,6 +14,8 @@ from stario import App, Context, Route, Span, Writer, h
 - **Process:** `serve` — async HTTP server; wrap with `asyncio.run` or `uvloop.run`; `ServerConfig`
 - **Middleware / realtime:** `Handler`, `Middleware`, `Relay`
 - **Types:** `JsonValue`
+- **Outside calls:** `Client`, `Transport` (loaded on first use, so
+  `import stario` does not load the client)
 
 Other feature areas stay in their modules: `stario.datastar` (`at`, `data`,
 `SSE`, `read_signals`, `is_datastar`, `literal`), `stario.markup` (`svg`,
@@ -25,6 +27,7 @@ with `app.use("/api", mw)` on a path prefix.
 """
 
 from importlib.metadata import version as _package_version
+from typing import TYPE_CHECKING
 
 __version__ = _package_version("stario")
 
@@ -42,9 +45,27 @@ from stario.markup import html as h
 from stario.relay import Relay
 from stario.telemetry import Span
 
+if TYPE_CHECKING:
+    from stario.http.client import Client, Transport
+
+# Loaded on first use: a server that never calls out does not import the client.
+_LAZY = {"Client": "stario.http.client", "Transport": "stario.http.client"}
+
+
+def __getattr__(name: str):
+    if module := _LAZY.get(name):
+        import importlib
+
+        value = getattr(importlib.import_module(module), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module 'stario' has no attribute {name!r}")
+
+
 __all__ = [
     "App",
     "Assets",
+    "Client",
     "Context",
     "Files",
     "Handler",
@@ -58,6 +79,7 @@ __all__ = [
     "SafeString",
     "ServerConfig",
     "Span",
+    "Transport",
     "Writer",
     "__version__",
     "baked",

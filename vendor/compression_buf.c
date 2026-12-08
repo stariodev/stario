@@ -715,6 +715,14 @@ struct StarioZstdDecoder {
     unsigned char* out;
     size_t out_cap;
     int finished;
+    /* The bounded push checks each frame's declared content size against
+       its output, whatever the split of the input: the first header bytes
+       of the frame, its size once known, and what it produced so far. */
+    unsigned char hdr[18];
+    size_t hdr_len;
+    int size_state; /* 0: reading the header, 1: size known, 2: no size */
+    unsigned long long size;
+    unsigned long long produced;
 };
 
 static STARIO_TLS unsigned char* brotli_dec_scratch = NULL;
@@ -827,6 +835,191 @@ static int zstd_decode_into(
             return -1;
         }
     }
+}
+
+/* Bounded pushes: decode at most max_out bytes (max_out > 0) and report how
+   much input was taken. A caller that counts decoded bytes against a limit
+   calls again with the rest of the input (or none, to drain what the
+   decoder holds) while the output came back full; a small compressed body
+   can then never expand past the limit in one call. */
+static int ensure_cap(unsigned char** buf, size_t* cap, size_t need) {
+    unsigned char* next;
+    if (*cap >= need) {
+        return 0;
+    }
+    next = (unsigned char*)realloc(*buf, need);
+    if (next == NULL) {
+        return -1;
+    }
+    *buf = next;
+    *cap = need;
+    return 0;
+}
+
+int stario_brotli_decoder_push_bounded(
+    StarioBrotliDecoder* decoder,
+    const unsigned char* in,
+    size_t in_len,
+    size_t max_out,
+    size_t* consumed,
+    const unsigned char** out,
+    size_t* out_len
+) {
+    size_t available_in = in_len;
+    const unsigned char* next_in = in;
+    size_t available_out;
+    unsigned char* next_out;
+    BrotliDecoderResult rc;
+
+    if (
+        decoder == NULL || decoder->state == NULL || max_out == 0 ||
+        consumed == NULL || out == NULL || out_len == NULL ||
+        (in == NULL && in_len != 0)
+    ) {
+        return -1;
+    }
+    *out = NULL;
+    *out_len = 0;
+    *consumed = 0;
+    if (decoder->finished) {
+        return in_len == 0 ? 0 : -1;
+    }
+    if (ensure_cap(&decoder->out, &decoder->out_cap, max_out) != 0) {
+        return -1;
+    }
+    available_out = max_out;
+    next_out = decoder->out;
+    rc = BrotliDecoderDecompressStream(
+        decoder->state, &available_in, &next_in, &available_out, &next_out, NULL
+    );
+    *consumed = in_len - available_in;
+    *out = decoder->out;
+    *out_len = max_out - available_out;
+    if (rc == BROTLI_DECODER_RESULT_SUCCESS) {
+        decoder->finished = 1;
+        return available_in == 0 ? 0 : -1;
+    }
+    if (
+        rc == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT ||
+        rc == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT
+    ) {
+        return 0;
+    }
+    return -1;
+}
+
+static void zstd_track(
+    StarioZstdDecoder* decoder,
+    const unsigned char* consumed,
+    size_t consumed_len,
+    size_t produced
+) {
+    unsigned long long size;
+    size_t take;
+
+    decoder->produced += produced;
+    if (decoder->size_state != 0 || consumed_len == 0) {
+        return;
+    }
+    take = sizeof(decoder->hdr) - decoder->hdr_len;
+    if (take > consumed_len) {
+        take = consumed_len;
+    }
+    memcpy(decoder->hdr + decoder->hdr_len, consumed, take);
+    decoder->hdr_len += take;
+    size = ZSTD_getFrameContentSize(decoder->hdr, decoder->hdr_len);
+    if (size != ZSTD_CONTENTSIZE_ERROR) {
+        decoder->size = size;
+        decoder->size_state = 1;
+    } else if (decoder->hdr_len == sizeof(decoder->hdr)) {
+        decoder->size_state = 2; /* zstd itself reports a bad header */
+    }
+}
+
+/* A frame ended: its output must match the size its header declared. */
+static int zstd_frame_end(StarioZstdDecoder* decoder) {
+    int ok = !(
+        decoder->size_state == 1 &&
+        decoder->size != ZSTD_CONTENTSIZE_UNKNOWN &&
+        decoder->size != decoder->produced
+    );
+    decoder->hdr_len = 0;
+    decoder->size_state = 0;
+    decoder->produced = 0;
+    return ok ? 0 : -1;
+}
+
+int stario_zstd_decoder_push_bounded(
+    StarioZstdDecoder* decoder,
+    const unsigned char* in,
+    size_t in_len,
+    size_t max_out,
+    size_t* consumed,
+    const unsigned char** out,
+    size_t* out_len
+) {
+    ZSTD_inBuffer input;
+    ZSTD_outBuffer output;
+    size_t remaining;
+
+    if (
+        decoder == NULL || decoder->dctx == NULL || max_out == 0 ||
+        consumed == NULL || out == NULL || out_len == NULL ||
+        (in == NULL && in_len != 0)
+    ) {
+        return -1;
+    }
+    *out = NULL;
+    *out_len = 0;
+    *consumed = 0;
+    if (ensure_cap(&decoder->out, &decoder->out_cap, max_out) != 0) {
+        return -1;
+    }
+    input.src = in;
+    input.size = in_len;
+    input.pos = 0;
+    output.dst = decoder->out;
+    output.size = max_out;
+    output.pos = 0;
+    if (in_len > 0) {
+        decoder->finished = 0;
+    }
+    while (output.pos < output.size) {
+        size_t in_before = input.pos;
+        size_t out_before = output.pos;
+        /* While a frame header is read, zstd gets one byte per call: when
+           a whole frame is in one call, zstd takes a single-pass shortcut
+           that checks more than its streaming path, so the outcome would
+           depend on how the input was split. */
+        input.size = (decoder->size_state == 0 && in_len - input.pos > 1)
+            ? input.pos + 1
+            : in_len;
+        remaining = ZSTD_decompressStream(decoder->dctx, &output, &input);
+        input.size = in_len;
+        if (ZSTD_isError(remaining)) {
+            return -1;
+        }
+        zstd_track(
+            decoder,
+            in + in_before,
+            input.pos - in_before,
+            output.pos - out_before
+        );
+        if (remaining == 0 && zstd_frame_end(decoder) != 0) {
+            return -1;
+        }
+        if (remaining == 0 && input.pos == input.size) {
+            decoder->finished = 1;
+            break;
+        }
+        if (input.pos == input.size && output.pos < output.size) {
+            break;
+        }
+    }
+    *consumed = input.pos;
+    *out = decoder->out;
+    *out_len = output.pos;
+    return 0;
 }
 
 uint32_t stario_brotli_decoder_version(void) {

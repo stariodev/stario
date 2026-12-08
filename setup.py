@@ -380,6 +380,17 @@ extensions = [
         ],
         include_dirs=list(include_dirs),
     ),
+    Extension(
+        "stario_cython.client",
+        sources=[
+            "src/stario_cython/client.pyx",
+            "vendor/llhttp/src/llhttp.c",
+            "vendor/llhttp/src/http.c",
+            "vendor/llhttp/src/api.c",
+            "vendor/llhttp/src/stario_alloc.c",
+        ],
+        include_dirs=list(include_dirs),
+    ),
 ]
 
 setup(
