@@ -2,7 +2,7 @@
 
 Status: design, December 2026. Nothing here is built. This note proposes the
 client's public surface and the change to `TestClient`, and keeps the reasons.
-Section 9 lists what is still to decide.
+Section 10 lists what is decided and what is still open.
 
 ## 1. The idea
 
@@ -22,52 +22,76 @@ Three things make this worth doing:
   Stario app has both in memory.
 - **Outside calls cost more than they should.** Measured on one machine
   (peak memory at import, on top of Stario): `httpx` +5 MB, `niquests`
-  +14 MB, the `anthropic` SDK +68 MB, `pydantic_ai` +37 MB. Four apps call
-  out today.
+  +14 MB, the `anthropic` SDK +68 MB, `pydantic_ai` +37 MB. Three deployed
+  apps import an HTTP client today.
 
-## 2. What the client must be
+The client should feel like any other: someone who knows `httpx` reads the
+code without help. Underneath, each default is a decision with a reason, and
+the structure comes from Go's `net/http`, which has the cleanest split of any
+client we looked at.
 
-- **Async only.** One way to call, the same as handlers.
-- **HTTP/2 first.** Over TLS it offers `h2` and `http/1.1` and uses what the
-  server picks. One connection per origin carries every concurrent request,
-  so there is no pool to tune and no handshake per parallel call.
-- **Safe by default.** Certificates are checked, redirects are not followed,
-  every exchange has a deadline, and a response has a size limit.
-- **Free when unused.** `import stario` must not load the client, and
-  `import stario.client` must not load routing, markup or Datastar.
-- **The same in tests.** `TestClient` is this client on an in-memory
-  connection. There is one request writer and one response reader.
+## 2. What we take from Go and from httpx
+
+Checked against `go doc net/http` (Go 1.25) and `httpx` 0.28.1.
+
+| Source | What it does | What we do |
+| --- | --- | --- |
+| Go | `Client` is policy (redirects, cookie jar, timeout). `Transport` is connections (TLS, protocols, proxy, limits). | The same two objects, with the same split. |
+| Go | `RoundTripper`: one method, request in, response out. It must not interpret the response, follow redirects, or touch cookies, and an error means "no response". | The same contract, as a function type. Client middleware wraps it, as server middleware wraps a handler. |
+| Go | `Client.Timeout` covers the connect, every redirect and reading the body. Zero means no timeout, which is the best-known mistake in Go clients. | One `timeout` with that meaning. The default is 30 s, never "none". |
+| Go | The caller must close and drain `Response.Body`, or the connection is not reused. | A response is whole by default. A stream is a context manager, so it cannot leak. |
+| Go | Redirects: followed, at most 10. `Authorization` and `Cookie` are dropped when the redirect leaves the domain. `CheckRedirect` is a function. | Off by default (as httpx). When on: at most 10, the same header rule, and a function can decide. |
+| Go | `Jar == nil` means no cookies. | The same: no jar unless one is given. |
+| Go | A request is retried only on a connection that worked before, when it is idempotent (GET, HEAD, OPTIONS, TRACE, or it carries `Idempotency-Key`) and its body can be sent again. | The same rule, plus HTTP/2 streams the server says it did not process. |
+| Go | Proxies come from `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` by default. httpx does the same (`trust_env=True`). | The same, with `trust_env=False` to turn it off. |
+| Go | HTTP/2 over TLS by default. An HTTP/2 connection can die silently unless pings are configured, and they are off by default. | HTTP/2 over TLS by default, and pings on by default. |
+| Go | Compression is transparent, unless the caller set `Accept-Encoding`; then the caller gets the raw bytes. | The same rule, with zstd, Brotli and gzip. |
+| Go | `httptrace` reports DNS, connect, TLS, connection reuse and first byte. | The same moments, as events on the request's span. |
+| httpx | Method names and arguments: `get`, `post`, `stream`, `params`, `json`, `data`, `files`, `content`, `headers`, `cookies`, `base_url`, `follow_redirects`. | The same names. `TestClient` already uses them. |
+| httpx | `Timeout(5.0)` applies to each connect, read and write, not to the whole call. A slow drip never times out. | A total `timeout`, and a separate `idle_timeout` for gaps. |
+| httpx | `http2=False` unless an extra is installed. | HTTP/2 is the default and needs nothing installed. |
+| httpx | Sync and async clients, 20 exception classes, `Limits`, `mounts`, `event_hooks`, `auth` flows. | Async only, 5 errors, one limit, middleware in place of hooks and auth. |
 
 ## 3. Public surface
 
-The surface is the one `TestClient` already has, which 20 apps' tests use
-today. Nothing new has to be learned.
+### Opening a client
 
 ```python
-from stario.client import Client
+from stario import App, Client, Span
 
 async def bootstrap(app: App, span: Span):
-    async with Client(base_url="https://api.example.com", timeout=30.0) as api:
+    async with Client(base_url="https://api.example.com", headers={"x-api-key": key}) as api:
         Books(api).register(app)
         yield
 ```
 
-A client is opened in bootstrap and passed to the objects that use it, like a
-database. It is never module state.
+- **The word is "client".** It is not a connection (it holds several, and
+  opens them only when a request needs one) and not a session (it keeps no
+  state unless a cookie jar is given). Go and httpx use the same word.
+- **`Client` sits beside `App`** in the root import. It is exported lazily, so
+  `import stario` does not load it (section 7).
+- **One per outside service,** opened in bootstrap and passed to the objects
+  that use it, like a database. Never module state, and no global default
+  client.
+- **Async only.** Stario runs on an event loop, and so does everything that
+  calls this. A script uses `asyncio.run`. A second, sync API would double the
+  surface for no user we have.
 
 ### Requests
 
 ```python
 response = await api.get("/books", params={"q": q}, span=c.span)
 response = await api.post("/books", json={"title": title}, timeout=10.0)
+
 response.status_code, response.headers, response.content, response.text
 response.json(), response.ok, response.raise_for_status()
+response.http_version, response.elapsed, response.url, response.history
 ```
 
 `request`, `get`, `query`, `head`, `post`, `put`, `patch`, `delete` and
-`options` take what `TestClient` takes: `params`, `headers`, `cookies`,
-`json`, `data`, `files`, `content`, `follow_redirects`, `timeout`. `content`
-also accepts an async iterator of bytes, for an upload that is not in memory.
+`options` take `params`, `headers`, `cookies`, `json`, `data`, `files`,
+`content`, `follow_redirects`, `timeout` and `span`. `content` also accepts an
+async iterator of bytes, for an upload that is not in memory.
 
 ### Streams
 
@@ -77,34 +101,79 @@ async with api.stream("POST", "/v1/messages", json=payload, idle_timeout=30.0) a
         ...
 ```
 
-`stream` returns as soon as the headers arrive. `iter_bytes`, `iter_events`
-and `body` read the rest. Leaving the block ends the exchange: on HTTP/2 the
-stream is reset and the connection stays; on HTTP/1.1 the connection closes.
-Cancelling the task does the same.
+`stream` returns as soon as the headers arrive. `iter_bytes`, `iter_lines`,
+`iter_events` and `body` read the rest. Leaving the block ends the exchange:
+on HTTP/2 the stream is reset and the connection stays; on HTTP/1.1 the
+connection closes. Cancelling the task does the same.
 
-### Settings
+### Client: policy
 
-| Setting | Default | Reason |
+| Argument | Default | Notes |
 | --- | --- | --- |
-| `timeout` | 30 s | Caps one whole exchange, as `TestClient.request_timeout` does. |
-| `connect_timeout` | 10 s | A dead host fails fast, whatever the exchange timeout is. |
-| `idle_timeout` (streams) | none | A long stream that stops sending is caught without capping its length. |
-| `follow_redirects` | `False` | A redirect can send credentials to another host. `TestClient` keeps `True`. |
-| `max_response_bytes` | 10 MiB | Same number as the server's request body limit. Streams are not limited. |
-| Cookie jar | off | A service client is not a browser. `TestClient` keeps it on. |
-| `tls` | system trust store, TLS 1.2+ | `ssl.create_default_context()`. No `certifi` dependency. |
-| `http2` | `True` | `False` forces HTTP/1.1. |
+| `base_url`, `headers`, `params` | none | Merged into every request. |
+| `timeout` | 30 s | One whole exchange: connect, redirects, body. `None` is allowed and has to be written. |
+| `idle_timeout` | none | The longest gap between bytes. For streams that run long but must not stall. |
+| `follow_redirects` | `False` | `True`, or a function `(next_request, history) -> bool`. |
+| `max_redirects` | 10 | Go's number. |
+| `cookies` | none | `True` for a jar in memory, or a `CookieJar`. The jar scopes cookies by domain, path, `Secure` and expiry. |
+| `max_response_bytes` | 10 MiB | For whole responses. Streams are not limited. |
+| `middleware` | none | See below. |
+| `transport` | a new `Transport()` | Pass one to share connections between clients. |
 
-There is no pool size setting. An HTTP/2 origin gets one connection and a
-second one only when the server's stream limit is reached. An HTTP/1.1 origin
-gets up to 8.
+`api.derive(base_url=..., headers=...)` returns a client with other policy on
+the same transport: one set of connections, several views of it.
+
+Redirects, when on, follow these rules whatever the function says:
+`Authorization`, `Cookie` and `Proxy-Authorization` are dropped when the
+redirect leaves the host; a redirect from `https` to `http` is not followed;
+303 becomes a GET; 307 and 308 repeat the body only if it can be sent again.
+
+### Transport: connections
+
+| Argument | Default | Notes |
+| --- | --- | --- |
+| `tls` | system trust store, TLS 1.2+ | `ssl.create_default_context()`. An `ssl.SSLContext` replaces it. There is no "do not verify" flag: turning verification off takes a context that says so. |
+| `http2` | `True` | `False` forces HTTP/1.1. See section 4. |
+| `connect_timeout` | 10 s | DNS, TCP and TLS together. |
+| `idle_connection_timeout` | 90 s | An unused connection closes after this. Go's number. |
+| `ping_after`, `ping_timeout` | 15 s, 15 s | HTTP/2: a connection with open streams that hears nothing gets a ping; no answer closes it. |
+| `max_connections_per_host` | 8 | HTTP/1.1 opens up to this many. HTTP/2 opens one, and another only when the server's stream limit is reached. |
+| `proxy` | from the environment | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`. A URL sets it; `trust_env=False` ignores the environment. HTTP proxies with `CONNECT`; no SOCKS. |
+| `max_header_bytes` | 64 KiB | A response head larger than this is refused. |
+
+### One contract, and middleware
+
+```python
+type Send = Callable[[Request], Awaitable[Response]]
+type ClientMiddleware = Callable[[Send], Send]
+```
+
+`Request` is a plain value: method, URL, headers, content, timeouts, span.
+`client.send(request)` is what every method above ends in. A transport is a
+`Send`. So is a client middleware's result, exactly as a server middleware
+turns a `Handler` into a `Handler`:
+
+```python
+def bearer(token: str) -> ClientMiddleware:
+    def wrap(send: Send) -> Send:
+        async def with_token(request: Request) -> Response:
+            request.headers.set("authorization", f"Bearer {token}")
+            return await send(request)
+        return with_token
+    return wrap
+```
+
+Auth, signing, rate limits, retries on a status and logging are all
+middleware. That is why the client has no `auth=` and no hooks. A transport
+follows Go's rule: it never interprets a response, and it raises only when
+there is no response.
 
 ### Errors
 
 | Error | When |
 | --- | --- |
 | `TimeoutError` | A deadline passed (the builtin, as `TestClient` raises today). |
-| `ConnectError` | DNS, TCP or TLS failed before a request was sent. |
+| `ConnectError` | DNS, TCP, TLS or the proxy failed before a request was sent. |
 | `ProtocolError` | The peer broke HTTP, or reset the stream. |
 | `ResponseTooLarge` | The body passed `max_response_bytes`. |
 | `StatusError` | `raise_for_status()` on a 4xx or 5xx; it carries the response. |
@@ -114,82 +183,111 @@ All but `TimeoutError` derive from `ClientError`. `raise_for_status` raises
 
 ### Retries
 
-The client retries only what HTTP guarantees was not processed: a request
-sent on a connection the server had just closed, or a stream the server
-refused (`REFUSED_STREAM`, or a stream id above `GOAWAY`'s last id). It does
-this once, silently, for any method. It never retries on a status code:
-whether a 429 or a 503 is safe to repeat is the caller's knowledge.
+The transport retries once, silently, and only where nothing can happen
+twice:
+
+- an HTTP/2 stream the server refused, or one above the last id in `GOAWAY`;
+- a request on a reused connection that failed before any response byte,
+  when the method is GET, HEAD, OPTIONS or TRACE, or the request carries an
+  `Idempotency-Key` header, and the body can be sent again.
+
+It never retries on a status code. Whether a 429 or a 503 is safe to repeat
+is the caller's knowledge, and it is a five-line middleware.
 
 ### Tracing
 
 Stario passes spans by hand and uses no context variables, so the client does
 the same. With `span=c.span`, a request is a step named `client.request`
-with the method, origin, path, status, protocol, bytes and time to first
-byte. Without it there is no span and no cost. The query string and headers
-are not recorded: they carry keys.
+with the method, origin, path, status, protocol, bytes, and events for DNS,
+connect, TLS, a reused connection and the first byte. Without it there is no
+span and no cost. The query string and headers are not recorded: they carry
+keys.
 
-## 4. `TestClient` on the same client
+## 4. HTTP/2
 
-`TestClient` keeps its constructor, its methods and its response types. What
-changes is underneath:
+The rule is to use the best protocol the other side supports, with no
+setting.
 
-| Today | After |
+- **`https://`**: TLS offers `h2`, then `http/1.1`, and the server picks. All
+  five model vendors we probed pick `h2`.
+- **`http://`**: there is no negotiation without TLS. Go, httpx and curl all
+  stay on HTTP/1.1 here unless told otherwise. This design goes one step
+  further: the first connection to a cleartext origin opens with the HTTP/2
+  preface. A server that speaks HTTP/2 (Stario does) carries on. Any other
+  server answers the preface with an HTTP/1.1 error or closes; the transport
+  then reconnects with HTTP/1.1 and remembers that for the origin. The
+  preface is not a request, so nothing can run twice. The cost is one wasted
+  connection per HTTP/1.1-only origin per process. `http2=False` skips it.
+- **One connection, many requests.** Requests to one origin share one HTTP/2
+  connection. There is no pool to size and no handshake per parallel call.
+- **Dead connections are found.** Pings are on (section 3). A client that
+  waits forever on a connection the network dropped is the known failure of
+  HTTP/2 clients.
+- **Server push is refused.** `SETTINGS_ENABLE_PUSH` is 0.
+
+## 5. `TestClient` on the same client
+
+`TestClient` keeps its constructor, its methods and its response types. With
+the split of section 3 it becomes very little: **a client whose transport is
+the app.**
+
+| Part | `Client` | `TestClient` |
+| --- | --- | --- |
+| Transport | TCP and TLS | An in-memory pair: the client protocol on one end, the app's `HttpProtocol` on the other |
+| `follow_redirects` | `False` | `True`, `max_redirects=20`, as today |
+| Cookie jar | none | On, as today |
+| Protocol | HTTP/2 where possible | HTTP/1.1 through 5.x; `http2=True` to run the server's HTTP/2 path |
+
+What moves and what goes:
+
+| Today in `stario.testing` | After |
 | --- | --- |
 | `request_bytes` writes HTTP/1.1 by hand | The client's request writer |
 | `ResponseReader` parses status, headers, lengths and chunks in Python | The client's response parser (llhttp, nghttp2) |
-| `prepare_request`, `encode.py`, `cookies.py`, redirect loop | Move into the client; `testing` imports them |
-| `MemoryTransport` holds one side | A pair: the client protocol on one end, `HttpProtocol` on the other |
-| HTTP/1.1 only | `TestClient(..., http2=True)` runs the server's HTTP/2 path |
+| `prepare_request`, `encode.py`, `cookies.py`, the redirect loop | Move into the client |
+| `MemoryTransport` holds one side | A pair |
 
-The client reaches a host through one function, `connect(origin)`, that
-returns a transport. The default opens TCP and TLS. `TestClient` supplies one
-that builds the in-memory pair for its app. Everything a test can see that a
-real client cannot (the handler task, the request span id, `disconnect`,
-`exchanges`) stays in `stario.testing`, fed by that connector.
-`TestResponse` and `TestStreamResponse` become the client's response types
-plus `span_id`.
+Everything a test can see that a real client cannot (the handler task, the
+request span id, `disconnect`, `exchanges`, the test tracer) stays in
+`stario.testing`, fed by the in-memory transport. `TestResponse` and
+`TestStreamResponse` are the client's response types plus `span_id`.
 
-The same connector is public for one more use: **a fake outside service is a
+The same transport is public for one more use: **a fake outside service is a
 Stario app.**
 
 ```python
-async with Client(base_url="https://api.vendor.com", app=fake_vendor) as api:
+async with Client(base_url="https://api.vendor.com", transport=AppTransport(fake_vendor)) as api:
     ...   # the code under test calls the vendor; the fake answers in memory
 ```
 
 That replaces `httpx.MockTransport` in app tests with handlers, which is the
 thing Stario users already know how to write.
 
-Rules for the change:
+The gate for this change: Stario's own tests and every app's tests pass
+unchanged. Virtual time keeps working (section 6).
 
-- **Stario's own tests and every app's tests pass unchanged.** That is the
-  gate. `TestClient` stays HTTP/1.1 by default through 5.x; the default can
-  move to HTTP/2 in 6.0.
-- **Virtual time still works.** See section 5.
-
-## 5. How it fits the core
+## 6. How it fits the core
 
 - **One clock per loop.** The client's deadlines (connect, exchange, idle,
-  keep-alive) are fields on the same `Connections` tick the server uses. No
-  `TimerHandle` per request, and `VirtualTimeLoop` tests of client timeouts do
-  not wait. (`docs/time-design.md`)
+  ping, idle connection) are fields on the same `Connections` tick the server
+  uses. No `TimerHandle` per request, and `VirtualTimeLoop` tests of client
+  timeouts do not wait. (`docs/time-design.md`)
 - **One loop per thread.** A `Client` is built once in bootstrap and shared.
   Its connections belong to the loop that opened them, so each worker loop has
   its own, and nothing crosses threads on the request path.
   (`docs/free-threading.md`)
 - **Cython.** A new extension, `stario_cython.client`: a client protocol on
-  the existing `HttpConnection` base, llhttp in response mode, an nghttp2
-  client session (`nghttp2_session_client_new`, `nghttp2_submit_request`, and
-  a data provider for request bodies; the callbacks are the ones the server
-  already binds). It is its own extension so a server that never calls out
-  does not load it.
+  the existing `HttpConnection` base, llhttp in response mode, and an nghttp2
+  client session with request submission and a data provider for request
+  bodies (the callbacks are the ones the server already binds). It is its own
+  extension so a server that never calls out does not load it.
 - **Shared, not copied.** `Headers`, cookie parsing, `stario.json`, the
   zstd, Brotli and gzip codecs, and the TLS rules.
 - **Datastar stays out.** `iter_events` reads server-sent events as HTTP
   defines them. Reading Datastar events from them stays in `stario.datastar`
   and `stario.testing`.
 
-## 6. Memory budget
+## 7. Memory budget
 
 Measured today on one machine: a bare interpreter is 19 MB, `import asyncio`
 brings it to 27 MB, and any Stario import brings it to 37 MB, because every
@@ -197,45 +295,68 @@ Stario module loads the rest (191 modules).
 
 Budgets this design commits to, each guarded by a test:
 
-1. `import stario` does not import `stario.client`, and the server's import
-   memory does not grow.
-2. `import stario.client` alone stays within 3 MB of `import asyncio`.
-3. An idle HTTP/2 connection and an open stream each have a measured cost,
-   written into `benchmarks/RESULTS.md`, compared with `httpx` on the same run.
+1. `import stario` does not import the client, and the server's import
+   memory does not grow. `stario.Client` resolves on first use.
+2. Importing the client alone stays within 3 MB of `import asyncio` (a
+   proposed number; nothing has been measured for it yet).
+3. An idle HTTP/2 connection and an open stream each have a measured cost.
 
 Budget 2 needs the import graph untangled first: today the Cython modules
 pull in the whole package. That work also lowers the 10 MB every app pays,
 and is worth doing on its own.
 
-## 7. Left out
+## 8. The benchmark
 
-Proxies, HTTP/3, WebSockets, a sync API, response caching, auth helpers
-beyond a header, cookie persistence, retries by status code, and HTTP/2
-server push (refused). Each can be added without changing the surface above.
+`httpx` is the bar, with `http2=True` and its `h2` extra, on the same run as
+Stario's client, added to `benchmarks/`:
 
-## 8. What sits on top, outside Stario
+- requests per second and latency: small JSON, a 50 KB page, 100 concurrent
+  requests to one origin, over HTTP/1.1 and HTTP/2, with TLS;
+- time to first byte on a new connection and on a reused one;
+- a server-sent stream of 10,000 events;
+- memory: import, an idle connection, 100 open streams.
+
+The client ships when it is at least level with `httpx` on every line.
+`aiohttp` runs in the same table as the fastest HTTP/1.1 client in Python,
+for reference and not as a gate.
+
+## 9. Left out, and what sits on top
+
+Left out: HTTP/3, WebSockets, SOCKS proxies, a sync API, response caching,
+cookie persistence to disk, and a public-suffix list for the cookie jar. Each
+can be added without changing the surface above.
 
 Calls to model vendors (Anthropic, OpenAI and others) are a separate package
 built on this client. Stario holds no vendor rules, as it holds no Datastar
 rules outside `stario.datastar`. Vendor APIs also change far more often than
-HTTP. What that package needs from the client is all in section 3: a JSON
-POST, headers, a deadline, events from a stream, and cancellation.
+HTTP. What that package needs is all in section 3: a JSON POST, headers, a
+deadline, events from a stream, cancellation, and a middleware for retries on
+429 and 5xx.
 
 The `stario-outside-api` skill in `stario-create` would move from `httpx` to
 this client and to fake apps in tests.
 
-## 9. To decide
+## 10. Decisions
 
-1. **Names.** `stario.client.Client`, or `stario.http.Client` beside `App`.
-2. **Cleartext HTTP/2.** The server recognizes the HTTP/2 preface on a plain
-   connection. Should the client use it for `http://` origins (app to app on
-   one host), or stay on HTTP/1.1 without TLS?
-3. **`follow_redirects` and the cookie jar** differ between `Client` and
-   `TestClient` in this design. One default for both is simpler to explain;
-   two is safer for real calls.
-4. **Release.** An addition in a 5.x minor, with the `TestClient` swap in
+Made by Adam, 8 December 2026:
+
+- `Client` sits beside `App`.
+- Defaults aim for the best protocol and performance; TLS is always obeyed.
+- The interface follows httpx; the structure and the parameters follow Go.
+- Redirect following, a cookie jar and similar behaviour are options.
+- Async only.
+- `httpx` is the benchmark.
+
+Still open:
+
+1. **Cleartext HTTP/2 by trying first** (section 4). It is the fastest
+   default and no mainstream client does it. The alternative is HTTP/1.1 for
+   `http://` unless `http2=True` is written.
+2. **Proxies from the environment by default.** Go and httpx do it. It means
+   a variable set on the host changes where an app's calls go.
+3. **Release.** An addition in a 5.x minor, with the `TestClient` change in
    the same release or the one after.
-5. **Proof before release.** Proposed: the existing suites unchanged; client
+4. **Proof before release.** Proposed: the existing suites unchanged; client
    against server over memory and loopback, HTTP/1.1 and HTTP/2, with and
    without TLS; malformed responses against the parser; an opt-in run against
-   real hosts; the three memory budgets.
+   real hosts; the memory budgets; the benchmark table.
