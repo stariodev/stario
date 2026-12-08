@@ -26,7 +26,12 @@ from stario.http.drain import cancel_pending, record_cancelled
 from stario.telemetry.core import Span, Tracer
 from stario.telemetry.env import tracer_from_env
 from stario.telemetry.spans import ProxySpan
-from stario_cython.protocol import Connections, HttpProtocol
+from stario_cython.protocol import (
+    Connections,
+    HttpProtocol,
+    bind_loop_connections,
+    loop_connections,
+)
 
 from .app import App
 from .bootstrap import AppRun, Bootstrap, run_app
@@ -433,6 +438,8 @@ class Server:
     ) -> asyncio.Server:
         loop = asyncio.get_running_loop()
         make_protocol = self.make_protocol
+        # Client deadlines on this loop share the server's tick.
+        bind_loop_connections(loop, connections)
 
         def protocol_factory() -> asyncio.Protocol:
             factory = (
@@ -507,6 +514,12 @@ class Server:
         idle_closed = sum(
             1 for protocol in list(connections) if protocol.close_if_idle()
         )
+        # Outgoing client connections of this loop: the idle ones close now,
+        # busy ones when their response ends (none is kept for reuse).
+        connections.drain_clients()
+        clients = loop_connections(loop)
+        if clients is not connections:
+            clients.drain_clients()
         if idle_closed:
             await asyncio.sleep(0)
 

@@ -170,6 +170,12 @@ cdef class HttpConnection:
     cdef void h2_abort(self, RequestExchange ex)
     cdef void h2_handler_finished(self, RequestExchange ex)
 
+cdef class Ticked:
+    """Something with deadlines that a loop's ``Connections`` tick checks (client side)."""
+    cdef Py_ssize_t _tick_index
+    cdef void tick(self, double now)
+    cdef void drain(self)
+
 cdef class AppState:
     cdef public bint host_routing
     cdef public bint shutting_down

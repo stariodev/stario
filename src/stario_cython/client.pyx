@@ -15,6 +15,12 @@ due, so nothing is ever pipelined. The parser is strict (no lenient flags):
 
 Errors are reported as text in ``failure``; the Python layer raises
 ``ProtocolError`` with it. This module imports nothing from ``stario.http``.
+
+Both classes here are ``Ticked``: a loop's ``Connections`` tick compares
+their deadlines in C, as it does the server's. ``Deadline`` holds one
+request's (connect, exchange, idle) and cancels the waiting task when one
+passes; a pooled ``ClientProtocol`` closes itself after
+``idle_close_after`` seconds unused. No ``TimerHandle`` anywhere.
 """
 
 from collections import deque
@@ -24,7 +30,7 @@ from libc.stdint cimport uint8_t
 from libc.string cimport strlen
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
 
-from stario_cython.exchange cimport Headers
+from stario_cython.exchange cimport Headers, Ticked
 from stario_cython.llhttp cimport (
     HPE_OK,
     HPE_PAUSED,
@@ -75,6 +81,14 @@ cdef enum:
     LINE_ENDS = 2
 
 DEFAULT_MAX_HEADER_BYTES = 64 * 1024
+
+# Which deadline of a ``Deadline`` passed.
+FIRED_NONE = 0
+FIRED_EXCHANGE = 1
+FIRED_IDLE = 2
+FIRED_CONNECT = 3
+# A response whose body nobody started to read, idle_connection_timeout after its head.
+FIRED_UNREAD = 4
 
 cdef object _settings_lock = Lock()
 cdef llhttp_settings_t* _SETTINGS = NULL
@@ -193,7 +207,123 @@ cdef int _cb_message_complete(llhttp_t* parser) noexcept:
     return (<ClientProtocol>stario_parser_get_data(parser))._on_message_complete()
 
 
-cdef class ClientProtocol:
+cdef void _abort(object transport):
+    """Drop the connection now; a transport without ``abort`` is closed."""
+    try:
+        transport.abort()
+    except NotImplementedError:
+        if not transport.is_closing():
+            transport.close()
+
+
+cdef class Deadline(Ticked):
+    """One request's deadlines, compared by the loop's tick.
+
+    - ``at``: loop time when the whole exchange must be over (0: none).
+    - ``connect_at``: loop time when the connection being opened must be
+      ready (0: not connecting).
+    - ``idle``: the longest gap, in seconds, while a wait is open (0: none),
+      measured from the loop time of the last progress. A gap is cut at the
+      first tick after it passed, or at the byte that ends it, whichever
+      comes first: never early, at most one tick late. The clock is read on
+      progress only when ``idle`` is set.
+
+    When one passes, ``fired`` says which. A waiting ``task`` (set only
+    while the request waits) is cancelled, and the waiting code turns that
+    into ``TimeoutError``. With no task waiting (a response nobody reads),
+    ``on_expire()`` runs instead: it ends the connection and takes this
+    deadline off the tick.
+    """
+
+    cdef public double at
+    cdef public double connect_at
+    cdef public double idle
+    cdef double _last
+    cdef object _time
+    cdef public object task
+    cdef public int fired
+    cdef public object on_expire
+    # False while connecting or waiting for a pool slot: no bytes are due,
+    # so the idle timeout does not run (connect_timeout and ``at`` do).
+    cdef public bint idle_on
+
+    def __init__(self, double at=0.0, double idle=0.0, object loop=None):
+        self.at = at
+        self.connect_at = 0.0
+        self.idle = idle
+        self._last = 0.0
+        self._time = loop.time if loop is not None else None
+        self.task = None
+        self.fired = FIRED_NONE
+        self.on_expire = None
+        self.idle_on = True
+
+    cdef void tick(self, double now):
+        cdef int kind
+        if self.fired != FIRED_NONE:
+            return
+        if self.at > 0.0 and now >= self.at:
+            kind = FIRED_EXCHANGE
+        elif self.connect_at > 0.0 and now >= self.connect_at:
+            kind = FIRED_CONNECT
+        elif (
+            self.idle > 0.0
+            and self.idle_on
+            and self.task is not None
+            and self._last > 0.0
+            and now - self._last >= self.idle
+        ):
+            kind = FIRED_IDLE
+        else:
+            return
+        self._fire(kind)
+
+    cdef void _fire(self, int kind):
+        cdef object on_expire
+        self.fired = kind
+        if self.task is not None:
+            self.task.cancel()
+            return
+        on_expire = self.on_expire
+        if on_expire is not None:
+            self.on_expire = None
+            on_expire()
+
+    cdef void _progress(self):
+        cdef double now
+        if (
+            self.idle <= 0.0
+            or not self.idle_on
+            or self._time is None
+            or self.fired != FIRED_NONE
+        ):
+            return
+        now = self._time()
+        if self.task is not None and self._last > 0.0 and now - self._last > self.idle:
+            # The gap this byte ends was already too long.
+            self._fire(FIRED_IDLE)
+            return
+        self._last = now
+
+    def progress(self):
+        """Bytes moved: the idle gap starts again (and is checked) now."""
+        self._progress()
+
+    def gap_passed(self):
+        """A wait just ended: True (and ``fired``) if it lasted past ``idle``."""
+        if self.idle <= 0.0 or not self.idle_on or self._time is None or self._last <= 0.0:
+            return False
+        if self.fired == FIRED_NONE and self._time() - self._last > self.idle:
+            self.fired = FIRED_IDLE
+        return self.fired == FIRED_IDLE
+
+    def rearm(self):
+        """A wait starts: the idle gap is measured from now."""
+        if self.idle > 0.0 and self._time is not None:
+            self._last = self._time()
+
+
+cdef class ClientProtocol(Ticked):
     """One HTTP/1.1 client connection: write a request, parse its response.
 
     The reader side is pull-based: ``wait()`` returns a future that resolves
@@ -238,6 +368,15 @@ cdef class ClientProtocol:
     cdef bint _reading_paused
     cdef bint _writing_paused
     cdef object _drain
+    # Pool bookkeeping (the network transport; ``AppTransport`` leaves them).
+    cdef bint _pooled
+    cdef bint _unread
+    cdef bint _no_reuse
+    cdef double _close_at
+    cdef public double idle_close_after
+    cdef public object on_lost
+    cdef public object pool_key
+    cdef public Deadline deadline
 
     def __cinit__(self):
         _bind_settings()
@@ -264,7 +403,73 @@ cdef class ClientProtocol:
         self._field = bytearray()
         self._value = bytearray()
         self._pairs = []
+        self._pooled = False
+        self._unread = False
+        self._no_reuse = False
+        self._close_at = 0.0
+        self.idle_close_after = 0.0
+        self.on_lost = None
+        self.pool_key = None
+        self.deadline = None
         self._clear_response()
+
+    # -- the tick (pooled connections) ------------------------------------
+
+    cdef void tick(self, double now):
+        cdef Deadline deadline
+        if not (self._pooled or self._unread) or self.idle_close_after <= 0.0:
+            return
+        if self._close_at == 0.0:
+            self._close_at = now + self.idle_close_after
+        elif now >= self._close_at:
+            if self._unread:
+                # A response handed out whose body nobody started to read:
+                # it holds a pool slot, so it ends as an idle connection does.
+                self._unread = False
+                deadline = self.deadline
+                if deadline is not None and deadline.task is None and deadline.fired == FIRED_NONE:
+                    deadline._fire(FIRED_UNREAD)  # ends the connection, unwatches
+                if not self.closed and self.transport is not None:
+                    _abort(self.transport)
+                return
+            self._pooled = False
+            self.close()
+
+    @property
+    def unread(self):
+        """True from the response head being handed out until its body is first read."""
+        return self._unread
+
+    @unread.setter
+    def unread(self, bint value):
+        self._unread = value
+        self._close_at = 0.0
+
+    cdef void drain(self):
+        # The loop's server is draining: no connection is kept for reuse.
+        self._no_reuse = True
+        if self._pooled:
+            self._pooled = False
+            self.close()
+
+    @property
+    def pooled(self):
+        """True while the connection waits in a pool; its idle deadline runs."""
+        return self._pooled
+
+    @pooled.setter
+    def pooled(self, bint value):
+        self._pooled = value
+        self._close_at = 0.0
+
+    def no_reuse(self):
+        """Never put this connection back in a pool."""
+        self._no_reuse = True
+
+    @property
+    def received(self):
+        """Whether any byte of the current response arrived."""
+        return self._fed > 0
 
     cdef void _clear_response(self):
         self.status_code = 0
@@ -305,6 +510,8 @@ cdef class ClientProtocol:
         cdef const char* reason
         if self._state == ST_FAILED or n == 0:
             return
+        if self.deadline is not None:
+            self.deadline._progress()
         if self._state == ST_IDLE or self._state == ST_DONE:
             # Bytes nobody asked for: this connection can carry no more.
             self._stray = True
@@ -351,17 +558,26 @@ cdef class ClientProtocol:
         return False
 
     def connection_lost(self, exc):
+        cdef object on_lost
         self.closed = True
+        self._pooled = False
+        self._unread = False
         self._end_of_input()
         self._wake()
         if self._drain is not None and not self._drain.done():
             self._drain.set_result(None)
+        on_lost = self.on_lost
+        if on_lost is not None:
+            self.on_lost = None
+            on_lost(self)
 
     def pause_writing(self):
         self._writing_paused = True
 
     def resume_writing(self):
         self._writing_paused = False
+        if self.deadline is not None:
+            self.deadline._progress()
         if self._drain is not None and not self._drain.done():
             self._drain.set_result(None)
 
@@ -381,8 +597,9 @@ cdef class ClientProtocol:
     cdef void _fail(self):
         self._state = ST_FAILED
         self._keep_alive = False
-        if self.transport is not None and not self.transport.is_closing():
-            self.transport.close()
+        if self.transport is not None:
+            # A peer that broke HTTP gets no graceful close.
+            _abort(self.transport)
         self._wake()
 
     cdef void _wake(self):
@@ -576,6 +793,7 @@ cdef class ClientProtocol:
         bint chunked=False,
         bint head=False,
         bint host_as_header=False,
+        bint absolute=False,
     ):
         """Write a request head (and a bytes body) after checking every byte.
 
@@ -585,6 +803,8 @@ cdef class ClientProtocol:
         ``ValueError`` before writing anything when a byte is not allowed.
         ``host_as_header`` checks ``authority`` as any header value instead
         of as a host (``TestClient`` sends a test's own ``host`` header).
+        ``absolute`` takes an ``http://`` target in absolute form (a request
+        to an HTTP proxy) and nothing else.
         """
         cdef bytearray out
         cdef Py_ssize_t i
@@ -605,7 +825,11 @@ cdef class ClientProtocol:
             raise ValueError("Pass a bytes body or chunked=True, not both.")
         if not _all_in(_TOKEN, method, False):
             raise ValueError(f"Invalid request method {method!r}: use a token such as GET.")
-        if not _all_in(_TARGET, target, False) or (target[0] != 0x2F and target != b"*"):
+        if not _all_in(_TARGET, target, False) or (
+            not target.startswith(b"http://")
+            if absolute
+            else (target[0] != 0x2F and target != b"*")
+        ):
             raise ValueError(
                 f"Invalid request target {target!r}: it must start with '/' and hold no "
                 "space or control character (percent-encode them)."
@@ -688,6 +912,7 @@ cdef class ClientProtocol:
     def read(self):
         """The next buffered body bytes, or None when none are buffered."""
         cdef bytes chunk
+        self._unread = False  # someone reads: the body is the caller's to finish
         if not self._chunks:
             return None
         chunk = self._chunks.popleft()
@@ -698,9 +923,25 @@ cdef class ClientProtocol:
         return chunk
 
     def close(self):
-        """Close the connection (a response that was not read to the end ends here)."""
-        if self.transport is not None and not self.transport.is_closing():
-            self.transport.close()
+        """Close the connection (a response that was not read to the end ends here).
+
+        A connection between exchanges with nothing left to write closes
+        gracefully; any other is aborted at once, so a peer that stopped
+        reading cannot hold the socket open while a close waits to flush.
+        """
+        cdef object transport = self.transport
+        cdef Py_ssize_t pending = 0
+        if transport is None:
+            return
+        try:
+            pending = transport.get_write_buffer_size()
+        except (AttributeError, NotImplementedError):
+            pending = 0
+        if (self._state == ST_IDLE or self._state == ST_DONE) and pending == 0:
+            if not transport.is_closing():
+                transport.close()
+        else:
+            _abort(transport)
 
     @property
     def head_ready(self):
@@ -719,4 +960,5 @@ cdef class ClientProtocol:
             and not self._stray
             and not self._chunks
             and not self.closed
+            and not self._no_reuse
         )

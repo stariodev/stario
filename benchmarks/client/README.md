@@ -1,6 +1,6 @@
 # Client benchmark
 
-Compares Stario's HTTP client (`from stario import Client`, not built yet)
+Compares Stario's HTTP client (`from stario import Client`; HTTP/1.1 only so far)
 with `httpx` and `aiohttp` against one local origin. It implements section 9
 of [`docs/client-design.md`](../../docs/client-design.md). The `httpx` and
 `aiohttp` lanes run today. The two Stario lanes switch on by themselves when
@@ -139,11 +139,10 @@ All times are measured on the client side of loopback.
   core count, and for Python 3.14 and 3.14t. This harness runs one build at a
   time (whichever `uv run` selects) and only the server uses `STARIO_THREADS`
   (pinned to 1). The client side of the thread comparison needs the client.
-- The Stario lane uses the surface of the design and has not run: it passes
-  `Transport(tls=..., http2=..., cleartext_http2=...)` to `Client(transport=...)`,
-  imports `Transport` from `stario` (falling back to `stario.client`), reads a
-  streamed body with `await response.body()`, and enters and leaves the client
-  with `async with`. Change `StarioLane` when the real names differ.
+- The `stario h1` lane runs since client stage 2 (real connections, HTTP/1.1
+  pool), with no change to `StarioLane`. `stario h2` waits for stage 3: until
+  then the transport speaks HTTP/1.1 only, so the harness's protocol check
+  fails that lane. Run `--lanes 'httpx h1,aiohttp h1,stario h1'`.
 - A directory named `results/` is ignored by git (`benchmarks/.gitignore`), so
   JSON files written there stay local. Keep a baseline outside the repo, or
   quote the table in the change that needs it. Spread between rounds can reach

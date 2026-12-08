@@ -9,7 +9,8 @@ what `finish` and `close` do with the connection.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable, Awaitable
+from collections.abc import AsyncIterable, Awaitable, Callable
+from typing import Any
 from urllib.parse import urlsplit
 
 from stario.http.client.errors import ProtocolError
@@ -35,14 +36,24 @@ def wire_target(url: str) -> tuple[bytes, bytes]:
 
 
 def start_request(
-    protocol: ClientProtocol, request: Request, *, host: str | None = None
+    protocol: ClientProtocol,
+    request: Request,
+    *,
+    host: str | None = None,
+    proxy_authorization: bytes | None = None,
+    absolute: bool = False,
 ) -> AsyncIterable[bytes] | None:
     """Write the head and a bytes body; return an async body still to send.
 
     `host` replaces the URL's authority in the `Host` line; only `TestClient`
-    passes one (a test's own `host` header).
+    passes one (a test's own `host` header). `absolute` writes the target in
+    absolute form, for a request to an HTTP proxy, with `proxy_authorization`
+    (if any) as that hop's `Proxy-Authorization`; the request's own headers
+    are not changed.
     """
     target, authority = wire_target(request.url)
+    if absolute:
+        target = request.url.encode("ascii")
     content = request.content
     stream: AsyncIterable[bytes] | None = None
     body: bytes | None
@@ -61,6 +72,12 @@ def start_request(
         for name, value in request.headers.unsafe_items():
             if name != b"host":
                 headers.unsafe_add(name, value)
+    if proxy_authorization is not None:
+        headers = Headers()
+        for name, value in request.headers.unsafe_items():
+            if name != b"proxy-authorization":
+                headers.unsafe_add(name, value)
+        headers.unsafe_add(b"proxy-authorization", proxy_authorization)
     protocol.send_request(
         request.method.encode("latin-1"),
         target,
@@ -70,6 +87,7 @@ def start_request(
         stream is not None,
         request.method == "HEAD",
         host is not None,
+        absolute,
     )
     return stream
 
@@ -104,20 +122,25 @@ async def _within[T](
         raise TimeoutError from None
 
 
+type Within = Callable[[Awaitable[Any], float | None, float | None], Awaitable[Any]]
+
+
 async def send_chunks(
     protocol: ClientProtocol,
     stream: AsyncIterable[bytes],
     deadline: float | None,
     idle: float | None,
+    within: Within = _within,
 ) -> None:
     """Send an async body chunked, under the exchange deadline and the idle limit.
 
-    Stops early when the response failed, closed or already ended.
+    Stops early when the response failed, closed or already ended. `within`
+    waits under the deadlines (the network transport's waits on the tick).
     """
     iterator = aiter(stream)
     while True:
         try:
-            piece = await _within(anext(iterator), deadline, idle)
+            piece = await within(anext(iterator), deadline, idle)
         except StopAsyncIteration:
             break
         if not isinstance(piece, (bytes, bytearray, memoryview)):
@@ -130,8 +153,10 @@ async def send_chunks(
             protocol.close()
             return
         if (drain := protocol.drain_waiter()) is not None:
-            await _within(asyncio.shield(drain), deadline, idle)
+            await within(asyncio.shield(drain), deadline, idle)
         protocol.send_chunk(bytes(piece))
+        if protocol.deadline is not None:
+            protocol.deadline.progress()
     protocol.end_chunks()
 
 
@@ -168,6 +193,9 @@ class H1Body:
     def __init__(self, protocol: ClientProtocol) -> None:
         self.protocol = protocol
 
+    async def _wait(self, deadline: float | None, idle: float | None) -> None:
+        await wait_progress(self.protocol, deadline, idle)
+
     def _check(self) -> None:
         protocol = self.protocol
         if protocol.failure is not None:
@@ -182,7 +210,7 @@ class H1Body:
                 raise ProtocolError(
                     "The connection closed before the response head arrived"
                 )
-            await wait_progress(protocol, deadline, idle)
+            await self._wait(deadline, idle)
 
     async def next_chunk(
         self, deadline: float | None, idle: float | None
@@ -199,7 +227,7 @@ class H1Body:
                 raise ProtocolError(
                     "The connection closed in the middle of the response body"
                 )
-            await wait_progress(protocol, deadline, idle)
+            await self._wait(deadline, idle)
 
     async def finish(self, deadline: float | None) -> None:
         if not self.protocol.reusable:

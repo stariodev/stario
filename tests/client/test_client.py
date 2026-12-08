@@ -127,10 +127,17 @@ async def test_a_closed_client_refuses_requests() -> None:
         await api.get("/echo")
 
 
-async def test_the_network_transport_is_not_built_yet() -> None:
-    async with Client(base_url="https://example.com") as api:
+async def test_the_default_transport_is_the_network() -> None:
+    # Stage 1 checked the stub here; stage 2 built the transport, so this now
+    # shows a real connection attempt: nothing listens on a fresh port.
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    async with Client(base_url=f"http://127.0.0.1:{port}") as api:
         assert isinstance(api.transport, Transport)
-        with pytest.raises(ConnectError, match="AppTransport"):
+        with pytest.raises(ConnectError, match="Could not connect"):
             await api.get("/")
 
 

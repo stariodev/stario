@@ -1,0 +1,295 @@
+"""Opening one connection: DNS, TCP, a proxy tunnel, TLS.
+
+Each step is its own call so that the request's span gets an event for each
+(`client.dns`, `client.connect`, `client.tls`), and so that a proxy tunnel
+and a direct connection share the TLS step. The whole of it runs under the
+request's `Deadline` (`connect_at` and the exchange deadline), so a stall at
+any step is cut by the loop's tick.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+import ssl
+from typing import Any
+
+from stario.http.client.errors import ConnectError
+from stario.http.client.proxy import Proxy
+from stario_cython.client import ClientProtocol
+
+# Proxies answer CONNECT with a short head; refuse a longer one.
+_MAX_CONNECT_HEAD = 16 * 1024
+
+
+class Route:
+    """Where a connection for one origin goes: directly, or through a proxy."""
+
+    __slots__ = ("host", "port", "proxy", "scheme", "tls")
+
+    def __init__(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        proxy: Proxy | None,
+        tls: ssl.SSLContext | None,
+    ) -> None:
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.proxy = proxy
+        self.tls = tls
+
+    @property
+    def absolute_form(self) -> bool:
+        """Requests go to an HTTP proxy in absolute form (an `http` target via a proxy)."""
+        return self.proxy is not None and self.scheme == "http"
+
+    def __repr__(self) -> str:
+        via = f" via {self.proxy.url}" if self.proxy is not None else ""
+        return f"<Route {self.scheme}://{self.host}:{self.port}{via}>"
+
+
+class _Dial(asyncio.Protocol):
+    """The socket's protocol until it is handed over: collects a CONNECT answer."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.transport: Any = None
+        self.buffer = bytearray()
+        self.lost = False
+        self.waiter: asyncio.Future[None] | None = None
+
+    def connection_made(self, transport: Any) -> None:
+        self.transport = transport
+
+    def data_received(self, data: bytes) -> None:
+        self.buffer += data
+        self._wake()
+
+    def eof_received(self) -> bool:
+        self.lost = True
+        self._wake()
+        return False
+
+    def connection_lost(self, exc: BaseException | None) -> None:
+        self.lost = True
+        self._wake()
+
+    def wait(self) -> asyncio.Future[None]:
+        self.waiter = self.loop.create_future()
+        return self.waiter
+
+    def _wake(self) -> None:
+        if self.waiter is not None and not self.waiter.done():
+            self.waiter.set_result(None)
+
+
+def _ip_literal(host: str) -> bool:
+    try:
+        socket.inet_pton(socket.AF_INET6 if ":" in host else socket.AF_INET, host)
+    except OSError:
+        return False
+    return True
+
+
+async def _resolve(
+    loop: asyncio.AbstractEventLoop, host: str, port: int, span: Any
+) -> list[tuple[int, str]]:
+    if _ip_literal(host):
+        return [(socket.AF_INET6 if ":" in host else socket.AF_INET, host)]
+    try:
+        infos = await loop.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
+        )
+    except socket.gaierror as exc:
+        raise ConnectError(
+            f"Could not resolve the host {host!r}: {exc.strerror or exc}",
+            context={"host": host},
+            help_text="Check the host name in the URL, and this machine's DNS.",
+        ) from exc
+    addresses: list[tuple[int, str]] = []
+    for family, _type, _proto, _name, sockaddr in infos:
+        entry = (family, str(sockaddr[0]))
+        if entry not in addresses:
+            addresses.append(entry)
+    if span is not None:
+        span.event(
+            "client.dns",
+            {"server.address": host, "client.dns.addresses": len(addresses)},
+        )
+    return addresses
+
+
+async def _tcp(
+    loop: asyncio.AbstractEventLoop, host: str, port: int, span: Any
+) -> tuple[asyncio.Transport, _Dial]:
+    """A TCP connection to the first address that answers (in DNS order)."""
+    errors: list[str] = []
+    for family, address in await _resolve(loop, host, port, span):
+        dial = _Dial(loop)
+        try:
+            transport, _ = await loop.create_connection(
+                lambda dial=dial: dial, address, port, family=family
+            )
+        except OSError as exc:
+            errors.append(f"{address}: {exc.strerror or exc}")
+            continue
+        if span is not None:
+            span.event(
+                "client.connect",
+                {"network.peer.address": address, "network.peer.port": port},
+            )
+        return transport, dial
+    raise ConnectError(
+        f"Could not connect to {host}:{port} ({'; '.join(errors) or 'no address'})",
+        context={"host": host, "port": port},
+        help_text="Check that the server is running and that the port is right.",
+    )
+
+
+async def _tunnel(
+    transport: asyncio.Transport, dial: _Dial, route: Route, proxy: Proxy
+) -> None:
+    """`CONNECT host:port` through the proxy; returns once it answered 2xx."""
+    authority = (
+        f"[{route.host}]:{route.port}"
+        if ":" in route.host
+        else f"{route.host}:{route.port}"
+    ).encode("ascii")
+    head = b"CONNECT " + authority + b" HTTP/1.1\r\nhost: " + authority + b"\r\n"
+    if proxy.authorization is not None:
+        head += b"proxy-authorization: " + proxy.authorization + b"\r\n"
+    transport.write(head + b"\r\n")
+    while True:
+        end = dial.buffer.find(b"\r\n\r\n")
+        if end >= 0:
+            break
+        if len(dial.buffer) > _MAX_CONNECT_HEAD:
+            raise ConnectError(
+                f"The proxy {proxy.url} answered CONNECT with a head over "
+                f"{_MAX_CONNECT_HEAD} bytes",
+                help_text="Check the proxy URL: this does not look like an HTTP proxy.",
+            )
+        if dial.lost:
+            raise ConnectError(
+                f"The proxy {proxy.url} closed the connection during CONNECT",
+                help_text="Check the proxy URL and that the proxy allows this target.",
+            )
+        await dial.wait()
+    if len(dial.buffer) > end + 4:
+        raise ConnectError(
+            f"The proxy {proxy.url} sent bytes after its CONNECT answer",
+            help_text="The proxy is not a plain HTTP CONNECT proxy.",
+        )
+    status_line = bytes(dial.buffer[: dial.buffer.find(b"\r\n")])
+    parts = status_line.split(b" ", 2)
+    status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+    if not parts[0].startswith(b"HTTP/1.") or not 200 <= status < 300:
+        help_text = (
+            "Put the credentials in the proxy URL: http://user:password@proxy:port."
+            if status == 407
+            else "Check that the proxy allows CONNECT to this host and port."
+        )
+        raise ConnectError(
+            f"The proxy {proxy.url} refused CONNECT to {route.host}:{route.port}: "
+            f"{status_line.decode('latin-1')!r}",
+            help_text=help_text,
+        )
+    dial.buffer.clear()
+
+
+async def _tls(
+    loop: asyncio.AbstractEventLoop,
+    transport: asyncio.Transport,
+    protocol: ClientProtocol,
+    route: Route,
+    span: Any,
+) -> asyncio.Transport:
+    context = route.tls
+    assert context is not None
+    try:
+        # One trailing dot (a fully qualified name) is not part of the name
+        # in the certificate, nor of SNI; the Host header keeps the URL's.
+        name = route.host[:-1] if route.host.endswith(".") else route.host
+        tls = await loop.start_tls(transport, protocol, context, server_hostname=name)
+    except ssl.SSLCertVerificationError as exc:
+        raise ConnectError(
+            f"The TLS certificate of {route.host} is not valid: "
+            f"{exc.verify_message or exc.reason}",
+            context={"host": route.host},
+            help_text="For a server with a private CA, pass "
+            "tls=ssl.create_default_context(cafile=...) to the Transport. "
+            "Verification is never switched off by a flag.",
+        ) from exc
+    except (ssl.SSLError, OSError) as exc:
+        raise ConnectError(
+            f"The TLS handshake with {route.host} failed: {exc}",
+            context={"host": route.host},
+            help_text="Check that the server speaks TLS 1.2 or newer on this port.",
+        ) from exc
+    if tls is None:  # the peer closed during the handshake
+        raise ConnectError(
+            f"The TLS handshake with {route.host} failed: the connection closed",
+            context={"host": route.host},
+        )
+    ssl_object = tls.get_extra_info("ssl_object")
+    alpn = ssl_object.selected_alpn_protocol() if ssl_object is not None else None
+    if alpn not in (None, "http/1.1"):
+        tls.abort()
+        raise ConnectError(
+            f"The server {route.host} chose {alpn!r} by ALPN, which this client "
+            "cannot speak yet (HTTP/1.1 only)",
+            help_text="The SSLContext passed as tls= offers protocols beyond "
+            "'http/1.1'; start from stario.http.client.tls_context(...).",
+        )
+    if span is not None:
+        span.event(
+            "client.tls",
+            {
+                "tls.protocol.version": ssl_object.version() if ssl_object else "",
+                "tls.alpn": alpn or "",
+            },
+        )
+    return tls
+
+
+async def dial(
+    loop: asyncio.AbstractEventLoop,
+    route: Route,
+    protocol: ClientProtocol,
+    span: Any,
+) -> None:
+    """Open the connection for `route` and hand it to `protocol` (`connection_made`).
+
+    Raises `ConnectError`; anything opened is closed again on any failure,
+    cancellation included.
+    """
+    proxy = route.proxy
+    host, port = (
+        (proxy.host, proxy.port) if proxy is not None else (route.host, route.port)
+    )
+    transport, socket_protocol = await _tcp(loop, host, port, span)
+    try:
+        if proxy is not None and route.scheme == "https":
+            await _tunnel(transport, socket_protocol, route, proxy)
+        if socket_protocol.lost:
+            raise ConnectError(
+                f"{host}:{port} closed the connection before the request",
+                help_text="Check that the server speaks HTTP on this port.",
+            )
+        if socket_protocol.buffer:
+            raise ConnectError(
+                f"{host}:{port} sent bytes before the request",
+                help_text="Check that the server speaks HTTP on this port.",
+            )
+        if route.scheme == "https":
+            tls = await _tls(loop, transport, protocol, route, span)
+            protocol.connection_made(tls)
+        else:
+            transport.set_protocol(protocol)  # type: ignore[arg-type]
+            protocol.connection_made(transport)
+    except BaseException:
+        transport.abort()
+        raise

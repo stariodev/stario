@@ -175,6 +175,25 @@ cdef class HttpConnection:
     cdef void h2_handler_finished(self, RequestExchange ex):
         pass
 
+
+cdef class Ticked:
+    """Something with deadlines that a loop's ``Connections`` tick compares.
+
+    The client's connections and per-request deadlines subclass this, so the
+    tick that holds every server deadline holds theirs too, walked in C.
+    ``tick(now)`` compares stored deadlines; ``drain()`` runs when the loop's
+    server drains (close what is idle, keep nothing for reuse).
+    """
+
+    def __cinit__(self):
+        self._tick_index = -1
+
+    cdef void tick(self, double now):
+        pass
+
+    cdef void drain(self):
+        pass
+
 cdef int LOW_WATER = 128 * 1024
 cdef int HIGH_WATER = 512 * 1024
 cdef int BODY_HIGH_WATER = 64 * 1024

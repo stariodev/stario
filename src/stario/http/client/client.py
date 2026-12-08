@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import unicodedata
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -60,6 +61,23 @@ _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 # differently: `faß.de` would reach `fass.de` here and `xn--fa-hia.de` there.
 _IDNA_AMBIGUOUS = frozenset("\u00df\u03c2\u200c\u200d")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+# Default-ignorable code points (Unicode DerivedCoreProperties) besides the
+# format characters (category Cf): IDNA drops them, so `ho\u200bst` would
+# reach `host`.
+_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160),
+    (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E),
+    (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)  # fmt: skip
+
+
+def _invisible(ch: str) -> bool:
+    if unicodedata.category(ch) == "Cf":
+        return True
+    code = ord(ch)
+    return any(lo <= code <= hi for lo, hi in _IGNORABLE)
 
 
 def _user_agent() -> str:
@@ -107,6 +125,8 @@ def absolute_url(url: str, params: Sequence[QueryParamInput | None] = ()) -> str
             f"The URL {url!r} carries credentials; send them in a header "
             "(for example with a middleware that sets `authorization`)."
         )
+    if parts.port == 0:
+        raise ValueError(f"The URL {url!r} names port 0; no server listens there.")
     netloc = parts.netloc
     if not netloc.isascii():
         hostname = parts.hostname
@@ -114,6 +134,12 @@ def absolute_url(url: str, params: Sequence[QueryParamInput | None] = ()) -> str
             raise ValueError(
                 f"The host {hostname!r} holds a character that the two IDNA "
                 "standards map differently; pass its xn-- form instead."
+            )
+        if any(_invisible(ch) for ch in hostname):
+            raise ValueError(
+                f"The host {hostname!r} holds an invisible character (a format "
+                "or default-ignorable code point) that IDNA would drop; pass "
+                "its xn-- form instead."
             )
         host = hostname.encode("idna").decode("ascii")
         netloc = host if parts.port is None else f"{host}:{parts.port}"
@@ -291,7 +317,12 @@ class Client:
             await self.transport.aclose()
 
     def __repr__(self) -> str:
-        return f"<Client {self.base_url or '(no base_url)'}>"
+        where = self.base_url or "(no base_url)"
+        transport = self.transport
+        if isinstance(transport, Transport):
+            loops, n_open, n_idle = transport.stats()
+            return f"<Client {where} loops={loops} connections={n_open} idle={n_idle}>"
+        return f"<Client {where}>"
 
     # -- building ---------------------------------------------------------------
 
@@ -556,6 +587,10 @@ class Client:
             "client.request",
             {"http.method": request.method, "url.path": request.path},
         )
+        step.start()
+        # The transport puts its events (DNS, connect, TLS, reuse, first
+        # byte) on the request's own step.
+        request.span = step
         try:
             response = await self._follow(
                 request, follow, cookies, _headers_of(headers), whole=True
@@ -612,15 +647,41 @@ class Client:
             span=span,
         )
         follow = self.follow_redirects if follow_redirects is None else follow_redirects
-        response = await self._follow(
-            request, follow, cookies, _headers_of(headers), whole=False
-        )
+        step = None
+        if span is not None:
+            step = span.step(
+                "client.request",
+                {"http.method": request.method, "url.path": request.path},
+            )
+            step.start()
+            request.span = step
+        try:
+            response = await self._follow(
+                request, follow, cookies, _headers_of(headers), whole=False
+            )
+        except BaseException as exc:
+            if step is not None:
+                step.exception(exc)
+                step.end()
+            raise
+        if step is not None:
+            step.attrs(
+                {
+                    "http.status_code": response.status_code,
+                    "http.version": response.http_version,
+                }
+            )
         try:
             yield response
-        except BaseException:
+        except BaseException as exc:
             await response._abort()
+            if step is not None:
+                step.exception(exc)
+                step.end()
             raise
         await response.aclose()
+        if step is not None:
+            step.end()
 
     # --- Shortcuts: same keyword arguments as `request` ---
 

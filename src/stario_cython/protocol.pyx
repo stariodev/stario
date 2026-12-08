@@ -63,6 +63,7 @@ from stario_cython.exchange cimport (
     CRouter,
     HttpConnection,
     Headers,
+    Ticked,
     RequestExchange,
     RequestHandle,
     _host_without_port_n,
@@ -711,9 +712,16 @@ cdef class Connections:
 
     Nothing here is shared between loops, so nothing is locked. Iterable and
     sized like the set it replaces.
+
+    The client's connections and request deadlines (``Ticked`` objects) are
+    held in a second list, ``watch()`` / ``unwatch()``: the same tick
+    compares them, and they are not counted, iterated or capped as server
+    connections. ``drain_clients()`` closes the idle ones when the server
+    drains.
     """
 
     cdef list _live
+    cdef list _ticked
     cdef Py_ssize_t _timed
     cdef object _tick_handle
     cdef object _loop
@@ -735,6 +743,7 @@ cdef class Connections:
 
     def __cinit__(self):
         self._live = []
+        self._ticked = []
         self._timed = 0
         self._tick_handle = None
         self._loop = None
@@ -821,12 +830,63 @@ cdef class Connections:
         """True while a tick is scheduled (a connection with timeouts exists)."""
         return self._tick_handle is not None
 
+    def watch(self, Ticked entry not None, loop):
+        """Compare ``entry``'s deadlines on every tick until ``unwatch``."""
+        if entry._tick_index >= 0:
+            return
+        entry._tick_index = len(self._ticked)
+        self._ticked.append(entry)
+        if self._loop is None:
+            self._loop = loop
+        if self._tick_handle is None:
+            self._schedule()
+
+    def unwatch(self, Ticked entry not None):
+        cdef Py_ssize_t i = entry._tick_index
+        cdef Ticked last
+        if i < 0 or i >= len(self._ticked) or self._ticked[i] is not entry:
+            return
+        entry._tick_index = -1
+        last = <Ticked>self._ticked[len(self._ticked) - 1]
+        if last is not entry:
+            self._ticked[i] = last
+            last._tick_index = i
+        self._ticked.pop()
+        if self._timed == 0 and not self._ticked and self._tick_handle is not None:
+            self._tick_handle.cancel()
+            self._tick_handle = None
+
+    @property
+    def watched(self):
+        """How many client entries (connections, request deadlines) the tick holds."""
+        return len(self._ticked)
+
+    def drain_clients(self):
+        """The server is draining: client connections close when idle, now or later."""
+        cdef Ticked entry
+        for entry in list(self._ticked):
+            try:
+                entry.drain()
+            except Exception:
+                _log.exception("Draining a client connection failed")
+
     cpdef void sweep(self, double now):
         """Compare every connection's stored deadlines to ``now``."""
         cdef Py_ssize_t i = 0
         cdef list live = self._live
+        cdef list ticked = self._ticked
         cdef CHttpProtocol proto
+        cdef Ticked entry
         self.now = now
+        while i < len(ticked):
+            entry = <Ticked>ticked[i]
+            try:
+                entry.tick(now)
+            except Exception:
+                _log.exception("Timeout sweep failed for a client entry")
+            if i < len(ticked) and ticked[i] is entry:
+                i += 1
+        i = 0
         # A firing timeout may close the connection, which swaps the last
         # entry into this slot: only advance when the slot is unchanged.
         while i < len(live):
@@ -845,7 +905,7 @@ cdef class Connections:
             self.sweep(self._loop.time())
         finally:
             # A failing sweep must not stop every later timeout on this loop.
-            if self._timed > 0:
+            if self._timed > 0 or self._ticked:
                 self._schedule()
 
     cdef void _schedule(self):
@@ -884,9 +944,34 @@ cdef class Connections:
         if proto.timeout_cleanup != CLEANUP_SWEEP:
             return
         self._timed -= 1
-        if self._timed == 0 and self._tick_handle is not None:
+        if self._timed == 0 and not self._ticked and self._tick_handle is not None:
             self._tick_handle.cancel()
             self._tick_handle = None
+
+
+_LOOP_ATTRIBUTE = "_stario_connections"
+
+
+def loop_connections(loop):
+    """The ``Connections`` of ``loop``: the server's, or one made on first use.
+
+    Stored on the loop object, so a loop with no server (a script, a job in
+    its own thread) still gets one clock for its client deadlines.
+    """
+    try:
+        return getattr(loop, _LOOP_ATTRIBUTE)
+    except AttributeError:
+        pass
+    connections = Connections()
+    setattr(loop, _LOOP_ATTRIBUTE, connections)
+    return connections
+
+
+def bind_loop_connections(loop, Connections connections not None):
+    """Make ``connections`` the loop's clock for client deadlines, unless it has one."""
+    if getattr(loop, _LOOP_ATTRIBUTE, None) is None:
+        setattr(loop, _LOOP_ATTRIBUTE, connections)
+    return getattr(loop, _LOOP_ATTRIBUTE)
 
 
 cdef class CHttpProtocol(HttpConnection):

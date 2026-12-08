@@ -26,7 +26,12 @@ from stario.http.client.errors import (
     ResponseTooLarge,
 )
 from stario.http.client.models import Request, Response, StatusError
-from stario.http.client.transport import ClientMiddleware, Send, Transport
+from stario.http.client.transport import (
+    ClientMiddleware,
+    Send,
+    Transport,
+    tls_context,
+)
 
 __all__ = [
     "AppTransport",
@@ -42,4 +47,5 @@ __all__ = [
     "Send",
     "StatusError",
     "Transport",
+    "tls_context",
 ]
