@@ -233,13 +233,11 @@ async def test_a_timeout_after_a_redirect_records_the_hop_before_it() -> None:
 
 
 def _zstd_frame(window_log: int, size: int) -> bytes:
-    from compression import zstd
-    from compression.zstd import CompressionParameter as P
+    """A streamed frame: no content size, so its header asks for 2^window_log."""
+    from stario_cython.codecs import ZstdEncoder
 
-    compressor = zstd.ZstdCompressor(
-        options={P.window_log: window_log, P.content_size_flag: 0}
-    )
-    return compressor.compress(b"a" * size, mode=zstd.ZstdCompressor.FLUSH_FRAME)
+    encoder = ZstdEncoder(3, window_log)
+    return encoder.block(b"a" * size) + encoder.finish()
 
 
 def _zstd_answer(frame: bytes) -> bytes:
@@ -251,7 +249,7 @@ def _zstd_answer(frame: bytes) -> bytes:
 
 
 async def test_a_zstd_window_over_8_mib_is_refused_before_it_is_allocated() -> None:
-    """5.10.0: a 5 KB frame asking for a 128 MiB window made the stream hold 128 MiB."""
+    """5.10.0: a 1 KB frame asking for a 128 MiB window made the stream hold 128 MiB."""
     frame = _zstd_frame(27, 20 << 20)
     assert len(frame) < 10_000
     client = Client(transport=Canned(_zstd_answer(frame)), max_response_bytes=None)
@@ -447,14 +445,18 @@ async def test_h1_an_early_answer_ends_the_upload_and_is_returned(
         await asyncio.sleep(60)  # stop reading, keep the connection
 
     loop = asyncio.get_running_loop()
-    async with serve_raw(handler) as raw, Client(timeout=30) as api:
+    transport = Transport()
+    async with (
+        serve_raw(handler) as raw,
+        Client(timeout=30, transport=transport) as api,
+    ):
         started = loop.time()
         response = await api.post(raw.base + "/up", content=_endless())
         assert (response.status_code, response.content) == (413, b"too much")
         assert loop.time() - started < 1.5
         # The connection was out of step: it was closed, not pooled.
         await asyncio.sleep(0.05)
-        assert api.transport.stats()[1:] == (0, 0)
+        assert transport.stats()[1:] == (0, 0)
 
 
 async def test_h1_a_2xx_head_lets_the_upload_go_on() -> None:
