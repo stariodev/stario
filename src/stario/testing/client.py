@@ -76,14 +76,26 @@ class _TestTransport(AppTransport):
     def _host(self, request: Request) -> str | None:
         return request.headers.get("host")
 
+    async def __call__(self, request: Request) -> Response:
+        response = await super().__call__(request)
+        response._keep_encoding = True  # 5.9 showed the server's headers
+        body = response._body
+        if isinstance(body, AppBody) and body.span_id is None:
+            # A streamed body with a declared length: the server opens the
+            # request's span only when the first body bytes arrive.
+            body.span_id = self._test_tracer.last_created
+            if body.span_id is None:
+                await response._abort()
+                raise RuntimeError("The protocol did not open a request span.")
+        return response
+
     def _before_send(self) -> None:
         self._test_tracer.last_created = None
 
     def _after_send(self, body: AppBody) -> None:
-        span_id = self._test_tracer.last_created
-        if span_id is None:
-            raise RuntimeError("The protocol did not open a request span.")
-        body.span_id = span_id
+        # None for a streamed body with a declared length: `__call__` takes
+        # the span once the response head arrives.
+        body.span_id = self._test_tracer.last_created
 
 
 class _TestCookies:
@@ -136,6 +148,7 @@ class _TestClientCore(Client):
     """
 
     _keep_caller_cookie = False
+    _slurp_hops = False  # 5.9 read every hop whole
 
     def _url(self, url: str, params: Sequence[QueryParamInput | None]) -> str:
         return _test_url(self.base_url, url, params)

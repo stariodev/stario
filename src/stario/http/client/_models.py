@@ -355,7 +355,10 @@ class Response:
     A whole request (`client.get`, …) returns it with `content` read. A
     `client.stream` block yields it at the headers; read the rest with
     `body`, `iter_bytes`, `iter_lines` or `iter_events`. Known
-    `Content-Encoding`s are decoded; the header stays as the server sent it.
+    `Content-Encoding`s are decoded, and when the first body byte arrives
+    `Content-Encoding` and `Content-Length` leave `headers` (they described
+    the encoded body), as in Go; `decoded_from` then names the encoding
+    (`"gzip"`, `"br"`, ...) and is None for a body that was not decoded.
     """
 
     __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
@@ -370,11 +373,13 @@ class Response:
         "_ended",
         "_events",
         "_idle",
+        "_keep_encoding",
         "_line_queue",
         "_lines",
         "_lines_decoder",
         "_reading",
         "_unyielded",
+        "decoded_from",
         "elapsed",
         "headers",
         "history",
@@ -419,6 +424,11 @@ class Response:
         self._decided = False
         self._reading = False
         self._unyielded = 0
+        # The encoding the client decoded the body from, if it did: the
+        # `Content-Encoding` and `Content-Length` headers are then removed
+        # from `headers` (as Go does), so that they describe the body in hand.
+        self.decoded_from: str | None = None
+        self._keep_encoding = False  # TestClient keeps the 5.9 headers
         self._ended = body is None
         self._closed = body is None
         # Read but not yet handed out: a reader that stops and starts again
@@ -521,6 +531,11 @@ class Response:
                 # 304) is never decoded.
                 self._decoder = decoder = decoder_for(self.headers)
                 self._decided = True
+                if decoder is not None:
+                    self.decoded_from = decoder.encoding
+                    if not self._keep_encoding:
+                        self.headers.remove("content-encoding")
+                        self.headers.remove("content-length")
             if decoder is None:
                 return raw
             decoder.push(raw)

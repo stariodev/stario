@@ -71,6 +71,7 @@ class _Unset:
 UNSET: Any = new_shared(_Unset)
 
 # Dropped from a redirect that leaves the origin.
+HOP_BODY_BYTES = 2048  # Go's maxBodySlurpSize
 _CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
 USER_AGENT = freeze(f"stario/{__version__}")
 
@@ -412,10 +413,16 @@ class Client(metaclass=Shared):
             return None
         method, content = request.method, request.content
         status = response.status_code
-        if (status == 303 and method != "HEAD") or (
-            status in (301, 302) and method == "POST"
-        ):
-            method, content = "GET", None
+        # Go's rule (client.go redirectBehavior; RFC 9110 sections 15.4.2 and
+        # 15.4.3): 301 and 302 turn any method but GET and HEAD into a GET with
+        # no body, so a PUT body never follows a 302 to another origin. 303
+        # turns any method but HEAD into a GET.
+        if status in (301, 302, 303):
+            if (status == 303 and method != "HEAD") or (
+                status != 303 and method not in ("GET", "HEAD")
+            ):
+                method = "GET"
+            content = None
         elif content is not None and not isinstance(content, bytes):
             return None  # a streamed body cannot be sent again
         headers = Headers()
@@ -448,6 +455,9 @@ class Client(metaclass=Shared):
             headers.remove("cookie")  # set again for the new URL
         if content is None:
             headers.remove("content-type")
+            headers.remove(
+                "content-length"
+            )  # a declared stream length went with the body
         return Request(
             method,
             target,
@@ -507,7 +517,10 @@ class Client(metaclass=Shared):
                         context={"url": hop.url.partition("?")[0]},
                         help_text="Raise max_redirects, or pass follow_redirects=False to see the redirect.",
                     )
-                await self._read_whole(response)
+                if self._slurp_hops:
+                    await self._slurp(response)
+                else:
+                    await self._read_whole(response)
                 response.elapsed = timedelta(seconds=loop.time() - started)
                 history.append(response)
                 if self._leaves_origin(hop.url, nxt.url):
@@ -529,6 +542,32 @@ class Client(metaclass=Shared):
             if response is not None:
                 await response._abort()
             raise
+
+    # A redirect hop's body is read up to 2 KiB, as Go does (client.go,
+    # maxBodySlurpSize). TestClient reads hops whole, as 5.9 did.
+    _slurp_hops = True
+
+    async def _slurp(self, response: Response) -> None:
+        """Read a hop's body if it ends within 2 KiB; else close the hop.
+
+        HTTP/1.1 closes the connection, HTTP/2 resets the stream. The hop's
+        content in `history` is then empty.
+        """
+        pieces: Any = response.iter_bytes()  # an async generator
+        parts: list[bytes] = []
+        size = 0
+        try:
+            async for piece in pieces:
+                size += len(piece)
+                if size > HOP_BODY_BYTES:
+                    response._content = b""
+                    await response.aclose()
+                    return
+                parts.append(piece)
+        finally:
+            await pieces.aclose()
+        response._content = b"".join(parts)
+        await response._finish()
 
     async def _read_whole(self, response: Response) -> None:
         response._content = await response._read(self.max_response_bytes)
