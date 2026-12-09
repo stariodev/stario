@@ -2125,8 +2125,24 @@ cdef class CHttpProtocol(HttpConnection):
         if self.reading_exchange.append_request_url(at, length) != 0:
             self.h1_headers_too_large = True
 
+    cdef void _trailer_bytes(self, size_t length) noexcept:
+        """Count chunked trailer bytes against ``max_header_bytes``.
+
+        Trailers are dropped (RFC 9110 6.5), but they still cost parse
+        time: the head and its trailers share one budget, as Go bounds a
+        trailer by its read buffer. Past it, the request ends like an
+        over-long head: 431 and close, or only the close once a response
+        has started (``_protocol_error`` picks).
+        """
+        if self._header_too_large(length):
+            self.h1_headers_too_large = False
+            self._protocol_error(431, "Request header fields too large")
+
     cdef void _on_header_field(self, const char* at, size_t length) noexcept:
-        if self.rejected or self.reading_exchange is None or self.h1_in_trailers:
+        if self.rejected or self.reading_exchange is None:
+            return
+        if self.h1_in_trailers:
+            self._trailer_bytes(length)
             return
         if self.h1_headers_too_large or self._header_too_large(length):
             return
@@ -2134,7 +2150,10 @@ cdef class CHttpProtocol(HttpConnection):
             self._protocol_error(400, "Invalid HTTP request")
 
     cdef void _on_header_value(self, const char* at, size_t length) noexcept:
-        if self.rejected or self.reading_exchange is None or self.h1_in_trailers:
+        if self.rejected or self.reading_exchange is None:
+            return
+        if self.h1_in_trailers:
+            self._trailer_bytes(length)
             return
         if self.h1_headers_too_large or self._header_too_large(length):
             return
@@ -2143,7 +2162,13 @@ cdef class CHttpProtocol(HttpConnection):
 
     cdef void _on_header_value_complete(self) noexcept:
         # Trailers (RFC 9110 §6.5) are dropped, never merged into headers.
-        if self.h1_headers_too_large or self.rejected or self.h1_in_trailers:
+        if self.rejected:
+            return
+        if self.h1_in_trailers:
+            if self.reading_exchange is not None:
+                self._trailer_bytes(HEADER_FIELD_OVERHEAD)
+            return
+        if self.h1_headers_too_large:
             return
         if self._header_too_large(HEADER_FIELD_OVERHEAD):
             return
