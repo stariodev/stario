@@ -584,8 +584,18 @@ cdef class CRouter:
 cdef class AppState:
     def __cinit__(self):
         self.host_routing = False
-        self.shutting_down = False
+        self._shutting_down = 0
         self.router = None
+
+    @property
+    def shutting_down(self):
+        """Set by the thread that shuts the app down, read by every loop:
+        an atomic flag (``stario_atomic.h``), never a plain field."""
+        return stario_flag_get(&self._shutting_down) != 0
+
+    @shutting_down.setter
+    def shutting_down(self, bint value):
+        stario_flag_set(&self._shutting_down, value)
 
 
 cpdef CRouter compile_router(object router):

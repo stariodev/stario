@@ -1,4 +1,5 @@
 import asyncio
+from abc import ABCMeta
 from typing import Any
 
 from stario.http.headers import Headers
@@ -10,7 +11,18 @@ FIRED_IDLE: int
 FIRED_CONNECT: int
 FIRED_UNREAD: int
 
+FREE_THREADED: bool
+
 def h2_error_name(code: int) -> str: ...
+def freeze[T](obj: T) -> T: ...
+def freeze_code(namespace: dict[str, Any]) -> int: ...
+def freeze_owned[T](obj: T) -> T: ...
+def new_shared[T](cls: type[T], *args: Any, **kwargs: Any) -> T: ...
+def plain_url(url: str) -> str | None: ...
+def split_plain(url: str) -> tuple[str, str, int, bytes, bytes] | None: ...
+
+class Shared(ABCMeta):
+    """Metaclass: an instance with `_shared` true becomes immortal (free-threaded builds)."""
 
 class Deadline:
     """One request's deadlines, compared by the loop's tick."""
@@ -35,6 +47,9 @@ class Deadline:
 
 class ClientProtocol(asyncio.Protocol):
     """One HTTP/1.1 client connection: write a request, parse its response."""
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop: ...
 
     transport: Any
     idle_close_after: float
@@ -110,6 +125,9 @@ class H2Stream:
 
 class H2Connection(asyncio.Protocol):
     """One HTTP/2 client connection: many `H2Stream` requests at once."""
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop: ...
 
     transport: Any
     closed: bool

@@ -7,7 +7,9 @@ label (`com`) is refused unless it is the host itself.
 
 The jar is shared by every event loop that uses the client. Readers take the
 current snapshot (a tuple) without a lock; a change builds a new snapshot and
-swaps it in under a `threading.Lock`, held for the swap only.
+swaps it in under a `threading.Lock`, held for the swap only. A change that
+depends on the snapshot (an insecure response may not replace a `Secure`
+cookie) is decided under that lock too, against the snapshot it replaces.
 """
 
 from __future__ import annotations
@@ -132,6 +134,7 @@ class CookieJar(Mapping[str, str]):
         self._put(
             _Cookie(name, value, domain.lower(), True, path, secure, None, 0),
             delete=False,
+            insecure=False,
         )
 
     def delete(self, name: str, *, domain: str | None = None) -> None:
@@ -147,8 +150,10 @@ class CookieJar(Mapping[str, str]):
         with self._lock:
             self._cookies = ()
 
-    def _put(self, cookie: _Cookie, *, delete: bool) -> None:
+    def _put(self, cookie: _Cookie, *, delete: bool, insecure: bool) -> None:
         with self._lock:
+            if insecure and self._shadows_secure(cookie):
+                return
             kept = tuple(
                 c
                 for c in self._cookies
@@ -174,18 +179,18 @@ class CookieJar(Mapping[str, str]):
         now = time.time()
         for name, morsel in morsels_from_lines(lines):
             cookie = _from_morsel(name, morsel, host, path, secure, now)
-            if cookie is None or (not secure and self._shadows_secure(cookie)):
+            if cookie is None:
                 continue
             gone = cookie.value == "" or (
                 cookie.expires is not None and cookie.expires <= now
             )
-            self._put(cookie, delete=gone)
+            self._put(cookie, delete=gone, insecure=not secure)
 
     def _shadows_secure(self, cookie: _Cookie) -> bool:
         """RFC 6265bis 5.7: an insecure response leaves secure cookies alone.
 
         It cannot set, overwrite or delete a cookie whose name matches a
-        `Secure` one on an overlapping domain and path.
+        `Secure` one on an overlapping domain and path. Called under the lock.
         """
         return any(
             old.secure

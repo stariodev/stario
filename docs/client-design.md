@@ -59,8 +59,11 @@ Checked against `go doc net/http` (Go 1.25) and `httpx` 0.28.1.
 ```python
 from stario import App, Client, Span
 
+
 async def bootstrap(app: App, span: Span):
-    async with Client(base_url="https://api.example.com", headers={"x-api-key": key}) as api:
+    async with Client(
+        base_url="https://api.example.com", headers={"x-api-key": key}
+    ) as api:
         Books(api).register(app)
         yield
 ```
@@ -119,8 +122,10 @@ async iterator of bytes, for an upload that is not in memory.
 ### Streams
 
 ```python
-async with api.stream("POST", "/v1/messages", json=payload, idle_timeout=30.0) as response:
-    async for event in response.iter_events():   # server-sent events
+async with api.stream(
+    "POST", "/v1/messages", json=payload, idle_timeout=30.0
+) as response:
+    async for event in response.iter_events():  # server-sent events
         ...
 ```
 
@@ -142,6 +147,7 @@ connection closes. Cancelling the task does the same.
 | `max_response_bytes` | 10 MiB | For whole responses. Streams are not limited. |
 | `middleware` | none | See below. |
 | `transport` | a new `Transport()` | Pass one to share connections between clients. |
+| `shared` | `None` | Several event loops call it. `None`: when opened in the bootstrap of a server with `STARIO_THREADS>1`. On a free-threaded build it is then immortal (section 7). `Transport` takes it too. |
 
 `api.derive(base_url=..., headers=...)` returns a client with other policy on
 the same transport: one set of connections, several views of it.
@@ -203,7 +209,9 @@ def bearer(token: str) -> ClientMiddleware:
         async def with_token(request: Request) -> Response:
             request.headers.set("authorization", f"Bearer {token}")
             return await send(request)
+
         return with_token
+
     return wrap
 ```
 
@@ -333,8 +341,10 @@ The same transport is public for one more use: **a fake outside service is a
 Stario app.**
 
 ```python
-async with Client(base_url="https://api.vendor.com", transport=AppTransport(fake_vendor)) as api:
-    ...   # the code under test calls the vendor; the fake answers in memory
+async with Client(
+    base_url="https://api.vendor.com", transport=AppTransport(fake_vendor)
+) as api:
+    ...  # the code under test calls the vendor; the fake answers in memory
 ```
 
 That replaces `httpx.MockTransport` in app tests with handlers, which is the
@@ -492,8 +502,7 @@ markup and fixed it with `stario_immortalize`. For the client:
    they are constructed**, on a free-threaded build whose server runs more
    than one loop. It has to happen inside the constructor: CPython only lets
    an object that nothing else references yet become immortal, and
-   `stario_immortalize` checks that. So these are Cython types that do it
-   in their own setup, as `Tag` does. They are never freed afterwards, which
+   `stario_immortalize` checks that. They are never freed afterwards, which
    is right for an object opened in bootstrap. With one loop, with the GIL,
    and in tests, nothing is made immortal.
 2. **The request path reaches nothing through a module name.** In Cython
@@ -502,6 +511,66 @@ markup and fixed it with `stario_immortalize`. For the client:
 
 Without rule 1, every outside call costs about 1.4 µs more with 8 loops than
 with one, and the cost grows with the number of loops.
+
+How stage 4 built the two rules (`vendor/stario_immortal.h`,
+`stario_cython.client`):
+
+- **When a client is shared.** `Client(..., shared=None)` and
+  `Transport(..., shared=None)`. `None` means: in the task that runs the
+  server's bootstrap startup for `STARIO_THREADS>1`. The server marks that
+  task in `stario.http.sharing` (a context variable that names the task)
+  and removes the mark before any handler runs. Another thread, a task that
+  bootstrap starts, and anything built later read no mark. So a client that
+  bootstrap opens inside `asyncio.gather`, a `TaskGroup` or `create_task`
+  stays mortal: it works and nothing leaks, but the loops contend for its
+  refcounts. Open it in bootstrap's own code, or pass `shared=True`. `True`
+  asks for it anywhere (loops in threads of your own), `False` never. A
+  client made later, for example by `derive()` in a handler, stays mortal:
+  an immortal client per request would never be freed.
+- **The constructor.** `Client` and `Transport` stay Python classes. Their
+  metaclass, `Shared` (Cython), runs the whole construction and makes the
+  new object immortal while it still holds the only reference. A transport
+  that a shared client makes is shared too, and so is its cookie jar
+  (`new_shared`). Every setting is stored as an immortal copy (`freeze`: a
+  str interned, a tuple, bytes, float or int copied). A client that is not
+  shared keeps everything mortal, its transport's slot name included: an
+  interned name per transport was never freed.
+- **Policy is fixed once open.** Once the whole construction is done (a
+  subclass's `__init__` included), setting or deleting an attribute of a
+  `Client` or `Transport` raises. `derive()` makes a client with other
+  policy. `params` is kept as an immutable copy of pairs, and a shared
+  client freezes its middleware tuple and every layer of the composed
+  chain, with its closure cells. What a cell holds is frozen only when it
+  is the layer below or a small value of an exact builtin type (a number,
+  `None`, a str or bytes up to 256 bytes, a tuple of up to 16 such): state
+  a middleware rebinds (a cache it resets, a large value it replaces) stays
+  free to go. The metaclass derives from `ABCMeta`, so a client can be an
+  abstract base too.
+- **A response on another loop.** Reading or closing it there raises
+  `ForeignLoopError` before anything changes: every read path (`body`,
+  `iter_bytes`, `iter_lines`, `iter_events`, each piece) and every close
+  runs the body's `check_loop()` before it touches the decoder, a buffer,
+  or the response's flags, and so does the exit of a `stream()` block. So
+  the owning loop still reads every byte and closes it, and its connection
+  goes back to the pool. Every body has `check_loop()`, the in-memory
+  `AppTransport` ones too, and a body without one is refused (fail closed).
+  A finished response (`content` read) is plain data that any loop may read.
+- **Constants.** A function from a `.pyc` holds mortal constants: floats,
+  tuples, slices, and the keyword names of every call. Each use writes their
+  refcount. `freeze_code(globals())` at the end of each module on the
+  request path makes them immortal (owned by the importing thread, before
+  any other thread can run the code).
+- **Module names.** asyncio functions are imported by name. Plain URLs are
+  checked and split in C (`plain_url`, `split_plain`): `urllib.parse.urlsplit`
+  and `quote` keep process-wide caches behind a lock, and every loop queued
+  on them. Other URLs take the urllib path as before. The user agent is made
+  once.
+- **The check.** `benchmarks/client/hotpath.py` records the lines one
+  request runs and lists every load among them that writes the refcount of a
+  shared object. Before stage 4 it listed 28 to 33 per request; now none in
+  Stario's code. The gated test module runs it. What is left is in asyncio's
+  own loop (`time.monotonic`, `futures.Future`, `events.Handle`, reached
+  through module names).
 
 ### Who owns what
 
@@ -545,6 +614,10 @@ closers, both safe to run twice:
   owns, and asks any other loop that is still running to close its share with
   `call_soon_threadsafe`, swallowing the error from a loop that has already
   closed. It waits for those with a deadline and holds no lock while waiting.
+  A loop opens its state under the lock that the close takes to list the
+  states, so a close on another thread either closes the new state or the
+  loop sees the transport closed. A client closes the transport only when it
+  made it; a transport passed in is closed by its owner.
 
 ### Cython rules for the new extension
 
@@ -553,8 +626,9 @@ The same ones the server follows, checked before the module is marked
 
 - No process-global free lists. Pooled client exchanges, parser structs and
   buffers are per thread (`_Thread_local`, or one spare on the connection).
-- One-time setup (the llhttp settings for response mode) runs once under a
-  lock and is immutable afterwards.
+- One-time setup (the llhttp settings for response mode) runs once, at
+  import, and is immutable afterwards. (A first build behind a check of the
+  pointer, under a lock, raced: the thread sanitizer saw it.)
 - Decoders come from the codec pools, which are already per thread.
 - The extension imports nothing that turns the GIL back on.
 - Shared objects on the request path are immortal, and the path reaches

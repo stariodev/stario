@@ -20,3 +20,17 @@ class ProtocolError(ClientError):
 
 class ResponseTooLarge(ClientError):
     """A whole response body passed `max_response_bytes` (counted decoded)."""
+
+
+class ForeignLoopError(ClientError):
+    """A response was read or closed on another event loop than the one that
+    sent its request. Nothing changed: the owning loop can still use it."""
+
+
+def foreign_loop_error() -> ForeignLoopError:
+    return ForeignLoopError(
+        "This response belongs to another event loop: its body is read, "
+        "and the response closed, on the loop that sent the request.",
+        help_text="Read the body there and hand the bytes on (Relay wakes "
+        "another thread's handler).",
+    )

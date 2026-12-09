@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import codecs
 import zlib
+from asyncio import get_running_loop, sleep
 from collections.abc import AsyncIterable, AsyncIterator
 from datetime import timedelta
 from http import HTTPStatus
@@ -16,17 +16,18 @@ from stario.http.client.cookies import parse_set_cookie_headers
 from stario.http.client.errors import ClientError, ProtocolError, ResponseTooLarge
 from stario.http.headers import Headers
 from stario.json import loads as json_loads
+from stario_cython.client import freeze, freeze_code
 from stario_cython.codecs import BrotliDecoder, ZstdDecoder
 
 # Decoding that needs no input yields to the loop after this many bytes.
-YIELD_EVERY = 1024 * 1024
+YIELD_EVERY = freeze(1024 * 1024)
 
 # Decoded bytes per step. Decoding stops after each piece and the size limit
 # is checked before the next, so a small body that inflates holds at most
 # the limit plus one piece in memory.
-DECODE_PIECE = 64 * 1024
+DECODE_PIECE = freeze(64 * 1024)
 
-REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+REDIRECT_STATUSES = freeze(frozenset({301, 302, 303, 307, 308}))
 
 
 class StatusError(ClientError):
@@ -112,12 +113,15 @@ class Body(Protocol):
     raises `ProtocolError` or `TimeoutError`. `finish` is called after the
     body was read to the end, `close` when the caller stops early (`failed`
     when it stops because of an error); a connection that can be used again
-    goes back to its pool there.
+    goes back to its pool there. `check_loop` raises `ForeignLoopError` when
+    the running event loop is not the one the body's connection belongs to;
+    the response calls it before every read and close.
     """
 
     async def next_chunk(
         self, deadline: float | None, idle: float | None
     ) -> bytes | None: ...
+    def check_loop(self) -> None: ...
     async def finish(self, deadline: float | None) -> None: ...
     async def close(self, deadline: float | None, failed: bool = False) -> None: ...
 
@@ -287,6 +291,7 @@ class Response:
     async def body(self) -> bytes:
         """Read the rest of the body (decoded) and return all of it."""
         if self._content is None:
+            self._check_loop()
             self._content = await self._read(None)
         return self._content
 
@@ -319,6 +324,7 @@ class Response:
 
     async def _next_piece(self) -> bytes | None:
         """The next decoded piece of the body, or None at its end."""
+        self._check_loop()  # before the decoder or `_reading` is touched
         while True:
             decoder = self._decoder
             if decoder is not None and decoder.has_work:
@@ -327,9 +333,9 @@ class Response:
                 self._unyielded += DECODE_PIECE
                 if self._unyielded >= YIELD_EVERY:
                     self._unyielded = 0
-                    await asyncio.sleep(0)
+                    await sleep(0)
                     if self._deadline is not None and (
-                        asyncio.get_running_loop().time() >= self._deadline
+                        get_running_loop().time() >= self._deadline
                     ):
                         raise TimeoutError
                 if piece := decoder.step():
@@ -376,11 +382,12 @@ class Response:
             for line in lines:
                 yield line.removesuffix("\r")
             return
-        if self._lines_decoder is None:
-            self._lines_decoder = codecs.getincrementaldecoder(_charset(self.headers))(
-                errors="replace"
-            )
         while True:
+            self._check_loop()  # before the buffered lines are touched
+            if self._lines_decoder is None:
+                self._lines_decoder = codecs.getincrementaldecoder(
+                    _charset(self.headers)
+                )(errors="replace")
             line, sep, rest = self._lines.partition("\n")
             if sep:
                 self._lines = rest
@@ -402,6 +409,7 @@ class Response:
                 yield _parse_event(raw)
             return
         while True:
+            self._check_loop()  # before the buffered events are touched
             events, self._events = _split_events(self._events, first_only=True)
             if events:
                 yield _parse_event(events[0])
@@ -411,23 +419,56 @@ class Response:
                 return
             self._events += chunk
 
+    def _owned_body(self) -> Body | None:
+        """The body, if this loop may end the exchange; checked before anything changes.
+
+        A body that belongs to one event loop (the network transport's) has
+        `check_loop()`: it raises `ForeignLoopError` on another loop, so a
+        refused close never marks the response closed, not even for a moment.
+        """
+        body = self._body
+        if self._closed or body is None:
+            return None
+        self._check_loop()
+        return body
+
+    def _check_loop(self) -> None:
+        """Raise `ForeignLoopError` on another loop than the body's, if it has one.
+
+        Every read and close of a body still being read calls this first,
+        before any state (decoder, buffers, `_reading`, `_closed`) changes: a
+        refused call leaves the owner's body whole. A finished response
+        (`content` read) is plain data, and any loop may read it.
+        """
+        body = self._body
+        if body is None:
+            return
+        check = getattr(body, "check_loop", None)
+        if check is None:  # fail closed: every body says which loop owns it
+            raise ClientError(
+                f"The response body {type(body).__name__} has no check_loop(); "
+                "a Body must raise ForeignLoopError when another event loop "
+                "reads or closes it.",
+            )
+        check()
+
     async def _finish(self) -> None:
         """The body was read to the end: release the connection."""
-        if not self._closed and self._body is not None:
+        if (body := self._owned_body()) is not None:
             self._closed = True
-            await self._body.finish(self._deadline)
+            await body.finish(self._deadline)
 
     async def aclose(self) -> None:
         """Stop reading: the exchange ends here (on HTTP/1.1 the connection closes)."""
-        if not self._closed and self._body is not None:
+        if (body := self._owned_body()) is not None:
             self._closed = True
-            await self._body.close(self._deadline)
+            await body.close(self._deadline)
 
     async def _abort(self) -> None:
         """End the exchange because of an error: nothing waits."""
-        if not self._closed and self._body is not None:
+        if (body := self._owned_body()) is not None:
             self._closed = True
-            await self._body.close(self._deadline, failed=True)
+            await body.close(self._deadline, failed=True)
 
     # -- reading the result ---------------------------------------------------
 
@@ -515,3 +556,6 @@ def _parse_event(raw: bytes) -> dict[str, str]:
     if data_lines:
         ev["data"] = "\n".join(data_lines)
     return ev
+
+
+freeze_code(globals())

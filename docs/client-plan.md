@@ -93,6 +93,28 @@ equal work), the memory of an idle connection, and the memory of an open
 HTTP/1.1 stream, where each stream is its own TLS connection. HTTP/2 in stage
 3 puts all streams on one connection.
 
+Stage 4 (free threading), on the same M1 (4 performance and 4 efficiency
+cores), Python 3.14.0t:
+
+- **The bar.** `benchmarks/client/scaling.py` runs N loops in N threads
+  through one shared client (`shared`), against a client per loop (`own`)
+  and against N processes of one loop each (`procs`: nothing shared inside a
+  process, so the most this machine gives N loops). Each loop calls its own
+  server process. The bar: for every N, `shared` does at least 90% of the
+  work of `procs`, and with 2 loops at least 1.7 times the work of one (the
+  markup check's bar). A bar against N times one loop alone would measure
+  the machine: in these runs even `procs` reached only 1.2 to 1.5 times one
+  loop with 2 loops, because the servers, the kernel's loopback and other
+  work share the same cores.
+- **The request path without I/O** (`scaling.py --micro`) has no server
+  and no kernel. `build_request` and the state lookup: 6.6 us before stage
+  4, 2.4 us after, on one loop; 2 loops 1.9 times the work of one, 4 loops
+  2.7 times.
+- **The run is noisy on a busy machine.** With other work on the machine
+  (load 3 to 15), one loop varied by 30% between rounds, so a 10% bar is not
+  resolved: see the stage 4 report. Run it on idle cores, ideally on Linux
+  (`SO_REUSEPORT` balances there, and `STARIO_PIN_THREADS` pins).
+
 ## Wire behaviour: the list the tests are written from
 
 Each line is one or more tests. "Refuse" means raising before anything is

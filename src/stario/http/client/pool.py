@@ -30,6 +30,7 @@ with the loop, and `loop.shutdown_asyncgens()` (which `asyncio.run` and
 from __future__ import annotations
 
 import asyncio
+from asyncio import CancelledError, current_task, iscoroutine, shield
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
@@ -44,6 +45,7 @@ from stario_cython.client import (
     Deadline,
     H2Connection,
     H2Stream,
+    freeze_code,
 )
 from stario_cython.protocol import Connections, loop_connections
 
@@ -51,7 +53,7 @@ type Key = tuple[str, str, int]
 type Connection = ClientProtocol | H2Connection
 
 
-async def waiting[T](deadline: Deadline, awaitable: Any, *, idle: bool = True) -> T:
+async def waiting(deadline: Deadline, awaitable: Any, *, idle: bool = True) -> Any:
     """Await under `deadline`: the tick cancels this task when it passes.
 
     The cancel the tick asked for becomes `TimeoutError`; any other cancel
@@ -59,10 +61,10 @@ async def waiting[T](deadline: Deadline, awaitable: Any, *, idle: bool = True) -
     leaves the idle timeout out: no bytes are due then.
     """
     if deadline.fired:
-        if asyncio.iscoroutine(awaitable):
+        if iscoroutine(awaitable):
             awaitable.close()
         raise timeout_error(deadline)
-    task = asyncio.current_task()
+    task = current_task()
     assert task is not None
     cancelling = task.cancelling()
     deadline.task = task
@@ -70,7 +72,7 @@ async def waiting[T](deadline: Deadline, awaitable: Any, *, idle: bool = True) -
     deadline.rearm()
     try:
         result = await awaitable
-    except asyncio.CancelledError:
+    except CancelledError:
         if deadline.fired and task.uncancel() <= cancelling:
             raise timeout_error(deadline) from None
         raise
@@ -220,7 +222,7 @@ class LoopState:
                 if pending is None:
                     pending = self.dialing.get(key)
                 if pending is not None:
-                    await waiting(deadline, asyncio.shield(pending), idle=False)
+                    await waiting(deadline, shield(pending), idle=False)
                     continue
             else:
                 stack = self.idle.get(key)
@@ -486,3 +488,6 @@ def _lost_at_once(conn: H2Connection) -> Exception:
     return ProtocolError(
         f"The new HTTP/2 connection failed at once: {conn.failure or 'closed'}"
     )
+
+
+freeze_code(globals())

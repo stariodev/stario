@@ -25,6 +25,7 @@ import re
 import ssl
 import threading
 import warnings
+from asyncio import get_running_loop
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from functools import partial
@@ -33,7 +34,12 @@ from urllib.parse import urlsplit
 
 from stario.http.client.dial import ALPN as BY_ALPN
 from stario.http.client.dial import H1_ONLY, PRIOR, Route
-from stario.http.client.errors import ConnectError, ProtocolError
+from stario.http.client.errors import (
+    ClientError,
+    ConnectError,
+    ProtocolError,
+    foreign_loop_error,
+)
 from stario.http.client.h1 import H1Body, send_chunks, start_request
 from stario.http.client.h2 import H2Body, send_h2_body, start_h2_request
 from stario.http.client.models import Request, Response
@@ -45,6 +51,10 @@ from stario_cython.client import (
     Deadline,
     H2Connection,
     H2Stream,
+    Shared,
+    freeze,
+    freeze_code,
+    split_plain,
 )
 
 type Send = Callable[[Request], Awaitable[Response]]
@@ -58,7 +68,7 @@ DEFAULT_PING = 15.0
 # Methods that change nothing on the server; with an `Idempotency-Key`
 # header any method counts. Retried once on a reused connection that failed
 # before any response byte (Go's rule).
-_IDEMPOTENT = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
+_IDEMPOTENT = freeze(frozenset({"GET", "HEAD", "OPTIONS", "TRACE"}))
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _ids = itertools.count(1)
 _ids_lock = threading.Lock()
@@ -126,11 +136,25 @@ def _check_tls(context: Any) -> ssl.SSLContext:
     return context
 
 
+def _refuse_unencoded(url: str) -> None:
+    if _CONTROL.search(url):
+        # urlsplit would drop tabs and line breaks without a word.
+        raise ValueError(
+            f"The URL {url!r} holds a space or a control character; percent-encode it."
+        )
+
+
 def _wire_url(url: str) -> str:
     """`url` with its host checked and IDNA-encoded, by the client's own rules."""
     from stario.http.client.client import absolute_url
 
     return absolute_url(url)
+
+
+def _on_its_loop(state: LoopState) -> None:
+    """A response's connection belongs to the loop that made it (section 7)."""
+    if get_running_loop() is not state.loop:
+        raise foreign_loop_error()
 
 
 class H2NetBody(H2Body):
@@ -155,10 +179,15 @@ class H2NetBody(H2Body):
     async def next_chunk(
         self, deadline: float | None, idle: float | None
     ) -> bytes | None:
+        _on_its_loop(self.state)
         if self.deadline.fired:
             raise timeout_error(self.deadline, ended=True)
         self.deadline.unread_after = 0.0  # someone reads: the caller's to finish
         return await super().next_chunk(deadline, idle)
+
+    def check_loop(self) -> None:
+        """Raise `ForeignLoopError` unless the running loop made this response."""
+        _on_its_loop(self.state)
 
     def _done(self) -> None:
         self.ended = True
@@ -186,10 +215,12 @@ class H2NetBody(H2Body):
                 loop.call_soon_threadsafe(state.expire_stream, stream, deadline)
 
     async def finish(self, deadline: float | None) -> None:
+        _on_its_loop(self.state)
         self._done()
         self._end()
 
     async def close(self, deadline: float | None, failed: bool = False) -> None:
+        _on_its_loop(self.state)
         self._done()
         self._end()
 
@@ -217,11 +248,16 @@ class NetBody(H1Body):
     async def next_chunk(
         self, deadline: float | None, idle: float | None
     ) -> bytes | None:
+        _on_its_loop(self.state)
         if self.deadline.fired:
             # The tick ended this response (its deadline passed while nobody
             # read): say so, not "the connection closed".
             raise timeout_error(self.deadline, ended=True)
         return await super().next_chunk(deadline, idle)
+
+    def check_loop(self) -> None:
+        """Raise `ForeignLoopError` unless the running loop made this response."""
+        _on_its_loop(self.state)
 
     def _done(self) -> None:
         self.ended = True
@@ -249,11 +285,13 @@ class NetBody(H1Body):
                 loop.call_soon_threadsafe(state.expire, protocol, deadline)
 
     async def finish(self, deadline: float | None) -> None:
+        _on_its_loop(self.state)
         self._done()
         self.state.release(self.protocol)
 
     async def close(self, deadline: float | None, failed: bool = False) -> None:
         """The caller stopped: a response read to the end still goes back to the pool."""
+        _on_its_loop(self.state)
         self._done()
         if not failed and self.protocol.reusable:
             self.state.release(self.protocol)
@@ -261,7 +299,7 @@ class NetBody(H1Body):
             self.protocol.close()
 
 
-class Transport:
+class Transport(metaclass=Shared):
     """Connections to the network: TCP, TLS and HTTP/1.1, pooled per event loop.
 
     - `tls`: the TLS settings. Default: the system trust store, TLS 1.2 or
@@ -288,10 +326,14 @@ class Transport:
     - `ping_after`, `ping_timeout`: an HTTP/2 connection with open streams
       that heard nothing for `ping_after` is pinged; no answer within
       `ping_timeout` closes it and fails its streams. None turns pings off.
+    - `shared`: as for `Client` (a client that makes its transport passes
+      its own). On a free-threaded build a shared transport and its
+      settings become immortal.
 
-    Settings are frozen when the transport is built. One transport may be
-    shared by several clients (`Client(transport=...)`, `client.derive`);
-    each event loop that calls it gets its own connections.
+    Settings are frozen when the transport is built: setting one afterwards
+    raises. One transport may be shared by several clients
+    (`Client(transport=...)`, `client.derive`); each event loop that calls
+    it gets its own connections.
     """
 
     def __init__(
@@ -308,7 +350,12 @@ class Transport:
         proxy: str | None = None,
         trust_env: bool = True,
         max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
+        shared: bool | None = None,
     ) -> None:
+        from stario.http.client.client import is_shared
+
+        self._shared = is_shared(shared)
+        keep = freeze if self._shared else _keep
         if tls is not None:
             _check_tls(tls)
             if tls.verify_mode == ssl.CERT_NONE or not tls.check_hostname:
@@ -332,37 +379,64 @@ class Transport:
         self.tls = tls if tls is not None else _context(ALPN if http2 else ALPN[1:])
         self.http2 = http2
         self.cleartext_http2 = cleartext_http2
-        self.connect_timeout = connect_timeout
-        self.idle_connection_timeout = idle_connection_timeout
-        self.ping_after = ping_after
-        self.ping_timeout = ping_timeout
-        self.max_connections_per_host = max_connections_per_host
+        self.connect_timeout = keep(connect_timeout)
+        self.idle_connection_timeout = keep(idle_connection_timeout)
+        self.ping_after = keep(ping_after)
+        self.ping_timeout = keep(ping_timeout)
+        self.max_connections_per_host = keep(max_connections_per_host)
         self.trust_env = trust_env
-        self.max_header_bytes = max_header_bytes
+        self.max_header_bytes = keep(max_header_bytes)
         self.proxy = ProxyRules(proxy, trust_env, os.environ)
-        self._closed = False
         with _ids_lock:
-            self._slot = f"_stario_client_{next(_ids)}"
-        # Cold path only (close and repr): loop -> state.
+            slot = f"_stario_client_{next(_ids)}"
+        # Shared: interned, one string object every loop reads (immortal on a
+        # free-threaded build). Otherwise a plain string, freed with the
+        # transport: an interned name would stay forever.
+        self._slot = keep(slot)
+        # Cold path only (opening a loop's state, close and repr): loop -> state.
         self._states: dict[asyncio.AbstractEventLoop, LoopState] = {}
         self._states_lock = threading.Lock()
+        self._closed = False
+
+    # Set by the `Shared` metaclass once construction is done.
+    _open = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if self._open and name != "_closed":
+            raise AttributeError(_fixed(name))
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if self._open:
+            raise AttributeError(_fixed(name))
+        object.__delattr__(self, name)
 
     # -- per-loop state -------------------------------------------------------
 
-    def _state(self, _running: Any = asyncio.get_running_loop) -> LoopState:
-        loop = _running()
+    def _state(self) -> LoopState:
+        loop = get_running_loop()
         try:
             return getattr(loop, self._slot)
         except AttributeError:
             return self._open_state(loop)
 
     def _open_state(self, loop: asyncio.AbstractEventLoop) -> LoopState:
-        state = self._states.get(loop)  # a loop that refuses attributes
-        if state is not None and not state.closed:
-            return state
-        if self._closed:
-            raise _closed_error()
-        state = LoopState(
+        with self._states_lock:
+            state = self._states.get(loop)  # a loop that refuses attributes
+            if state is not None and not state.closed:
+                return state
+            # Checked under the lock `aclose` takes to list the states: a
+            # state is either listed there (and closed) or never made.
+            if self._closed:
+                raise _closed_error()
+            state = self._new_state(loop)
+            self._states[loop] = state
+        with suppress(AttributeError):  # else found through `_states`
+            setattr(loop, self._slot, state)
+        return state
+
+    def _new_state(self, loop: asyncio.AbstractEventLoop) -> LoopState:
+        return LoopState(
             loop,
             limit=self.max_connections_per_host,
             connect_timeout=self.connect_timeout,
@@ -372,11 +446,6 @@ class Transport:
             ping_after=self.ping_after,
             ping_timeout=self.ping_timeout,
         )
-        with self._states_lock:
-            self._states[loop] = state
-        with suppress(AttributeError):  # else found through `_states`
-            setattr(loop, self._slot, state)
-        return state
 
     def _forget(self, loop: asyncio.AbstractEventLoop) -> None:
         """A loop's state closed: drop it, so a later call on that loop starts afresh."""
@@ -414,13 +483,28 @@ class Transport:
     async def __call__(self, request: Request) -> Response:
         if self._closed:
             raise _closed_error()
-        if _CONTROL.search(request.url):
-            # urlsplit would drop tabs and line breaks without a word.
-            raise ValueError(
-                f"The URL {request.url!r} holds a space or a control character; "
-                "percent-encode it."
-            )
+        plain = split_plain(request.url)  # the common case, read in C
+        if plain is None:
+            _refuse_unencoded(request.url)
         state = self._state()
+        key: Key = (
+            (plain[0], plain[1], plain[2]) if plain is not None else self._key(request)
+        )
+        route = self._route(state, key)
+        request.headers.setdefault("accept-encoding", ACCEPT_ENCODING)
+        span = request.span
+        deadline = Deadline(
+            request.deadline or 0.0, request.idle_timeout or 0.0, state.loop
+        )
+        state.watch(deadline)
+        try:
+            return await self._exchange(state, key, route, request, deadline, span)
+        except BaseException:
+            state.unwatch(deadline)
+            raise
+
+    def _key(self, request: Request) -> Key:
+        """The origin of a URL that is not plain: checked by the client's rules."""
         parts = urlsplit(request.url)
         scheme = parts.scheme
         host = parts.hostname or ""
@@ -442,21 +526,7 @@ class Transport:
             raise ValueError(
                 f"The URL {request.url!r} names port 0; no server listens there."
             )
-        key: Key = (scheme, host, port or _DEFAULT_PORTS[scheme])
-        route = self._route(state, key)
-        request.headers.setdefault("accept-encoding", ACCEPT_ENCODING)
-        span = request.span
-        deadline = Deadline(
-            request.deadline or 0.0,
-            request.idle_timeout or 0.0,
-            state.loop,
-        )
-        state.watch(deadline)
-        try:
-            return await self._exchange(state, key, route, request, deadline, span)
-        except BaseException:
-            state.unwatch(deadline)
-            raise
+        return (scheme, host, port or _DEFAULT_PORTS[scheme])
 
     async def _exchange(
         self,
@@ -634,8 +704,8 @@ class Transport:
         dropped at once and taken off its tick. Requests still running on
         this transport end with an error; nothing of it stays on any tick.
         """
-        self._closed = True
         with self._states_lock:
+            self._closed = True
             states = list(self._states.items())
         try:
             current: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
@@ -690,6 +760,17 @@ class Transport:
         return f"<Transport{closed} loops={loops} connections={n_open} idle={n_idle}>"
 
 
+def _fixed(name: str) -> str:
+    return (
+        f"Transport.{name} cannot be changed once the transport is built: every "
+        "event loop may read it. Build another Transport."
+    )
+
+
+def _keep[T](value: T) -> T:
+    return value
+
+
 class _StreamFailed(ProtocolError):
     """An HTTP/2 exchange failed; whether it may be sent again."""
 
@@ -702,9 +783,11 @@ class _StreamFailed(ProtocolError):
 
 
 def _closed_error() -> Exception:
-    from stario.http.client.errors import ClientError
 
     return ClientError(
         "This transport is closed.",
         help_text="Keep the client (and its transport) open while requests run.",
     )
+
+
+freeze_code(globals())

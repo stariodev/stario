@@ -23,13 +23,15 @@ passes; a pooled ``ClientProtocol`` closes itself after
 ``idle_close_after`` seconds unused. No ``TimerHandle`` anywhere.
 """
 
+from abc import ABCMeta
 from collections import deque
-from threading import Lock
 
 from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc
-from libc.string cimport memcpy, strlen
+from libc.string cimport memcmp, memcpy, strlen
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
+from cpython.object cimport PyObject
+from cpython.tuple cimport PyTuple_GET_ITEM, PyTuple_GET_SIZE
 
 from stario_cython.exchange cimport Headers, Ticked
 from stario_cython.llhttp cimport (
@@ -91,14 +93,211 @@ FIRED_CONNECT = 3
 # A response whose body nobody started to read, idle_connection_timeout after its head.
 FIRED_UNREAD = 4
 
-cdef object _settings_lock = Lock()
-cdef llhttp_settings_t* _SETTINGS = NULL
+cdef llhttp_settings_t* _SETTINGS = NULL  # built at import (_bind_settings)
+
+
+# -- objects that every event loop reads ---------------------------------------
+#
+# docs/client-design.md, section 7, "Two rules that matter more than the
+# lookup". On a free-threaded build every reference-count write to an object
+# that several threads use is an atomic add on one cache line, so a request
+# that touches a shared mortal object from N loops at once pays N times for
+# it. A `Client` built for several loops, its `Transport`, the policy they
+# hold, and the constants of the code on the request path are therefore made
+# immortal. The helpers below do it by CPython's rules (vendor/
+# stario_immortal.h): only an object that nothing else references, a str
+# by interning. With the GIL they do nothing.
+
+cdef extern from "stario_immortal.h":
+    int STARIO_FREE_THREADED
+    int stario_is_immortal(PyObject* op)
+    int stario_immortalize(PyObject* op)
+    int stario_immortalize_owned(PyObject* op)
+    object stario_shared_str(object s)
+
+cdef extern from "Python.h":
+    object PyObject_CallNoArgs(PyObject* func)
+    object PyFloat_FromDouble(double v)
+    object PyLong_FromLongLong(long long v)
+    long long PyLong_AsLongLongAndOverflow(object v, int* overflow) except? -1
+
+# A free-threaded build (the GIL may still be on at run time; immortal
+# objects are then harmless).
+FREE_THREADED = bool(STARIO_FREE_THREADED)
+
+# Called from C on the request path: a raw pointer reads no refcount (the
+# module's own `deque` name keeps the type alive).
+cdef PyObject* _deque_type = <PyObject*>deque
+
+
+cdef inline object _new_deque():
+    return PyObject_CallNoArgs(_deque_type)
+
+
+cdef object _freeze(object obj):
+    cdef object copy
+    cdef int overflow = 0
+    cdef long long n
+    if stario_is_immortal(<PyObject*>obj):
+        return obj
+    if stario_immortalize(<PyObject*>obj):  # a temporary nothing else holds
+        return obj
+    kind = type(obj)
+    if kind is str:
+        return stario_shared_str(obj)
+    if kind is bytes:
+        copy = PyBytes_FromStringAndSize(PyBytes_AS_STRING(obj), PyBytes_GET_SIZE(obj))
+    elif kind is float:
+        copy = PyFloat_FromDouble(obj)
+    elif kind is int:
+        n = PyLong_AsLongLongAndOverflow(obj, &overflow)
+        if overflow:
+            return obj
+        copy = PyLong_FromLongLong(n)
+    elif kind is tuple:
+        copy = tuple([_freeze(item) for item in obj])
+    elif kind is frozenset:
+        copy = frozenset([_freeze(item) for item in obj])
+    else:
+        return obj
+    stario_immortalize(<PyObject*>copy)
+    return copy
+
+
+def freeze(obj):
+    """``obj`` as an object every thread may read without writing its refcount.
+
+    On a free-threaded build: a temporary that nothing else references is
+    made immortal in place; for a str, bytes, float, int, tuple or frozenset
+    that others hold, an equal immortal copy is returned (a str is
+    interned); any other object comes back as it is. With the GIL, ``obj``
+    itself. Only for objects that live as long as the process: an immortal
+    object is never freed.
+    """
+    if not STARIO_FREE_THREADED or obj is None:
+        return obj
+    return _freeze(obj)
+
+
+def freeze_owned(obj):
+    """``obj`` made immortal in place (free-threaded builds), when this
+    thread made every reference to it: a function a shared client composed
+    at construction (its middleware chain). It is then never freed."""
+    if STARIO_FREE_THREADED and obj is not None:
+        stario_immortalize_owned(<PyObject*>obj)
+    return obj
+
+
+def new_shared(cls, *args, **kwargs):
+    """``cls(*args, **kwargs)``, made immortal on a free-threaded build.
+
+    For an object that lives as long as the process and that every loop
+    reads (the cookie jar a shared client makes). With the GIL, a plain call.
+    """
+    obj = cls(*args, **kwargs)
+    if STARIO_FREE_THREADED:
+        stario_immortalize(<PyObject*>obj)
+    return obj
+
+
+cdef Py_ssize_t _freeze_consts(object code) except -1:
+    cdef object consts = code.co_consts
+    cdef Py_ssize_t i, n = PyTuple_GET_SIZE(consts), count = 0
+    cdef PyObject* item
+    for i in range(n):
+        item = PyTuple_GET_ITEM(consts, i)
+        if type(<object>item) is type(code):
+            count += _freeze_consts(<object>item)
+        elif (
+            not stario_is_immortal(item)
+            and type(<object>item) is not str
+            and stario_immortalize_owned(item)
+        ):
+            count += 1
+    return count
+
+
+def freeze_code(dict namespace):
+    """Make the constants of a module's code immortal (free-threaded builds).
+
+    Called at the end of a module on the request path, with ``globals()``.
+    A constant that is not a str (a float, a tuple, a frozenset, the
+    keyword names of a call, a slice) is written by every thread that runs
+    the code: the interpreter takes a reference to it on each use. Each one
+    that only its code object references is made immortal. Covers the
+    module's functions, its classes' methods and properties, and every code
+    object nested in them. Returns how many constants changed (0 with the GIL).
+    """
+    if not STARIO_FREE_THREADED:
+        return 0
+    module = namespace.get("__name__")
+    cdef Py_ssize_t count = 0
+    seen = set()
+    todo = list(namespace.values())
+    while todo:
+        value = todo.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, (staticmethod, classmethod)):
+            todo.append(value.__func__)
+        elif isinstance(value, property):
+            todo.extend((value.fget, value.fset, value.fdel))
+        elif getattr(value, "__module__", None) != module:
+            continue
+        elif type(value).__name__ == "function":
+            count += _freeze_consts(value.__code__)
+        elif isinstance(value, type):
+            todo.extend(vars(value).values())
+    return count
+
+
+class Shared(ABCMeta):
+    """Metaclass of objects that every event loop of a process may share.
+
+    An instance whose ``_shared`` attribute is true after construction is
+    made immortal while the constructor still holds its only reference, on
+    a free-threaded build (``Client``, ``Transport``). It is then never
+    freed: only objects opened for the whole process, as in bootstrap, set
+    ``_shared``. A class with ``_open = False`` gets ``_open = True`` once
+    the whole construction is done (a subclass's ``__init__`` included):
+    from then on it refuses changes. Derived from ``ABCMeta``, so a client
+    can also be an abstract base class.
+    """
+
+    def __init__(cls, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # `inspect.signature(Client)` would read this metaclass's
+        # ``__call__(*args, **kwargs)``: give it the constructor's own.
+        from inspect import Signature, signature
+
+        try:
+            init = signature(cls.__init__)
+        except (TypeError, ValueError):
+            return
+        cls.__signature__ = init.replace(
+            parameters=list(init.parameters.values())[1:],
+            return_annotation=Signature.empty,
+        )
+
+    def __call__(cls, *args, **kwargs):
+        obj = type.__call__(cls, *args, **kwargs)
+        if getattr(cls, "_open", None) is False:
+            object.__setattr__(obj, "_open", True)
+        if STARIO_FREE_THREADED and getattr(obj, "_shared", False):
+            stario_immortalize(<PyObject*>obj)
+        return obj
 
 # Byte classes, filled once at import (under the import lock).
 cdef uint8_t _TOKEN[256]
 cdef uint8_t _VALUE[256]
 cdef uint8_t _TARGET[256]
 cdef uint8_t _AUTHORITY[256]
+# Plain URLs (``plain_url``): a host name or IPv4 address; the path bytes
+# that percent-encoding keeps; a query (visible ASCII, no fragment).
+cdef uint8_t _HOSTCH[256]
+cdef uint8_t _PATHCH[256]
+cdef uint8_t _QUERYCH[256]
 
 
 cdef void _init_tables() noexcept:
@@ -114,6 +313,15 @@ cdef void _init_tables() noexcept:
         # request-target: visible ASCII only, so no space and no control.
         _TARGET[i] = 1 if 0x21 <= i <= 0x7E else 0
         _AUTHORITY[i] = 1 if (0x21 <= i <= 0x7E and i not in (0x2F, 0x3F, 0x23, 0x40, 0x5C)) else 0
+        alnum = (0x30 <= i <= 0x39) or (0x41 <= i <= 0x5A) or (0x61 <= i <= 0x7A)
+        _HOSTCH[i] = 1 if alnum or i in (0x2D, 0x2E, 0x5F) else 0  # - . _
+        # urllib.parse.quote's always-safe bytes and the client's path-safe
+        # ones (/%!$&'()*+,;=:@~): a path of only these is sent as written.
+        _PATHCH[i] = 1 if alnum or i in (
+            0x2D, 0x2E, 0x5F, 0x7E, 0x2F, 0x25, 0x21, 0x24, 0x26, 0x27,
+            0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x3B, 0x3D, 0x3A, 0x40,
+        ) else 0
+        _QUERYCH[i] = 1 if 0x21 <= i <= 0x7E and i != 0x23 and i != 0x5C else 0
     i = 0
     while tchar[i] != 0:
         _TOKEN[<uint8_t>tchar[i]] = 1
@@ -121,6 +329,131 @@ cdef void _init_tables() noexcept:
 
 
 _init_tables()
+
+
+# -- plain URLs ------------------------------------------------------------------
+#
+# Every request's URL is checked, encoded and split (client, transport,
+# request writer). `urllib.parse.urlsplit` keeps a process-wide cache behind
+# a lock, and `quote` another: on a free-threaded build every loop would
+# queue on them (rule 2 of section 7). Most URLs are plain, so they are
+# read here in C with no shared state; anything else takes the urllib path,
+# which decides (and words the error) exactly as before.
+
+cdef extern from "Python.h":
+    bint PyUnicode_IS_ASCII(object o)
+    void* PyUnicode_DATA(object o)
+    Py_ssize_t PyUnicode_GET_LENGTH(object o)
+
+
+cdef Py_ssize_t _plain(
+    str url, Py_ssize_t* host_end, Py_ssize_t* netloc_end, Py_ssize_t* query_at,
+    long* port,
+) noexcept:
+    """Where the host starts (7 or 8), or -1 when ``url`` is not plain.
+
+    Plain: ``http://`` or ``https://`` (lowercase), a host of letters,
+    digits, ``.``, ``-`` and ``_``, an optional port from 1 to 65535, then
+    nothing, or a path of bytes that percent-encoding keeps and an optional
+    query of visible ASCII. No userinfo, no IPv6 literal, no fragment, no
+    backslash, no space or control byte, nothing outside ASCII. For such a
+    URL ``urlsplit`` gives the same parts, and ``quote`` changes nothing.
+    """
+    cdef const uint8_t* p
+    cdef Py_ssize_t n, i, start, digits
+    cdef long value
+    if not PyUnicode_IS_ASCII(url):
+        return -1
+    p = <const uint8_t*>PyUnicode_DATA(url)
+    n = PyUnicode_GET_LENGTH(url)
+    if n > 8 and memcmp(p, b"https://", 8) == 0:
+        start = 8
+    elif n > 7 and memcmp(p, b"http://", 7) == 0:
+        start = 7
+    else:
+        return -1
+    i = start
+    while i < n and _HOSTCH[p[i]]:
+        i += 1
+    if i == start:
+        return -1
+    host_end[0] = i
+    port[0] = 0
+    if i < n and p[i] == 0x3A:  # ':'
+        i += 1
+        value = 0
+        digits = 0
+        while i < n and 0x30 <= p[i] <= 0x39 and digits < 6:
+            value = value * 10 + (p[i] - 0x30)
+            i += 1
+            digits += 1
+        if digits == 0 or digits > 5 or value == 0 or value > 65535:
+            return -1
+        port[0] = value
+    netloc_end[0] = i
+    if i < n and p[i] != 0x2F and p[i] != 0x3F:  # '/' or '?'
+        return -1
+    while i < n and p[i] != 0x3F:
+        if not _PATHCH[p[i]]:
+            return -1
+        i += 1
+    query_at[0] = i
+    while i < n:
+        if not _QUERYCH[p[i]]:
+            return -1
+        i += 1
+    return start
+
+
+def plain_url(str url not None):
+    """``url`` as the client sends it, when it is plain (see ``_plain``); else None.
+
+    The same result as ``absolute_url`` gives without params: an empty path
+    becomes ``/``, an empty query is dropped. The string itself when it is
+    already in that form.
+    """
+    cdef Py_ssize_t host_end, netloc_end, query_at, n
+    cdef long port
+    if _plain(url, &host_end, &netloc_end, &query_at, &port) < 0:
+        return None
+    n = PyUnicode_GET_LENGTH(url)
+    if query_at == n - 1:  # a bare "?" ends it: no query
+        url = url[:query_at]
+        n -= 1
+        query_at = n
+    if netloc_end == query_at:  # no path
+        return url[:netloc_end] + "/" + url[netloc_end:]
+    return url
+
+
+def split_plain(str url not None):
+    """``(scheme, host, port, authority, target)`` of a plain URL; else None.
+
+    ``host`` is lowercase and ``port`` the effective one (80 or 443 when the
+    URL names none); ``authority`` (as written) and the request-target
+    ``target`` are ASCII bytes, as the request writer sends them.
+    """
+    cdef Py_ssize_t start, host_end, netloc_end, query_at, n
+    cdef long port
+    start = _plain(url, &host_end, &netloc_end, &query_at, &port)
+    if start < 0:
+        return None
+    n = PyUnicode_GET_LENGTH(url)
+    if query_at == n - 1:
+        n -= 1
+    scheme = "https" if start == 8 else "http"
+    if port == 0:
+        port = 443 if start == 8 else 80
+    target = url[netloc_end:n]
+    if netloc_end == query_at:
+        target = "/" + target
+    return (
+        scheme,
+        url[start:host_end].lower(),
+        port,
+        url[start:netloc_end].encode("ascii"),
+        target.encode("ascii"),
+    )
 
 
 cdef bint _all_in(const uint8_t* table, bytes data, bint allow_empty) noexcept:
@@ -135,33 +468,33 @@ cdef bint _all_in(const uint8_t* table, bytes data, bint allow_empty) noexcept:
     return True
 
 
-cdef void _bind_settings():
+cdef void _bind_settings() except *:
+    """The llhttp settings for response mode, built once, at import.
+
+    Under the import lock, before any thread can make a ``ClientProtocol``,
+    and never changed afterwards: every thread reads ``_SETTINGS`` with no
+    lock. (A first build from ``__cinit__`` behind a check of the pointer
+    raced on free-threaded builds: the thread sanitizer saw another thread
+    read ``_SETTINGS`` while one wrote it, and on ARM the pointer could be
+    seen before the fields it points to.)
+    """
     global _SETTINGS
-    cdef llhttp_settings_t* settings
-    if _SETTINGS != NULL:
-        return
-    _settings_lock.acquire()
-    try:
-        if _SETTINGS != NULL:
-            return
-        settings = stario_settings_new()
-        if settings == NULL:
-            raise MemoryError()
-        settings.on_message_begin = _cb_message_begin
-        settings.on_status = _cb_status
-        settings.on_chunk_header = _cb_chunk_header
-        settings.on_chunk_complete = _cb_chunk_complete
-        settings.on_chunk_extension_name = _cb_chunk_extension
-        settings.on_chunk_extension_value = _cb_chunk_extension
-        settings.on_header_field = _cb_header_field
-        settings.on_header_value = _cb_header_value
-        settings.on_header_value_complete = _cb_header_value_complete
-        settings.on_headers_complete = _cb_headers_complete
-        settings.on_body = _cb_body
-        settings.on_message_complete = _cb_message_complete
-        _SETTINGS = settings
-    finally:
-        _settings_lock.release()
+    cdef llhttp_settings_t* settings = stario_settings_new()
+    if settings == NULL:
+        raise MemoryError()
+    settings.on_message_begin = _cb_message_begin
+    settings.on_status = _cb_status
+    settings.on_chunk_header = _cb_chunk_header
+    settings.on_chunk_complete = _cb_chunk_complete
+    settings.on_chunk_extension_name = _cb_chunk_extension
+    settings.on_chunk_extension_value = _cb_chunk_extension
+    settings.on_header_field = _cb_header_field
+    settings.on_header_value = _cb_header_value
+    settings.on_header_value_complete = _cb_header_value_complete
+    settings.on_headers_complete = _cb_headers_complete
+    settings.on_body = _cb_body
+    settings.on_message_complete = _cb_message_complete
+    _SETTINGS = settings
 
 
 cdef int _cb_message_begin(llhttp_t* parser) noexcept:
@@ -206,6 +539,9 @@ cdef int _cb_body(llhttp_t* parser, const char* at, size_t n) noexcept:
 
 cdef int _cb_message_complete(llhttp_t* parser) noexcept:
     return (<ClientProtocol>stario_parser_get_data(parser))._on_message_complete()
+
+
+_bind_settings()
 
 
 cdef void _abort(object transport):
@@ -403,7 +739,6 @@ cdef class ClientProtocol(Ticked):
     cdef public Deadline deadline
 
     def __cinit__(self):
-        _bind_settings()
         self._parser = stario_parser_new()
         if self._parser == NULL:
             raise MemoryError()
@@ -421,7 +756,7 @@ cdef class ClientProtocol(Ticked):
         self.transport = None
         self.closed = False
         self._state = ST_IDLE
-        self._chunks = deque()
+        self._chunks = _new_deque()
         self._waiter = None
         self._drain = None
         self._field = bytearray()
@@ -521,6 +856,11 @@ cdef class ClientProtocol(Ticked):
         self._chunks.clear()
 
     # -- asyncio protocol ---------------------------------------------------
+
+    @property
+    def loop(self):
+        """The event loop this connection belongs to."""
+        return self._loop
 
     def connection_made(self, transport):
         self.transport = transport
@@ -1103,9 +1443,18 @@ _H2_CODES = {
     12: "INADEQUATE_SECURITY", 13: "HTTP_1_1_REQUIRED",
 }
 
-# Connection-specific header fields have no meaning in HTTP/2 (RFC 9113
-# section 8.2.2); they are left out instead of failing the stream.
-_H2_DROPPED = frozenset((b"connection", b"keep-alive", b"proxy-connection", b"upgrade"))
+
+cdef inline bint _h2_dropped(bytes name, bytes value):
+    """A connection-specific field: no meaning in HTTP/2 (RFC 9113 section
+    8.2.2), so it is left out instead of failing the stream. Compared with
+    constants (immortal), not looked up in a module-level set."""
+    return (
+        name == b"connection"
+        or name == b"keep-alive"
+        or name == b"proxy-connection"
+        or name == b"upgrade"
+        or (name == b"te" and value.strip().lower() != b"trailers")
+    )
 
 
 def h2_error_name(uint32_t code):
@@ -1356,7 +1705,7 @@ cdef class H2Stream:
     cdef object _drain
 
     def __cinit__(self):
-        self._chunks = deque()
+        self._chunks = _new_deque()
         self._pairs = []
         self.stream_id = -1
 
@@ -1716,6 +2065,11 @@ cdef class H2Connection(Ticked):
 
     # -- asyncio protocol ----------------------------------------------------
 
+    @property
+    def loop(self):
+        """The event loop this connection belongs to."""
+        return self._loop
+
     def connection_made(self, transport):
         cdef nghttp2_session_callbacks* cbs = NULL
         cdef nghttp2_option* opt = NULL
@@ -2064,7 +2418,7 @@ cdef class H2Connection(Ticked):
                     f"Do not set {name.decode('latin-1')!r} yourself: the client writes it "
                     "from the URL and the body."
                 )
-            if name in _H2_DROPPED or (name == b"te" and value.strip().lower() != b"trailers"):
+            if _h2_dropped(name, value):
                 continue
             # Leading and trailing spaces are not allowed in an HTTP/2 value.
             fields.append((name, value.strip(b" \t")))
@@ -2079,7 +2433,7 @@ cdef class H2Connection(Ticked):
         if body is not None and PyBytes_GET_SIZE(body) > 0:
             stream._body = body
         elif streaming:
-            stream._out = deque()
+            stream._out = _new_deque()
         try:
             for i in range(n):
                 name, value = fields[i]
@@ -2188,3 +2542,27 @@ cdef class H2Connection(Ticked):
             f"<H2Connection streams={len(self._streams)} opened={self.streams_opened} "
             f"goaway={self.goaway} closed={self.closed}>"
         )
+
+
+# -- last: this module's functions that the request path calls from Python --
+
+cdef extern from "Python.h":
+    PyObject* PyDict_GetItemString(object d, const char* key)
+
+
+cdef void _freeze_functions(dict namespace) noexcept:
+    """Make the module-level functions that Python code calls per request immortal.
+
+    A Cython function object is an ordinary object to the interpreter:
+    every call from another thread writes its refcount. Only the module
+    dict refers to these, and the importing thread built them.
+    """
+    cdef PyObject* fn
+    cdef const char* name
+    for name in (b"plain_url", b"split_plain"):
+        fn = PyDict_GetItemString(namespace, name)
+        if fn != NULL:
+            stario_immortalize_owned(fn)
+
+
+_freeze_functions(globals())

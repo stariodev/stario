@@ -3,6 +3,10 @@ from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
 
 from stario_cython.compression_buf cimport StarioBrotli, StarioGzip, StarioZstd
 
+cdef extern from "stario_atomic.h":
+    int stario_flag_get(int* flag) noexcept nogil
+    void stario_flag_set(int* flag, int value) noexcept nogil
+
 cdef inline void _lower_copy(
     char* dst,
     const char* src,
@@ -178,7 +182,9 @@ cdef class Ticked:
 
 cdef class AppState:
     cdef public bint host_routing
-    cdef public bint shutting_down
+    # Set by the thread that shuts the app down, read by every worker loop:
+    # an atomic flag (stario_atomic.h), behind the ``shutting_down`` property.
+    cdef int _shutting_down
     cdef public object router
 
 cdef class CNode

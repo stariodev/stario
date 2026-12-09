@@ -410,11 +410,12 @@ parameterless `@baked` fragment or `classes()`, which are immortal:
 
 ```python
 @baked
-def icon():                      # instead of ICON = h.Span(...)
+def icon():  # instead of ICON = h.Span(...)
     return h.Span({"class": "icon"}, h.I("*"))
 
+
 h.Td(icon())
-h.Td(classes("btn"), label)      # instead of BTN = Attrs(' class="btn"')
+h.Td(classes("btn"), label)  # instead of BTN = Attrs(' class="btn"')
 ```
 
 The same contention hits pure Python on a hot path. A module-level object
@@ -495,6 +496,71 @@ Stay single-loop. Do not require 3.14t to run the suite. Add a
 **gated** module (skip unless `Py_GIL_DISABLED` and GIL actually off)
 that: two loops, shared `Relay`, shared frozen `App`, fake protocols or
 real sockets, recycle the thread-local exchange spare, hit compression.
+
+### 8. The HTTP client
+
+`docs/client-design.md`, section 7, has the model: one `Client`, its
+connections per event loop. Stage 4 of the client measured what a shared
+client costs on 3.14t and found three things that hold for any hot Python
+code here:
+
+- **Constants from a `.pyc` are mortal.** On 3.14.0t only strings come out
+  of a `.pyc` immortal. A float, a tuple, a frozenset, a slice such as
+  `[1:]`, and the keyword names of every call `f(a=1)` are written on each
+  use, from every thread. Measured from 4 threads: a keyword call 74 ns ->
+  390 ns, `x in ("a", "b")` 71 -> 432 ns, `x[1:]` 72 -> 418 ns; `x == "a"`
+  stays at 62. `stario_cython.client.freeze_code(globals())` at the end of
+  a module makes them immortal.
+- **A module attribute, a generic function, or a Cython `def` function.**
+  `asyncio.current_task()` through the module name: 76 -> 850 ns; the same
+  function imported by name: 62 -> 90. A PEP 695 generic function (`def
+  f[T]`) is a nested function, so it is not deferred: 96 -> 633 ns per call.
+  A module-level Cython `def` function called from Python: 97 -> 1,200 ns.
+- **urllib's caches take a lock.** `urlsplit` and `quote` sit behind an
+  `lru_cache`, and the cache serialises every thread: 83 -> 477 ns from 4
+  threads. The client reads plain URLs in C instead.
+
+`benchmarks/client/hotpath.py` finds such loads on the lines one request
+runs; the gated `tests/test_client_threads.py` requires none in Stario's
+client code.
+
+The thread sanitizer runs on macOS with the interpreter uninstrumented:
+
+```bash
+mkdir /tmp/tsan && git archive HEAD | tar -x -C /tmp/tsan && cd /tmp/tsan
+CFLAGS="-fsanitize=thread -g -O1" LDFLAGS="-fsanitize=thread" \
+    <repo>/.venv-ft/bin/python setup.py build_ext --inplace
+DYLD_INSERT_LIBRARIES=$(clang -print-file-name=libclang_rt.tsan_osx_dynamic.dylib) \
+    TSAN_OPTIONS="halt_on_error=0 log_path=/tmp/tsan/report" PYTHONPATH=src \
+    <repo>/.venv-ft/bin/python -m pytest tests/test_client_threads.py -k "not importing"
+```
+
+Races inside CPython are not reported, and CPython's own synchronisation is
+not seen: the stop-the-world garbage collector's `tp_traverse` against a
+worker's writes is reported and is a false positive. Under the sanitizer the
+import test fails (a child process loses `DYLD_INSERT_LIBRARIES`), and a
+test that prints a report sees the sanitizer's own descriptors as a leak.
+What it found in December 2026:
+
+- The client built its llhttp settings behind an unlocked check of the
+  pointer: two threads raced on it at their first connection. Fixed: built
+  at import.
+- The server had the same pattern in `protocol.pyx` (`_bind_settings`): N
+  threads making their first `HttpProtocol` at once raced on `_SETTINGS`,
+  10 reports in 10 runs. Fixed the same way; the one-time malloc tuning
+  keeps its place at the first protocol, behind an atomic flag. 0 reports in
+  10 runs after.
+- `AppState.shutting_down` was a plain `bint` that thread 0 wrote and the
+  workers read in `response_completed`. It is now an atomic flag
+  (`vendor/stario_atomic.h`: release store, acquire load) behind the same
+  property.
+
+What the sanitizer still reports is the garbage collector against a
+worker's writes (`tp_traverse`, and a `tp_dealloc` after a collection or a
+refcount merge): CPython orders those with its own stop-the-world and
+atomic refcounts, which the sanitizer does not see in an uninstrumented
+interpreter. And `Transport.stats()` reads other loops' counts with no lock,
+on purpose: its numbers are approximate.
 
 ## Races, leaks, locks — checklist
 

@@ -73,6 +73,8 @@ from stario_cython.exchange cimport (
     decode_path_full,
     host_value_ok,
     query_has_nul,
+    stario_flag_get,
+    stario_flag_set,
     scan_request_path,
     _status_line,
 )
@@ -469,31 +471,45 @@ cdef object _method_str(int method):
     return _method_from_bytes(name, strlen(name))
 
 
-cdef void _bind_settings():
+cdef void _bind_settings() except *:
+    """The llhttp settings for request mode, built once, at import.
+
+    Under the import lock, before any thread can make a protocol, and never
+    changed afterwards: every thread reads ``_SETTINGS`` with no lock. (A
+    first build from ``__cinit__`` behind an unlocked check of the pointer
+    raced when worker loops made their first protocols at once: the thread
+    sanitizer reported it, and on ARM the pointer could be seen before the
+    fields it points to.)
+    """
     global _SETTINGS
-    cdef llhttp_settings_t* settings
-    if _SETTINGS != NULL:
+    cdef llhttp_settings_t* settings = stario_settings_new()
+    if settings == NULL:
+        raise MemoryError()
+    settings.on_message_begin = _cb_message_begin
+    settings.on_url = _cb_url
+    settings.on_header_field = _cb_header_field
+    settings.on_header_value = _cb_header_value
+    settings.on_header_value_complete = _cb_header_value_complete
+    settings.on_headers_complete = _cb_headers_complete
+    settings.on_body = _cb_body
+    settings.on_message_complete = _cb_message_complete
+    _SETTINGS = settings
+
+
+# Process-wide malloc tuning, done once at the first protocol (not at import:
+# a process that never serves keeps its allocator as it is). A flag with an
+# acquire load and a release store; the lock only orders the first ones.
+cdef int _malloc_tuned = 0
+
+
+cdef void _tune_malloc_once():
+    if stario_flag_get(&_malloc_tuned):
         return
-    _settings_lock.acquire()
-    try:
-        if _SETTINGS != NULL:
-            return
-        settings = stario_settings_new()
-        if settings == NULL:
-            raise MemoryError()
-        settings.on_message_begin = _cb_message_begin
-        settings.on_url = _cb_url
-        settings.on_header_field = _cb_header_field
-        settings.on_header_value = _cb_header_value
-        settings.on_header_value_complete = _cb_header_value_complete
-        settings.on_headers_complete = _cb_headers_complete
-        settings.on_body = _cb_body
-        settings.on_message_complete = _cb_message_complete
-        _SETTINGS = settings
-        if env_bool("STARIO_MALLOC_TUNE", True):
-            stario_malloc_tune()
-    finally:
-        _settings_lock.release()
+    with _settings_lock:
+        if not stario_flag_get(&_malloc_tuned):
+            if env_bool("STARIO_MALLOC_TUNE", True):
+                stario_malloc_tune()
+            stario_flag_set(&_malloc_tuned, 1)
 
 
 cdef int _cb_message_begin(llhttp_t* parser) noexcept:
@@ -542,6 +558,9 @@ cdef int _cb_message_complete(llhttp_t* parser) noexcept:
     cdef CHttpProtocol proto = <CHttpProtocol>stario_parser_get_data(parser)
     proto._on_message_complete()
     return -1 if proto.rejected else 0
+
+
+_bind_settings()
 
 
 cdef int _h2_on_begin_headers(
@@ -1065,7 +1084,7 @@ cdef class CHttpProtocol(HttpConnection):
     cdef bint deferred_head
 
     def __cinit__(self):
-        _bind_settings()
+        _tune_malloc_once()
         self.parser = stario_parser_new()
         if self.parser == NULL:
             raise MemoryError()
@@ -2667,7 +2686,7 @@ cdef class CHttpProtocol(HttpConnection):
 
         keep = exchange._keep_alive
         if not keep or (
-            self._app_state.shutting_down
+            stario_flag_get(&self._app_state._shutting_down)
             if self._app_state is not None
             else self.app.shutting_down
         ):

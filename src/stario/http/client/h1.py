@@ -8,22 +8,25 @@ what `finish` and `close` do with the connection.
 
 from __future__ import annotations
 
-import asyncio
+from asyncio import get_running_loop, shield, wait, wait_for
 from collections.abc import AsyncIterable, Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit
 
-from stario.http.client.errors import ProtocolError
+from stario.http.client.errors import ProtocolError, foreign_loop_error
 from stario.http.client.models import Request
 from stario.http.headers import Headers
-from stario_cython.client import ClientProtocol
+from stario_cython.client import ClientProtocol, freeze, freeze_code, split_plain
 
 # Methods whose empty body is still announced with `Content-Length: 0`.
-_BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "QUERY"})
+_BODY_METHODS = freeze(frozenset({"POST", "PUT", "PATCH", "QUERY"}))
 
 
 def wire_target(url: str) -> tuple[bytes, bytes]:
     """The request-target and the Host value for `url` (ASCII, as the client built it)."""
+    plain = split_plain(url)  # the common case, read in C
+    if plain is not None:
+        return plain[4], plain[3]
     parts = urlsplit(url)
     target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     try:
@@ -98,7 +101,7 @@ def _timeout_for(
     """Seconds to wait, and whether the idle limit is the nearer one."""
     timeout = None
     if deadline is not None:
-        timeout = deadline - asyncio.get_running_loop().time()
+        timeout = deadline - get_running_loop().time()
         if timeout <= 0:
             raise TimeoutError
     if idle is not None and (timeout is None or idle < timeout):
@@ -113,7 +116,7 @@ async def _within[T](
     if timeout is None:
         return await awaitable
     try:
-        return await asyncio.wait_for(awaitable, timeout)
+        return await wait_for(awaitable, timeout)
     except TimeoutError:
         if is_idle:
             raise TimeoutError(
@@ -153,7 +156,7 @@ async def send_chunks(
             protocol.close()
             return
         if (drain := protocol.drain_waiter()) is not None:
-            await within(asyncio.shield(drain), deadline, idle)
+            await within(shield(drain), deadline, idle)
         protocol.send_chunk(bytes(piece))
         if protocol.deadline is not None:
             protocol.deadline.progress()
@@ -167,11 +170,11 @@ async def wait_progress(
     future = protocol.wait()
     timeout = None
     if deadline is not None:
-        timeout = deadline - asyncio.get_running_loop().time()
+        timeout = deadline - get_running_loop().time()
         if timeout <= 0:
             raise TimeoutError
     if idle is not None and (timeout is None or idle < timeout):
-        done, _ = await asyncio.wait((future,), timeout=idle)
+        done, _ = await wait((future,), timeout=idle)
         if not done:
             raise TimeoutError(
                 f"No bytes arrived for {idle}s (idle_timeout); the exchange was ended."
@@ -180,7 +183,7 @@ async def wait_progress(
     if timeout is None:
         await future
         return
-    done, _ = await asyncio.wait((future,), timeout=timeout)
+    done, _ = await wait((future,), timeout=timeout)
     if not done:
         raise TimeoutError
 
@@ -195,6 +198,11 @@ class H1Body:
 
     async def _wait(self, deadline: float | None, idle: float | None) -> None:
         await wait_progress(self.protocol, deadline, idle)
+
+    def check_loop(self) -> None:
+        """Raise `ForeignLoopError` unless the running loop owns the connection."""
+        if get_running_loop() is not self.protocol.loop:
+            raise foreign_loop_error()
 
     def _check(self) -> None:
         protocol = self.protocol
@@ -235,3 +243,6 @@ class H1Body:
 
     async def close(self, deadline: float | None, failed: bool = False) -> None:
         self.protocol.close()
+
+
+freeze_code(globals())

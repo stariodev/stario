@@ -7,16 +7,16 @@ cookie jar and reads bodies under `max_response_bytes`.
 
 from __future__ import annotations
 
-import asyncio
-import re
 import unicodedata
+from asyncio import get_running_loop
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import timedelta
 from types import TracebackType
 from typing import Any, Self
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
+from stario import __version__
 from stario.cookies import morsels_from_lines
 from stario.http.client.app import AppTransport
 from stario.http.client.cookies import CookieJar, CookieStore, serialize_cookie_header
@@ -32,6 +32,16 @@ from stario.http.client.types import (
     QueryParamInput,
 )
 from stario.http.headers import Headers
+from stario.http.sharing import bootstrap_loops
+from stario_cython.client import (
+    FREE_THREADED,
+    Shared,
+    freeze,
+    freeze_code,
+    freeze_owned,
+    new_shared,
+)
+from stario_cython.client import plain_url as _plain_url
 
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_REDIRECTS = 10
@@ -47,7 +57,8 @@ class _Unset:
         return "UNSET"
 
 
-UNSET: Any = _Unset()
+# Immortal on a free-threaded build: every loop's requests read it.
+UNSET: Any = new_shared(_Unset)
 
 # Dropped from a redirect that leaves the origin.
 _CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
@@ -55,12 +66,12 @@ _CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
 _PATH_SAFE = "/%!$&'()*+,;=:@~"
 # Query characters kept as they are: every visible ASCII character, so the
 # caller's query goes out byte for byte (only spaces and non-ASCII change).
-_QUERY_SAFE = "".join(chr(c) for c in range(0x21, 0x7F))
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+_QUERY_SAFE = freeze("".join(chr(c) for c in range(0x21, 0x7F)))
 # Characters IDNA2003 (the standard library) and IDNA2008 (browsers) map
 # differently: `faß.de` would reach `fass.de` here and `xn--fa-hia.de` there.
-_IDNA_AMBIGUOUS = frozenset("\u00df\u03c2\u200c\u200d")
+_IDNA_AMBIGUOUS = freeze(frozenset("\u00df\u03c2\u200c\u200d"))
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+USER_AGENT = freeze(f"stario/{__version__}")
 # Default-ignorable code points (Unicode DerivedCoreProperties) besides the
 # format characters (category Cf): IDNA drops them, so `ho\u200bst` would
 # reach `host`.
@@ -78,12 +89,6 @@ def _invisible(ch: str) -> bool:
         return True
     code = ord(ch)
     return any(lo <= code <= hi for lo, hi in _IGNORABLE)
-
-
-def _user_agent() -> str:
-    from stario import __version__
-
-    return f"stario/{__version__}"
 
 
 def _refuse_controls(url: str) -> None:
@@ -104,6 +109,16 @@ def _with_params(query: str, params: Sequence[QueryParamInput | None]) -> str:
     return f"{query}&{added}" if query else added
 
 
+def _has_scheme(url: str) -> bool:
+    """`url` starts with a URL scheme and a colon (RFC 3986: a letter, then
+    letters, digits, `+`, `-` or `.`)."""
+    head, colon, _ = url.partition(":")
+    if not colon or not head.isascii() or not head[:1].isalpha():
+        return False
+    rest = head.replace("+", "").replace("-", "").replace(".", "")
+    return rest.isalnum() or rest == ""
+
+
 def absolute_url(url: str, params: Sequence[QueryParamInput | None] = ()) -> str:
     """Check and encode an absolute http(s) URL as it goes on the wire.
 
@@ -111,6 +126,20 @@ def absolute_url(url: str, params: Sequence[QueryParamInput | None] = ()) -> str
     kept as written (spaces and non-ASCII percent-encoded), a non-ASCII host
     is IDNA-encoded, and `params` are appended to the query.
     """
+    plain = _plain_url(url)
+    if plain is not None:
+        # The common case, read in C: urllib would give the same result.
+        if not params:
+            return plain
+        added = _with_params("", params)
+        if not added:
+            return plain
+        return f"{plain}&{added}" if "?" in plain else f"{plain}?{added}"
+    return urllib_absolute_url(url, params)
+
+
+def urllib_absolute_url(url: str, params: Sequence[QueryParamInput | None] = ()) -> str:
+    """`absolute_url` by `urllib.parse` alone: every URL that is not plain."""
     _refuse_controls(url)
     if "\\" in url:
         raise ValueError(f"The URL {url!r} holds a backslash; percent-encode it.")
@@ -163,12 +192,28 @@ def build_url(
     """
     if not base_url:
         return absolute_url(url, params)
+    return join_url(base_url, url_prefix(base_url), url, params)
+
+
+def url_prefix(base_url: str) -> str:
+    """`scheme://netloc/path` of a base URL, without a trailing slash."""
+    base = urlsplit(base_url)
+    return f"{base.scheme}://{base.netloc}{base.path.rstrip('/')}"
+
+
+def join_url(
+    base_url: str,
+    prefix: str,
+    url: str,
+    params: Sequence[QueryParamInput | None] = (),
+) -> str:
+    """`build_url` with the base URL's `url_prefix` made once (a client keeps it)."""
     _refuse_controls(url)
     url = url.partition("#")[0]
     path, sep, query = url.partition("?")
     relative = path[1:] if path.startswith("/") else path
     if (
-        _SCHEME.match(url)
+        _has_scheme(url)
         or "\\" in url
         or relative.startswith("/")
         or any(unquote(segment) in (".", "..") for segment in relative.split("/"))
@@ -177,9 +222,8 @@ def build_url(
             f"{url!r} is not a path under base_url {base_url!r}. For another "
             "host, use client.derive(base_url=...) or another client."
         )
-    base = urlsplit(base_url)
-    joined = f"{base.path.rstrip('/')}/{relative}" + (f"?{query}" if sep else "")
-    return absolute_url(f"{base.scheme}://{base.netloc}{joined}", params)
+    joined = f"{prefix}/{relative}" + (f"?{query}" if sep else "")
+    return absolute_url(joined, params)
 
 
 def origin_of(url: str) -> tuple[str, str, int | None]:
@@ -199,7 +243,24 @@ def merge_headers(target: Headers, incoming: HeaderMap | None) -> None:
         target.set(name, value)
 
 
-class Client:
+def is_shared(shared: bool | None) -> bool:
+    """Whether an object built now is made immortal for several event loops.
+
+    Only on a free-threaded build. `None` (the default) means: while the
+    server's bootstrap runs for more than one worker loop
+    (`STARIO_THREADS>1`), which is where a `Client` is opened. `True` asks
+    for it anywhere (event loops in threads of your own), `False` never.
+    """
+    if not FREE_THREADED or shared is False:
+        return False
+    return shared is True or bootstrap_loops() > 1
+
+
+def _keep[T](value: T) -> T:
+    return value
+
+
+class Client(metaclass=Shared):
     """An HTTP client: one per outside service, opened in bootstrap.
 
     ```python
@@ -225,6 +286,15 @@ class Client:
     - `transport`: where requests go (`AppTransport(app)` for an app in
       memory). A transport passed in is shared, so this client does not
       close it.
+    - `shared`: whether several event loops call this client at once. By
+      default, when it is opened in the bootstrap of a server with
+      `STARIO_THREADS>1`. On a free-threaded build a shared client, the
+      transport it makes and the settings they hold become immortal (never
+      freed), so that the loops do not contend for their reference counts;
+      open it once, not per request. Elsewhere it changes nothing.
+
+    Policy is fixed when the client opens: setting it afterwards raises;
+    `derive()` makes a client with other policy.
     """
 
     def __init__(
@@ -241,7 +311,11 @@ class Client:
         max_response_bytes: int | None = DEFAULT_MAX_RESPONSE_BYTES,
         middleware: Sequence[ClientMiddleware] = (),
         transport: Send | None = None,
+        shared: bool | None = None,
     ) -> None:
+        self._shared = is_shared(shared)
+        # Settings every loop reads on every request: immortal copies when shared.
+        keep = freeze if self._shared else _keep
         if base_url:
             if "?" in base_url or "#" in base_url:
                 raise ValueError(
@@ -249,37 +323,65 @@ class Client:
                     "be dropped; pass query parameters with params= instead."
                 )
             build_url(base_url, "/")  # fails early on a bad base URL
-        self.base_url = base_url
+        self.base_url = keep(base_url)
+        self._prefix = keep(url_prefix(base_url)) if base_url else ""
         default_headers = Headers()
         merge_headers(default_headers, headers)
         # Kept as pairs: a Headers object is not shared between requests.
-        self._headers: tuple[tuple[bytes, bytes], ...] = tuple(
-            default_headers.unsafe_items()
+        self._headers: tuple[tuple[bytes, bytes], ...] = keep(
+            tuple(default_headers.unsafe_items())
         )
-        self.params = params
-        self.timeout = timeout
-        self.idle_timeout = idle_timeout
+        # An immutable copy: the caller's dict may change later, or on another
+        # thread while a request reads it.
+        self.params: tuple[tuple[str, str], ...] | None = (
+            keep(tuple(expand_pairs(params))) if params is not None else None
+        )
+        self.timeout = keep(timeout)
+        self.idle_timeout = keep(idle_timeout)
         self.follow_redirects = follow_redirects
-        self.max_redirects = max_redirects
+        self.max_redirects = keep(max_redirects)
         self.cookies: CookieStore | None = (
-            CookieJar()
+            (new_shared(CookieJar) if self._shared else CookieJar())
             if cookies is True
             else (None if cookies is None or cookies is False else cookies)
         )
-        self.max_response_bytes = max_response_bytes
-        self.middleware = tuple(middleware)
+        self.max_response_bytes = keep(max_response_bytes)
+        self.middleware: tuple[ClientMiddleware, ...] = keep(tuple(middleware))
         self._owns_transport = transport is None
-        self.transport: Send = transport if transport is not None else Transport()
+        self.transport: Send = (
+            transport if transport is not None else Transport(shared=self._shared)
+        )
         # The in-memory pair never leaves the process: a secure channel.
         self._memory = isinstance(transport, AppTransport)
         send = self.transport
         for wrap in reversed(self.middleware):
-            send = wrap(send)
+            inner, send = send, wrap(send)
+            if self._shared:  # every layer is called by every loop
+                _freeze_layer(send, inner)
         self._send = send
         self._closed = False
 
+    # Set by the `Shared` metaclass once construction is done (a subclass's
+    # `__init__` included): from then on the client refuses changes.
+    _open = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if self._open and name != "_closed":
+            raise AttributeError(_fixed(name))
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if self._open:
+            raise AttributeError(_fixed(name))
+        object.__delattr__(self, name)
+
     def derive(self, **changes: Any) -> Client:
-        """A client with other policy on the same transport (one set of connections)."""
+        """A client with other policy on the same transport (one set of connections).
+
+        `shared` is decided again for the new client (by default: only in
+        the bootstrap of a server with several worker loops), so a client
+        derived per request is never made immortal.
+        """
         settings: dict[str, Any] = {
             "base_url": self.base_url,
             "headers": Headers({k: v for k, v in self._headers}),
@@ -292,6 +394,7 @@ class Client:
             "max_response_bytes": self.max_response_bytes,
             "middleware": self.middleware,
             "transport": self.transport,
+            "shared": None,
         }
         unknown = set(changes) - set(settings)
         if unknown:
@@ -361,7 +464,7 @@ class Client:
             )
         if content_type is not None and "content-type" not in request_headers:
             request_headers.set("content-type", content_type)
-        request_headers.setdefault("user-agent", _user_agent())
+        request_headers.setdefault("user-agent", USER_AGENT)
         return Request(
             method.upper(),
             self._url(url, (self.params, params)),
@@ -373,7 +476,9 @@ class Client:
         )
 
     def _url(self, url: str, params: Sequence[QueryParamInput | None]) -> str:
-        return build_url(self.base_url, url, params)
+        if not self.base_url:
+            return absolute_url(url, params)
+        return join_url(self.base_url, self._prefix, url, params)
 
     # -- sending ----------------------------------------------------------------
 
@@ -389,7 +494,7 @@ class Client:
                 help_text="Open the client in bootstrap and keep it open while handlers use it.",
             )
         if request.deadline is None and request.timeout is not None:
-            request.deadline = asyncio.get_running_loop().time() + request.timeout
+            request.deadline = get_running_loop().time() + request.timeout
         return await self._send(request)
 
     def _secure(self, url: str) -> bool:
@@ -403,6 +508,10 @@ class Client:
         self, request: Request, cookies: dict[str, str], caller_cookie: str | None
     ) -> Response:
         """One request on the wire: cookie header in, `Set-Cookie` stored."""
+        if self.cookies is None and not cookies:
+            if caller_cookie:
+                request.headers.set("cookie", caller_cookie)
+            return await self.send(request)
         parts = urlsplit(request.url)
         host = parts.hostname or ""
         secure = self._secure(request.url)
@@ -458,7 +567,7 @@ class Client:
             content_type = request.headers.get("content-type")
             if content is not None and content_type is not None:
                 headers.setdefault("content-type", content_type)
-            headers.setdefault("user-agent", _user_agent())
+            headers.setdefault("user-agent", USER_AGENT)
         else:
             for name, value in request.headers.unsafe_items():
                 headers.unsafe_add(name, value)
@@ -485,7 +594,7 @@ class Client:
         *,
         whole: bool,
     ) -> Response:
-        loop = asyncio.get_running_loop()
+        loop = get_running_loop()
         started = loop.time()
         if request.deadline is None and request.timeout is not None:
             request.deadline = started + request.timeout
@@ -609,8 +718,49 @@ class Client:
         step.end()
         return response
 
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: QueryParamInput | None = None,
+        headers: HeaderMap | None = None,
+        cookies: CookieMap | None = None,
+        json: Any | None = None,
+        data: FormData | bytes | str | None = None,
+        files: FileData | None = None,
+        content: bytes | str | AsyncIterable[bytes] | None = None,
+        follow_redirects: RedirectRule | None = None,
+        timeout: float | None = UNSET,
+        idle_timeout: float | None = UNSET,
+        span: Any = None,
+    ) -> AbstractAsyncContextManager[Response]:
+        """Yield the response at its headers; read the body inside the block.
+
+        Leaving the block (or cancelling the task) ends the exchange; on
+        HTTP/1.1 the connection closes. `timeout` covers the whole block's
+        reading, `idle_timeout` each gap between bytes.
+        """
+        return _StreamBlock(
+            self._stream(
+                method,
+                url,
+                params=params,
+                headers=headers,
+                cookies=cookies,
+                json=json,
+                data=data,
+                files=files,
+                content=content,
+                follow_redirects=follow_redirects,
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                span=span,
+            )
+        )
+
     @asynccontextmanager
-    async def stream(
+    async def _stream(
         self,
         method: str,
         url: str,
@@ -627,12 +777,7 @@ class Client:
         idle_timeout: float | None = UNSET,
         span: Any = None,
     ) -> AsyncGenerator[Response]:
-        """Yield the response at its headers; read the body inside the block.
-
-        Leaving the block (or cancelling the task) ends the exchange; on
-        HTTP/1.1 the connection closes. `timeout` covers the whole block's
-        reading, `idle_timeout` each gap between bytes.
-        """
+        """The generator behind `stream`."""
         request = self.build_request(
             method,
             url,
@@ -710,6 +855,99 @@ class Client:
         return await self.request("OPTIONS", url, **kwargs)
 
 
+_SCALARS = (int, float, bool, type(None))
+
+
+def _small_value(value: Any) -> bool:
+    """An exact, small immutable builtin: freezing it costs a few bytes.
+
+    A large value (a 10 MB `bytes`, a long tuple) or a subclass is left as
+    it is: a middleware may rebind it, and it must stay free to go.
+    """
+    kind = type(value)
+    if kind in _SCALARS:
+        return True
+    if kind is str or kind is bytes:
+        return len(value) <= 256
+    if kind is tuple:
+        return len(value) <= 16 and all(_small_value(item) for item in value)
+    return False
+
+
+def _freeze_layer(send: Any, inner: Any) -> None:
+    """A middleware layer of a shared client: every loop calls it.
+
+    The function and its closure cells become immortal. What a cell holds
+    only when it is the layer below (`inner`) or a small immutable value:
+    a middleware may keep state in a `nonlocal` and rebind it later (a cache
+    it resets), and that state must stay free to go. Only objects this
+    thread made every reference to change (the owned rule).
+    """
+    freeze_owned(send)
+    for cell in getattr(send, "__closure__", None) or ():
+        freeze_owned(cell)
+        try:
+            contents = cell.cell_contents
+        except ValueError:  # an empty cell
+            continue
+        if contents is inner or _small_value(contents):
+            freeze_owned(contents)
+
+
+# What `derive()` takes.
+_DERIVE = frozenset(
+    {
+        "base_url", "headers", "params", "timeout", "idle_timeout",
+        "follow_redirects", "max_redirects", "cookies", "max_response_bytes",
+        "middleware", "transport", "shared",
+    }
+)  # fmt: skip
+
+
+def _fixed(name: str) -> str:
+    """Why `client.<name>` cannot be set or deleted, and what to do instead."""
+    public = name.lstrip("_")
+    if public in _DERIVE:
+        hint = f"Use client.derive({public}=...) for a client with other policy."
+    else:
+        hint = (
+            "Keep your own state on your own object. To fake requests in a "
+            "test, pass transport=AppTransport(app) (or any async function "
+            "taking a Request) to the Client, or patch the class: "
+            f"mock.patch.object(Client, {name!r}, ...)."
+        )
+    return (
+        f"Client.{name} cannot be changed once the client is open: every event "
+        f"loop may read it. {hint}"
+    )
+
+
+class _StreamBlock:
+    """`client.stream(...)`: the block's exit checks the loop before it ends
+    the exchange, so an exit from another loop is refused and the owner's
+    own exit still closes the response."""
+
+    __slots__ = ("_block", "_response")
+
+    def __init__(self, block: AbstractAsyncContextManager[Response]) -> None:
+        self._block = block
+        self._response: Response | None = None
+
+    async def __aenter__(self) -> Response:
+        self._response = await self._block.__aenter__()
+        return self._response
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool | None:
+        if self._response is not None:
+            self._response._check_loop()
+        return await self._block.__aexit__(exc_type, exc, tb)
+
+
 def _headers_of(headers: HeaderMap | None) -> Headers:
     """The headers the caller passed on one call, as `Headers`."""
     out = Headers()
@@ -723,3 +961,6 @@ def _apply_set_cookie(cookies: dict[str, str], response: Response) -> None:
             cookies.pop(name, None)
         else:
             cookies[name] = morsel.value
+
+
+freeze_code(globals())

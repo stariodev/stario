@@ -12,17 +12,17 @@ resets its stream with `CANCEL`; the connection stays in use.
 
 from __future__ import annotations
 
-import asyncio
+from asyncio import get_running_loop, shield
 from collections.abc import AsyncIterable
 
-from stario.http.client.errors import ProtocolError
+from stario.http.client.errors import ProtocolError, foreign_loop_error
 from stario.http.client.h1 import Within, _within, wire_target
 from stario.http.client.models import Request
 from stario.http.headers import Headers
-from stario_cython.client import H2Connection, H2Stream
+from stario_cython.client import H2Connection, H2Stream, freeze, freeze_code
 
 # Methods whose empty body is still announced with `content-length: 0`.
-_BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "QUERY"})
+_BODY_METHODS = freeze(frozenset({"POST", "PUT", "PATCH", "QUERY"}))
 
 
 def start_h2_request(
@@ -92,7 +92,7 @@ async def send_h2_body(
             return
         stream.send(bytes(piece))
         while (drain := stream.drain_waiter()) is not None:
-            await within(asyncio.shield(drain), deadline, idle)
+            await within(shield(drain), deadline, idle)
     stream.end_body()
 
 
@@ -112,6 +112,11 @@ class H2Body:
 
     async def _wait(self, deadline: float | None, idle: float | None) -> None:
         await _wait_progress(self.stream, deadline, idle)
+
+    def check_loop(self) -> None:
+        """Raise `ForeignLoopError` unless the running loop owns the connection."""
+        if get_running_loop() is not self.stream.connection.loop:
+            raise foreign_loop_error()
 
     def _check(self) -> None:
         failure = self.stream.failure
@@ -156,3 +161,6 @@ class H2Body:
 
     async def close(self, deadline: float | None, failed: bool = False) -> None:
         self._end()
+
+
+freeze_code(globals())

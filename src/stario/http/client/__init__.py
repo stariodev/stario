@@ -22,6 +22,7 @@ from stario.http.client.cookies import CookieJar
 from stario.http.client.errors import (
     ClientError,
     ConnectError,
+    ForeignLoopError,
     ProtocolError,
     ResponseTooLarge,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "ClientMiddleware",
     "ConnectError",
     "CookieJar",
+    "ForeignLoopError",
     "ProtocolError",
     "Request",
     "Response",

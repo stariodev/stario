@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from stario.http.client.types import FileData, FormData, QueryParamInput
 from stario.json import dumps_bytes as json_dumps_bytes
+from stario_cython.client import freeze_code
 
 
 def expand_pairs(items: QueryParamInput | FormData) -> list[tuple[str, str]]:
@@ -137,3 +138,6 @@ def encode_request_body(
             "application/x-www-form-urlencoded",
         )
     return b"", None
+
+
+freeze_code(globals())
