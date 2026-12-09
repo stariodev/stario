@@ -153,8 +153,9 @@ def _polling_app(events: list[str]) -> App:
 
 
 async def test_leaving_a_stream_early_lets_the_handler_finish() -> None:
-    """5.10: the client's RST_STREAM is a signal, not a cancel, so a handler
-    that polls `c.disconnected` runs its code after the loop, as on HTTP/1.1."""
+    """A handler that polls `c.disconnected` runs its code after the loop.
+    In memory each request has its own connection, so leaving the block ends
+    it; the reset of a stream on a shared connection is in test_net_h2.py."""
     events: list[str] = []
     async with TestClient(_polling_app(events), http2=True) as client:
         async with client.stream("GET", "/poll") as s:

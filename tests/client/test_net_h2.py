@@ -906,3 +906,39 @@ async def test_connect_timeout_covers_the_first_settings_over_tls(certs: Certs) 
             writer.transport.abort()
         await settle(2)
         await server.wait_closed()
+
+
+async def test_leaving_a_stream_early_resets_it_and_the_handler_finishes() -> None:
+    """5.10: the client's RST_STREAM is a signal to the server, not a
+    cancel. The connection stays, and a handler that polls
+    `c.disconnected` runs its code after the loop, as on HTTP/1.1."""
+    events: list[str] = []
+    app = App()
+
+    async def poll(c: Context, w: Writer) -> None:
+        w.headers.set("content-type", "text/event-stream")
+        w.write_headers(200)
+        w.write(b"data: one\n\n")
+        while not c.disconnected:
+            await asyncio.sleep(0.01)
+            w.write(b"data: more\n\n")
+        events.append("after loop")
+
+    async def ok(_c: Context, w: Writer) -> None:
+        w.text("ok")
+
+    app.add(Route("GET /poll"), poll)
+    app.add(Route("GET /ok"), ok)
+    async with serve_app(app) as served, h2c(served.base) as api:
+        async with api.stream("GET", "/poll") as r:
+            assert r.http_version == "HTTP/2"
+            async for chunk in r.iter_bytes():
+                assert chunk.startswith(b"data: one")
+                break
+        async with asyncio.timeout(2):
+            while not events:
+                await asyncio.sleep(0.01)
+        assert events == ["after loop"]
+        # Same connection: the reset ended the stream only.
+        assert (await api.get("/ok")).text == "ok"
+        assert served.accepted == 1
