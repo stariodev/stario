@@ -33,9 +33,15 @@ def wire_target(url: str) -> tuple[bytes, bytes]:
         return target.encode("ascii"), parts.netloc.encode("ascii")
     except UnicodeEncodeError:
         raise ValueError(
-            f"The URL {url!r} is not ASCII: build requests with the client, "
+            f"The URL {_shown(url)!r} is not ASCII: build requests with the client, "
             "which percent-encodes the path and IDNA-encodes the host."
         ) from None
+
+
+def _shown(url: str) -> str:
+    from stario.http.client.client import shown_url
+
+    return shown_url(url)
 
 
 def start_request(

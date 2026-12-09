@@ -502,6 +502,15 @@ class Transport(metaclass=Shared):
         key: Key = (
             (plain[0], plain[1], plain[2]) if plain is not None else self._key(request)
         )
+        if plain is None and not request.url.isascii():
+            # After `_key` encoded an international host. Refused here,
+            # before a connection is taken (the request writer would refuse
+            # it only then).
+            raise ValueError(
+                f"The URL {_shown(request.url)!r} is not ASCII: build requests "
+                "with the client, which percent-encodes the path and "
+                "IDNA-encodes the host."
+            )
         route = self._route(state, key)
         request.headers.setdefault("accept-encoding", ACCEPT_ENCODING)
         span = request.span

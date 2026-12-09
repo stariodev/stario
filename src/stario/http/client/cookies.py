@@ -161,25 +161,30 @@ class _Cookie:
     wire: str = ""
 
 
-def apply_set_cookie(cookies: dict[str, str], lines: Iterable[str]) -> None:
-    """Update a plain name → value mapping from `Set-Cookie` lines.
+def apply_set_cookie(
+    cookies: dict[str, str], lines: Iterable[str], host: str, path: str, secure: bool
+) -> None:
+    """Update a name → value mapping from the `Set-Cookie` lines of a
+    response to a request on `host`/`path`.
 
-    For the cookies of one call (`cookies=`) across its redirects: read as
-    the jar reads a line (`parse_set_cookie`), so a `;` never starts another
-    cookie. An empty value or an expiry in the past removes the name.
+    For the cookies of one call (`cookies=`) across its redirects. Each
+    line goes through the jar's own code (`parse_set_cookie`, `_from_line`):
+    the same lines are ignored, with the same limits, and a value goes back
+    byte for byte. An expiry in the past removes the name.
     """
+    host = _host_name(host)
     now = time.time()
     for line in lines:
         parsed = parse_set_cookie(line)
         if parsed is None:
             continue
-        name, wire, attributes = parsed
-        value = http.cookies._unquote(wire)  # type: ignore[attr-defined]
-        expires = _expiry(attributes, now)
-        if not value or (expires is not None and expires <= now):
-            cookies.pop(name, None)
+        cookie = _from_line(*parsed, host, path, secure, now)
+        if cookie is None:
+            continue
+        if cookie.expires is not None and cookie.expires <= now:
+            cookies.pop(cookie.name, None)
         else:
-            cookies[name] = value
+            cookies[cookie.name] = WireValue(cookie.wire)
 
 
 def _host_name(host: str) -> str:
@@ -481,17 +486,20 @@ def _from_line(
         raw_domain = raw_domain[1:]
         if raw_domain.startswith("."):
             return None
-    if raw_domain.endswith("."):
-        return None  # `com.` would pass for a domain with a dot in it
     path = attributes.get("path", "")
     if not path or not path.startswith("/"):
         path = _default_path(request_path)
     if lowered.startswith("__host-") and (not secure or raw_domain or path != "/"):
         return None
-    if raw_domain and raw_domain != host:
-        if not _domain_match(host, raw_domain) or "." not in raw_domain:
+    if raw_domain:
+        # RFC 6265 section 5.3: any Domain makes a domain cookie, also the
+        # host's own name (it then reaches the host's subdomains). An IP
+        # address has no subdomains, so its cookie stays host-only.
+        if raw_domain != host and (
+            not _domain_match(host, raw_domain) or "." not in raw_domain
+        ):
             return None
-        domain, host_only = raw_domain, False
+        domain, host_only = raw_domain, _is_ip(raw_domain)
     else:
         domain, host_only = host, True
     # The mapping shows the value as `http.cookies` reads it (quotes and

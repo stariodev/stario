@@ -21,7 +21,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 from collections.abc import Mapping
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 type _Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 type _Address = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -37,6 +37,13 @@ class Proxy:
         raw = url.strip()
         if "://" not in raw:
             raw = f"http://{raw}"  # `host:port`, as curl and Go accept it
+        scheme, _, rest = raw.partition("://")
+        if "@" in rest:
+            # The user and password are everything before the last `@`: a
+            # password with a `/`, `?` or `#` that was not encoded must not
+            # move the host (urlsplit would end the authority there).
+            userinfo, _, rest = rest.rpartition("@")
+            raw = f"{scheme}://{quote(userinfo, safe=':%')}@{rest}"
         parts = urlsplit(raw)
         if parts.scheme != "http":
             raise ValueError(

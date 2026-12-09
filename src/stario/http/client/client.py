@@ -93,6 +93,10 @@ _IGNORABLE = (
 )  # fmt: skip
 
 
+# A scheme and the slashes after it, or only slashes, or nothing.
+_LEAD = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?[/\\]*")
+
+
 def _invisible(ch: str) -> bool:
     if unicodedata.category(ch) == "Cf":
         return True
@@ -106,10 +110,13 @@ def shown_url(url: str) -> str:
     Messages reach logs and spans, and all three may carry a key.
     """
     head = url.partition("?")[0].partition("#")[0]
-    scheme, sep, rest = head.partition("://")
-    if sep and "@" in rest:
-        rest = "***@" + rest.rpartition("@")[2]
-    return f"{scheme}{sep}{rest}"
+    if "@" not in head:
+        return head
+    # Whatever the form (`https://`, `https:/`, `https:`, `//`, none):
+    # everything up to the last `@` goes, after the scheme and slashes.
+    lead = _LEAD.match(head)
+    assert lead is not None
+    return f"{lead.group()}***@{head.rpartition('@')[2]}"
 
 
 def _refuse_controls(url: str) -> None:
@@ -250,7 +257,8 @@ def join_url(
         or any(_dot_segment(segment) for segment in relative.split("/"))
     ):
         raise ValueError(
-            f"{shown_url(url)!r} is not a path under base_url {base_url!r}. For another "
+            f"{shown_url(url)!r} is not a path under base_url "
+            f"{shown_url(base_url)!r}. For another "
             "host, use client.derive(base_url=...) or another client."
         )
     joined = f"{prefix}/{relative}" + (f"?{query}" if sep else "")
@@ -261,11 +269,17 @@ def _dot_segment(segment: str) -> bool:
     """A path segment some server would read as `.` or `..`.
 
     Also inside the segment once it is decoded (`a%2f..%2fb`: a server that
-    decodes `%2F` before it routes), and with path parameters (`..;x`,
-    which Tomcat and others read as `..`).
+    decodes `%2F` before it routes), with path parameters (`..;x`, which
+    Tomcat and others read as `..`), encoded twice, or with a blank or NUL
+    around it (`..%00`, `..%20`).
     """
-    decoded = unquote(segment).replace("\\", "/")
-    return any(part.partition(";")[0] in (".", "..") for part in decoded.split("/"))
+    # Decoded twice (`%252e`: a proxy in front may decode once already),
+    # and without the blanks and NULs some servers strip.
+    decoded = unquote(unquote(segment)).replace("\\", "/")
+    return any(
+        part.partition(";")[0].strip(" \t\r\n\f\v\x00") in (".", "..")
+        for part in decoded.split("/")
+    )
 
 
 def merge_headers(target: Headers, incoming: HeaderMap | None) -> None:
@@ -352,7 +366,7 @@ class Client(metaclass=Shared):
         if base_url:
             if "?" in base_url or "#" in base_url:
                 raise ValueError(
-                    f"base_url {base_url!r} holds a query or a fragment, which would "
+                    f"base_url {shown_url(base_url)!r} holds a query or a fragment, which would "
                     "be dropped; pass query parameters with params= instead."
                 )
             build_url(base_url, "/")  # fails early on a bad base URL
@@ -572,7 +586,14 @@ class Client(metaclass=Shared):
     def _update_call_cookies(self, cookies: dict[str, str], response: Response) -> None:
         """A redirect on the same origin: its `Set-Cookie` lines change the
         cookies of this call (never stored)."""
-        apply_set_cookie(cookies, response.headers.getlist("set-cookie"))
+        parts = urlsplit(response.url)
+        apply_set_cookie(
+            cookies,
+            response.headers.getlist("set-cookie"),
+            parts.hostname or "",
+            parts.path or "/",
+            self._secure(response.url),
+        )
 
     def _leaves_origin(self, url: str, target: str) -> bool:
         return origin_of(url) != origin_of(target)
@@ -584,7 +605,9 @@ class Client(metaclass=Shared):
 
         Leaving the origin, only the headers the caller passed on this call
         go along (the client's defaults belong to its base origin), and never
-        `Authorization`, `Cookie` or `Proxy-Authorization`.
+        `Authorization`, `Cookie` or `Proxy-Authorization`. A later hop back
+        to the origin the call started at gets the defaults and the call's
+        headers again.
         """
         location = response.headers.get("location") or ""
         try:
@@ -603,10 +626,24 @@ class Client(metaclass=Shared):
             return None  # a streamed body cannot be sent again
         headers = Headers()
         if self._leaves_origin(request.url, target):
-            for name, value in call_headers.unsafe_items():
-                headers.unsafe_add(name, value)
-            for name in _CREDENTIAL_HEADERS:
-                headers.remove(name)
+            first = request.first_url or request.url
+            if origin_of(target) == origin_of(first):
+                # Back at the origin the call started at: the client's
+                # default headers and the call's own go again, as on the
+                # first request (and as `bearer` adds its token again).
+                for name, value in self._headers:
+                    headers.unsafe_add(name, value)
+                for name, _ in call_headers.unsafe_items():
+                    # The call's value replaces a default.
+                    headers.remove(name.decode("latin-1"))
+                for name, value in call_headers.unsafe_items():
+                    headers.unsafe_add(name, value)
+                headers.remove("cookie")  # the call's cookies stayed behind
+            else:
+                for name, value in call_headers.unsafe_items():
+                    headers.unsafe_add(name, value)
+                for name in _CREDENTIAL_HEADERS:
+                    headers.remove(name)
             content_type = request.headers.get("content-type")
             if content is not None and content_type is not None:
                 headers.setdefault("content-type", content_type)

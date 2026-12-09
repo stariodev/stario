@@ -1710,6 +1710,7 @@ cdef class H2Stream:
     cdef readonly bint done
     cdef readonly bint retry
     cdef readonly bint received
+    cdef Py_ssize_t _moved_seq
     cdef readonly bint reset_sent
     cdef readonly Py_ssize_t buffered
     cdef readonly uint32_t error_code
@@ -1747,11 +1748,17 @@ cdef class H2Stream:
 
     # -- receiving (called from nghttp2's callbacks) ---------------------------
 
+    cdef inline void _moved(self):
+        """Bytes of this stream arrived: progress, once per piece the
+        connection received (not per header field or DATA frame; each call
+        reads the loop's clock when an idle timeout is set)."""
+        cdef Py_ssize_t seq = self.connection._recv_seq
+        if self._moved_seq != seq:
+            self._moved_seq = seq
+            if self.deadline is not None:
+                self.deadline._progress()
+
     cdef void _begin_block(self):
-        # Progress once for a header block, not for each of its fields
-        # (each call reads the loop's clock when an idle timeout is set).
-        if self.deadline is not None:
-            self.deadline._progress()
         if self.headers is not None:
             # Trailers: read (and bounded) but dropped.
             self._trailers = True
@@ -1762,6 +1769,7 @@ cdef class H2Stream:
         cdef int status = 0
         cdef size_t i
         self.received = True
+        self._moved()
         self._header_bytes += <Py_ssize_t>(nlen + vlen + H2_FIELD_OVERHEAD)
         if self._header_bytes > limit:
             self.failure = (
@@ -1823,8 +1831,7 @@ cdef class H2Stream:
         if n == 0:
             return False
         self.received = True
-        if self.deadline is not None:
-            self.deadline._progress()
+        self._moved()
         if self.closed or self.reset_sent:
             return False
         _keep_piece(self._chunks, <const char*>data, <Py_ssize_t>n)
@@ -2033,6 +2040,8 @@ cdef class H2Connection(Ticked):
     cdef bint _feeding
     cdef bint _writing_paused
     cdef list _pending_in
+    # Counts the pieces passed to nghttp2 (see ``H2Stream._moved``).
+    cdef Py_ssize_t _recv_seq
     cdef Py_ssize_t _max_header_bytes
     cdef public double ping_after
     cdef public double ping_timeout
@@ -2173,6 +2182,7 @@ cdef class H2Connection(Ticked):
         try:
             while True:
                 self._in_recv = True
+                self._recv_seq += 1
                 rv = nghttp2_session_mem_recv(
                     self._session,
                     <const uint8_t*>PyBytes_AS_STRING(data),

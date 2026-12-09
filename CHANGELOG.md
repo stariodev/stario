@@ -66,6 +66,10 @@ so one that adds a credential must check `request.left_origin`; the
   value with a control character, `Domain=..example.com` and a `Domain`
   that ends with a dot (`com.`) are ignored, and so is an attribute over
   1024 bytes. A host with a root dot (`example.com.`) is the same host.
+  A `Domain` that names the host itself makes a domain cookie, which also
+  goes to its subdomains (RFC 6265 section 5.3); without `Domain` a cookie
+  stays with its host. Cookies passed on one call (`cookies=`) follow the
+  same rules across its redirects.
   A cookie over 4096 bytes is ignored; the jar keeps at most 180 per domain
   and 3000 in all. Past a limit, expired cookies go first, then the oldest
   cookies without `Secure`. A response over `http` cannot replace, remove
@@ -102,11 +106,20 @@ What the client does not do, so an app has to:
   the system resolver reads `http://2130706433/`, `http://0x7f.1/` and
   `http://127.1/` as `127.0.0.1`, and a name can resolve to a private
   address.
+- **A redirect back to the origin a call started at** gets the client's
+  default headers and the call's own headers again, as `bearer` adds its
+  token again there. The origin in between got neither.
 - **Only three headers are dropped on a redirect to another origin.** Of
   the headers passed on one call, `authorization`, `cookie` and
   `proxy-authorization` do not follow; any other (an `x-api-key`) does.
   Put a key in the client's default `headers` (never sent to another
   origin) or use `bearer`.
+- **A TLS stream cut without `close_notify` is not told apart from a
+  clean close.** asyncio's TLS layer reports the TCP end of such a stream
+  as a clean end, so a body with no length (no `Content-Length`, not
+  chunked) that is cut there reads as complete. A body with a length, a
+  chunked body and every HTTP/2 body are checked and fail. The standard
+  library's behaviour is kept; this is a known limit.
 - **A DNS lookup cannot be cancelled.** `connect_timeout` ends the wait,
   but the lookup's thread in asyncio's default executor runs until the
   system resolver gives up. Many requests to a name whose DNS does not

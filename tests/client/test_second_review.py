@@ -89,15 +89,16 @@ async def test_a_body_that_is_not_bytes_is_refused_before_anything_is_sent() -> 
     peer = Peer()
     peer.start()
     peer.take()
-    with pytest.raises(TypeError):
-        peer.conn.submit(
-            b"POST",
-            b"https",
-            b"example.com",
-            b"/",
-            Headers(),
-            bytearray(b"x"),  # type: ignore[arg-type]
-        )
+    for body in ("text", 5, bytearray(b"x")):
+        with pytest.raises(TypeError):
+            peer.conn.submit(
+                b"POST",
+                b"https",
+                b"example.com",
+                b"/",
+                Headers(),
+                body,  # type: ignore[arg-type]
+            )
     assert not peer.take(h2.HEADERS)
     assert _get(peer).stream_id == 1  # no stream id was used
 
@@ -173,10 +174,12 @@ async def test_one_byte_chunks_hold_no_more_than_their_bytes() -> None:
 # -- cookies ----------------------------------------------------------------
 
 
-def test_a_domain_with_a_root_dot_is_not_a_domain_with_a_dot() -> None:
+@pytest.mark.parametrize("host", ["a.com.", "a.com"])
+def test_a_domain_with_a_root_dot_is_not_a_domain_with_a_dot(host: str) -> None:
     """`Domain=com.` must not make a cookie for every `.com.` host."""
     jar = CookieJar()
-    jar.store("a.com.", "/", True, ["s=1; Domain=com."])
+    jar.store(host, "/", True, ["s=1; Domain=com.", "t=1; Domain=a.com."])
+    assert len(jar) == 0
     assert jar.cookies_for("victim.com.", "/", True) == []
     assert jar.cookies_for("victim.com", "/", True) == []
 
@@ -194,23 +197,58 @@ def test_an_attribute_over_1024_bytes_is_ignored() -> None:
     assert cookie.path == "/x"  # the default path, as with no Path at all
 
 
-def test_call_cookies_read_one_cookie_per_line() -> None:
+def test_call_cookies_are_read_as_the_jar_reads_them() -> None:
+    lines = [
+        "session=abc; admin=1; Path=/x",  # one cookie, not two
+        "old=gone; Max-Age=0",  # removed
+        'quoted="q v"',  # byte for byte, quotes kept
+        "big=" + "x" * 5000,  # over 4096 bytes: ignored
+        "s=1; Secure",  # Secure from a channel that is not: ignored
+        "other=1; Domain=elsewhere.example",  # another site's domain: ignored
+    ]
     cookies = {"old": "1"}
-    apply_set_cookie(
-        cookies, ["session=abc; admin=1; Path=/x", "old=gone; Max-Age=0", "e="]
-    )
-    assert cookies == {"session": "abc"}
+    apply_set_cookie(cookies, lines, "a.example", "/", False)
+    jar = CookieJar()
+    jar.store("a.example", "/", False, lines)
+    assert cookies == {"session": "abc", "quoted": '"q v"'}
+    assert sorted(cookies.items()) == sorted(jar.cookies_for("a.example", "/x", False))
+
+
+def test_a_domain_that_names_the_host_makes_a_domain_cookie() -> None:
+    """RFC 6265 section 5.3: `Domain=example.com` from example.com reaches
+    its subdomains; no Domain does not."""
+    jar = CookieJar()
+    jar.store("example.com", "/", True, ["d=1; Domain=example.com", "h=1"])
+    assert [n for n, _ in jar.cookies_for("x.example.com", "/", True)] == ["d"]
+    assert sorted(n for n, _ in jar.cookies_for("example.com", "/", True)) == ["d", "h"]
+    ip = CookieJar()
+    ip.store("127.0.0.1", "/", True, ["d=1; Domain=127.0.0.1"])
+    assert [n for n, _ in ip.cookies_for("127.0.0.1", "/", True)] == ["d"]
 
 
 # -- secrets in messages ----------------------------------------------------
 
 
-def test_a_proxy_password_with_a_slash_is_not_shown() -> None:
-    rules = ProxyRules(None, True, {"HTTPS_PROXY": "http://user:pa/ss@proxy:notaport"})
+def test_a_proxy_password_with_a_slash_does_not_move_the_host() -> None:
+    import base64
+
+    from stario.http.client.proxy import Proxy
+
+    proxy = Proxy("http://admin:1234/5678@proxy:3128")
+    assert (proxy.host, proxy.port) == ("proxy", 3128)
+    assert proxy.url == "http://proxy:3128"
+    assert proxy.authorization == b"Basic " + base64.b64encode(b"admin:1234/5678")
+    other = Proxy("http://u:p?a#b@proxy.example:8080")
+    assert (other.host, other.port) == ("proxy.example", 8080)
+    assert other.authorization == b"Basic " + base64.b64encode(b"u:p?a#b")
+
+
+def test_a_bad_proxy_url_is_shown_without_its_credentials() -> None:
+    rules = ProxyRules(None, True, {"HTTPS_PROXY": "http://admin:1234/5678@proxy:x"})
     with pytest.raises(ValueError, match="proxy") as caught:
         rules.for_origin("https", "example.com", 443)
-    assert "pa/ss" not in str(caught.value)
-    assert "user" not in str(caught.value)
+    assert "1234" not in str(caught.value)
+    assert "admin" not in str(caught.value)
 
 
 @pytest.mark.parametrize("name", ["HTTP_PROXY", "http_proxy"])
@@ -219,20 +257,49 @@ def test_no_http_proxy_from_the_environment_under_cgi(name: str) -> None:
     assert rules.for_origin("http", "example.com", 80) is None
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "https://bob:hunter2@api.example.com/",
-        "https://api.example.com:0/?token=SECRET",
-        "https://api.example.com/a\x01?token=SECRET",
-        "ftp://bob:hunter2@api.example.com/?token=SECRET",
-    ],
-)
+_SECRET_URLS = [
+    "https://bob:hunter2@api.example.com/",
+    "https://api.example.com:0/?token=hunter2",
+    "https://api.example.com/a\x01?token=hunter2",
+    "ftp://bob:hunter2@api.example.com/?token=hunter2",
+    "https:/bob:hunter2@h/",
+    "https:bob:hunter2@h/",
+    "https:\\\\bob:hunter2@h/",
+    "//bob:hunter2@h/",
+    "bob:hunter2@h",
+]
+
+
+@pytest.mark.parametrize("url", _SECRET_URLS)
 def test_a_refused_url_is_shown_without_its_secrets(url: str) -> None:
-    with pytest.raises(ValueError, match="URL") as caught:
+    with pytest.raises(ValueError, match=r"URL|http") as caught:
         absolute_url(url)
     assert "hunter2" not in str(caught.value)
-    assert "SECRET" not in str(caught.value)
+
+
+@pytest.mark.parametrize("url", [*_SECRET_URLS, "/x/..?token=hunter2"])
+def test_a_refused_path_or_base_is_shown_without_its_secrets(url: str) -> None:
+    from stario.http.client import Client
+
+    with pytest.raises(ValueError, match=r".+") as caught:
+        build_url("https://api.example.com/v1", url)
+    assert "hunter2" not in str(caught.value)
+    with pytest.raises(ValueError, match=r".+") as caught:
+        Client(base_url="https://bob:hunter2@api.example.com/v1?token=hunter2")
+    assert "hunter2" not in str(caught.value)
+
+
+async def test_a_url_that_is_not_ascii_takes_no_connection() -> None:
+    from stario.http.client import Client, Request, Transport
+
+    transport = Transport()
+    async with Client(transport=transport) as api:
+        request = Request("GET", "http://127.0.0.1:9/\u017c?token=hunter2")
+        with pytest.raises(ValueError, match="not ASCII") as caught:
+            await api.send(request)
+        assert "hunter2" not in str(caught.value)
+        assert transport.stats()[1] == 0
+    await transport.aclose()
 
 
 # -- a request that cannot be sent ------------------------------------------
@@ -531,3 +598,98 @@ async def test_a_handwritten_auth_middleware_as_the_docs_advise_does_not_leak() 
             response = await api.get("/away")
     assert response.text == "b"
     assert seen == [{"authorization": None, "x-api-key": None}]
+
+
+# -- last review round ------------------------------------------------------
+
+
+async def test_a_head_that_comes_in_slow_continuation_frames_is_progress() -> None:
+    """Each CONTINUATION frame is bytes moving: the idle timeout does not trip."""
+    import asyncio
+
+    from stario_cython.client import Deadline
+
+    loop = asyncio.get_running_loop()
+    peer = Peer()
+    peer.start()
+    peer.take()
+    stream = _get(peer)
+    deadline = Deadline(0.0, 0.25, loop)
+    stream.deadline = deadline
+    deadline.task = asyncio.current_task()  # someone waits
+    deadline.rearm()
+    peer.feed(
+        h2.headers(
+            stream.stream_id, h2.status() + h2.literal(b"x-0", b"v"), end_headers=False
+        )
+    )
+    gaps = []
+    for i in range(1, 6):
+        await asyncio.sleep(0.1)
+        peer.feed(
+            h2.continuation(
+                stream.stream_id, h2.literal(b"x-%d" % i, b"v"), end_headers=i == 5
+            )
+        )
+        gaps.append(deadline.gap_passed())
+    deadline.task = None
+    assert gaps == [False] * 5
+    assert stream.head_ready
+
+
+async def test_default_headers_come_back_with_the_call_on_its_first_origin() -> None:
+    """A to B to A: the hop back to A carries the client's default headers
+    again, as it carries the bearer token again; B gets neither."""
+    from stario import App, Context, Route, Writer
+    from stario.http.client import Client, bearer
+    from tests.client.net import serve_app
+
+    b = App()
+    at_b: list[tuple[str | None, str | None]] = []
+    at_a: list[tuple[str, str | None, str | None]] = []
+    home: list[str] = []
+
+    async def back(c: Context, w: Writer) -> None:
+        at_b.append(
+            (c.req.headers.get("x-api-key"), c.req.headers.get("authorization"))
+        )
+        w.redirect(home[0] + "/end", 302)
+
+    b.add(Route("GET /back"), back)
+    async with serve_app(b) as served_b:
+        a = App()
+
+        async def start(c: Context, w: Writer) -> None:
+            at_a.append(
+                (
+                    "start",
+                    c.req.headers.get("x-api-key"),
+                    c.req.headers.get("authorization"),
+                )
+            )
+            w.redirect(served_b.base + "/back", 302)
+
+        async def end(c: Context, w: Writer) -> None:
+            at_a.append(
+                (
+                    "end",
+                    c.req.headers.get("x-api-key"),
+                    c.req.headers.get("authorization"),
+                )
+            )
+            w.text("done")
+
+        a.add(Route("GET /start"), start)
+        a.add(Route("GET /end"), end)
+        async with serve_app(a) as served_a:
+            home.append(served_a.base)
+            async with Client(
+                base_url=served_a.base,
+                headers={"x-api-key": "KEY"},
+                follow_redirects=True,
+                middleware=[bearer("TOKEN")],
+            ) as api:
+                response = await api.get("/start")
+    assert response.text == "done"
+    assert at_b == [(None, None)]
+    assert at_a == [("start", "KEY", "Bearer TOKEN"), ("end", "KEY", "Bearer TOKEN")]
