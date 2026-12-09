@@ -177,7 +177,7 @@ cdef class HttpConnection:
     cdef void h2_abort(self, RequestExchange ex)
     cdef void h2_handler_finished(self, RequestExchange ex)
     cdef void h2_handler_ended(self, RequestExchange ex)
-    cdef void gone_write(self, RequestExchange ex)
+    cdef bint gone_expired(self, RequestExchange ex)
 
 cdef class Ticked:
     """Something with deadlines that a loop's ``Connections`` tick checks (client side)."""
@@ -386,11 +386,12 @@ cdef class RequestExchange:
     # The client left while the handler runs (an HTTP/2 stream closed, or
     # the connection was lost): writes go nowhere, ``c.disconnected`` is True.
     cdef bint _client_gone
-    # ``loop.time()`` when the client left; a ``write()`` past
-    # ``GONE_WRITE_GRACE`` after it cancels the handler.
+    # ``loop.time()`` when the client left; a ``write()`` or ``drain()``
+    # past ``GONE_WRITE_GRACE`` after it raises ``ClientDisconnected``.
     cdef double _gone_at
-    # Counted in the connection's ``h2_running`` until the handler task ends.
-    cdef bint _h2_running
+    # The stream was reset while the handler runs: the connection holds it
+    # in ``h2_abandoned`` (capped) until the handler task ends.
+    cdef bint _h2_abandoned
     cdef object _h2_date_line
     cdef object _h2_date_bare
     cdef object _handler_task

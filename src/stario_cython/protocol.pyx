@@ -166,7 +166,6 @@ from stario_cython.nghttp2 cimport (
     NGHTTP2_INTERNAL_ERROR,
     NGHTTP2_PROTOCOL_ERROR,
     NGHTTP2_CANCEL,
-    NGHTTP2_REFUSED_STREAM,
     NGHTTP2_ENHANCE_YOUR_CALM,
     NGHTTP2_NO_ERROR,
     NGHTTP2_NV_FLAG_NONE,
@@ -261,15 +260,23 @@ cdef enum:
     # bytes on one connection, a stream dispatches at its next DATA frame
     # instead, so its handler reads (or the body backpressure pauses it).
     H2_DEFERRED_MAX = 1024 * 1024
+    # Handlers of reset streams that still run, per connection. A reset past
+    # this cancels the oldest of them (what 5.9 did to every one). With
+    # H2_MAX_CONCURRENT open streams this bounds the handlers a client can
+    # keep running on one connection: 256 + 64. 64 is a quarter of the
+    # stream limit: far more than a browser leaves behind in a few seconds
+    # of navigation (handlers that use c.alive() or check c.disconnected end
+    # at once and do not stay), and few enough that a flood holds little.
+    H2_ABANDONED_MAX = 64
 
 cdef bytes H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-# A handler whose client left (HTTP/2 stream closed, or the connection lost)
-# runs on and its writes go nowhere. A ``w.write()`` that comes later than
-# this after the client left cancels the handler: it writes on without
-# checking ``c.disconnected``, and would otherwise run (and hold an HTTP/2
-# stream slot) for ever. It equals the default graceful shutdown timeout.
-# A handler that only works, or ends with ``respond()`` / ``end()``, is
-# never cut.
+# A handler whose client left (HTTP/2 stream reset, or the connection lost)
+# runs on and its writes go nowhere. A ``w.write()`` or ``w.drain()`` later
+# than this after the client left raises ``ClientDisconnected`` at the call:
+# the handler streams on without checking ``c.disconnected``. It equals the
+# default graceful shutdown timeout. ``respond()`` and ``end()`` never raise
+# for it. Handlers of reset streams still running when their connection
+# closes are cancelled this long after the close.
 cdef double GONE_WRITE_GRACE = 5.0
 cdef object _settings_lock = Lock()
 cdef object _asyncio_Task = asyncio.Task
@@ -973,6 +980,34 @@ cdef class Connections:
             self._tick_handle = None
 
 
+cdef class _AbandonedAfterClose(Ticked):
+    """Handlers of reset streams whose connection closed: cancelled at
+    ``deadline`` by the loop's tick (no timer of their own)."""
+
+    cdef list _tasks
+    cdef double _deadline
+    cdef Connections _owner
+
+    def __cinit__(self, list tasks, double deadline):
+        self._tasks = tasks
+        self._deadline = deadline
+        self._owner = None
+
+    cdef void tick(self, double now):
+        cdef object task
+        if now < self._deadline:
+            for task in self._tasks:
+                if not _task_done(task):
+                    return
+        for task in self._tasks:
+            if not _task_done(task) and task.cancelling() == 0:
+                task.cancel()
+        self._tasks = []
+        if self._owner is not None:
+            self._owner.unwatch(self)
+            self._owner = None
+
+
 _LOOP_ATTRIBUTE = "_stario_connections"
 
 
@@ -1065,10 +1100,9 @@ cdef class CHttpProtocol(HttpConnection):
     # 0.0 = arm on the next tick; the final GOAWAY goes out at the deadline.
     cdef double h2_goaway_deadline
     cdef double h2_cancel_tokens
-    # Handler tasks of this connection that still run, whether or not their
-    # stream is still open (Go's rule, CVE-2023-39325). A new stream that
-    # would take it past H2_MAX_CONCURRENT is refused (REFUSED_STREAM).
-    cdef readonly Py_ssize_t h2_running
+    # Exchanges of reset streams whose handler still runs, oldest first
+    # (a dict as an ordered set). At most H2_ABANDONED_MAX.
+    cdef dict h2_abandoned_handlers
     # Body bytes held by streams whose handler has not been dispatched yet.
     cdef Py_ssize_t h2_deferred_bytes
     cdef double h2_cancel_ts
@@ -1125,7 +1159,7 @@ cdef class CHttpProtocol(HttpConnection):
         self.h2_in_send = False
         self.h2_cancel_tokens = H2_RST_BURST
         self.h2_cancel_ts = 0.0
-        self.h2_running = 0
+        self.h2_abandoned_handlers = {}
         self.h2_deferred_bytes = 0
         self.h2_goaway_sent = False
         self.h2_goaway_pending = False
@@ -1300,9 +1334,16 @@ cdef class CHttpProtocol(HttpConnection):
                 ex._stream_disc.set_result(None)
         return ex._stream_disc
 
+    @property
+    def h2_abandoned(self):
+        """Handlers of reset streams that still run on this connection."""
+        return len(self.h2_abandoned_handlers)
+
     def connection_lost(self, exc):
         cdef RequestExchange exchange
         cdef double now = self.loop.time()
+        cdef list tasks
+        cdef _AbandonedAfterClose after
         self.closed = True
         self._cancel_timeout()
         self.h2_goaway_pending = False
@@ -1315,6 +1356,20 @@ cdef class CHttpProtocol(HttpConnection):
             nghttp2_session_del(self.h2)
             self.h2 = NULL
         self.h2_deferred_bytes = 0
+        if self.h2_abandoned_handlers:
+            # Handlers of reset streams outlive their connection by the
+            # grace, then are cancelled: a client cannot leave them behind
+            # across connections. The loop's tick holds the deadline.
+            tasks = [
+                (<RequestExchange>exchange)._handler_task
+                for exchange in self.h2_abandoned_handlers
+            ]
+            for exchange in self.h2_abandoned_handlers:
+                exchange._h2_abandoned = False
+            self.h2_abandoned_handlers.clear()
+            after = _AbandonedAfterClose(tasks, now + GONE_WRITE_GRACE)
+            after._owner = self.connections
+            self.connections.watch(after, self.loop)
         for exchange in list(self.h2_streams.values()):
             # The session is gone, so no response bytes of this stream can
             # still be in flight: the exchange may recycle once its handler
@@ -1740,8 +1795,7 @@ cdef class CHttpProtocol(HttpConnection):
             return
 
         if self.parse_mode == PARSE_H2:
-            if not self.h2_streams:
-                self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
+            self._h2_arm_idle()
             return
 
         if (
@@ -1993,7 +2047,8 @@ cdef class CHttpProtocol(HttpConnection):
             or transport is None
             or transport.is_closing()
         ):
-            return None
+            # w.drain() yields once instead of returning at once.
+            return False
         if self.pause_reasons & PAUSE_WRITE:
             fut = self.loop.create_future()
             self._write_waiters.append(fut)
@@ -3198,23 +3253,6 @@ cdef class CHttpProtocol(HttpConnection):
             return
         if self.transport is None or self.transport.is_closing():
             return
-        if self.h2_running >= H2_MAX_CONCURRENT:
-            # Go's rule (CVE-2023-39325): handlers that still run count
-            # against SETTINGS_MAX_CONCURRENT_STREAMS, also after their stream
-            # closed. Go queues the stream; this refuses it, which a client
-            # may retry (RFC 9113 8.7). Refusing keeps memory bounded with no
-            # queue to bound: the stream holds no handler, its exchange
-            # recycles at the close, and nghttp2 already caps open streams.
-            # So one connection holds at most H2_MAX_CONCURRENT open streams
-            # plus H2_MAX_CONCURRENT handlers. Only handlers that outlive
-            # their stream (a reset, or work after the response) fill the
-            # count past the open streams; each refusal draws from the reset
-            # budget, so a client that keeps sending into a full count ends
-            # with GOAWAY, as Go closes a connection whose queue overflows.
-            self._h2_reject_stream(ex._h2_stream_id, NGHTTP2_REFUSED_STREAM)
-            self._h2_count_abandoned_stream()
-            self._h2_send()
-            return
         self._h2_settle(ex)
         try:
             self._bind_request(ex)
@@ -3222,31 +3260,42 @@ cdef class CHttpProtocol(HttpConnection):
         except Exception:
             _log.exception("Failed to dispatch request")
             self._h2_fail_stream(ex._h2_stream_id)
-            return
-        if ex._handler_task is not None and not ex.handler_done:
-            # An eager handler that already returned is not counted;
-            # handler_finished() takes the count back.
-            ex._h2_running = True
-            self.h2_running += 1
 
     cdef void h2_handler_ended(self, RequestExchange ex):
-        self.h2_running -= 1
+        self.h2_abandoned_handlers.pop(ex, None)
+        if self.h2 != NULL:
+            self._h2_arm_idle()
 
-    cdef void gone_write(self, RequestExchange ex):
-        """``w.write()`` after the client left (both protocols).
+    cdef bint gone_expired(self, RequestExchange ex):
+        """The client left more than ``GONE_WRITE_GRACE`` ago (both protocols).
 
-        One clock read on this path only: no timer per stream, and it works
-        when no tick runs (the connection is gone from ``Connections``, or
-        ``timeout_cleanup="off"``).
+        One clock read, only on a write or drain to a gone client: no timer
+        per stream, and it works when no tick runs (the connection is gone
+        from ``Connections``, or ``timeout_cleanup="off"``).
         """
-        cdef object task = ex._handler_task
-        if task is None or _task_done(task):
-            return
-        if self.loop.time() - ex._gone_at <= GONE_WRITE_GRACE:
-            return
-        # Not over a cancel in flight (alive(), drain): one is enough.
-        if task.cancelling() == 0:
-            task.cancel()
+        return self.loop.time() - ex._gone_at > GONE_WRITE_GRACE
+
+    cdef void _h2_abandon(self, RequestExchange ex):
+        """Hold the handler of a reset stream; past the cap, cancel the oldest.
+
+        The connection holds at most H2_MAX_CONCURRENT open streams
+        (nghttp2 refuses more) plus H2_ABANDONED_MAX of these, so no new
+        stream is ever refused for them and a client inside the stream limit
+        is never charged for one.
+        """
+        cdef RequestExchange oldest
+        cdef object task
+        if len(self.h2_abandoned_handlers) >= H2_ABANDONED_MAX:
+            oldest = <RequestExchange>next(iter(self.h2_abandoned_handlers))
+            del self.h2_abandoned_handlers[oldest]
+            oldest._h2_abandoned = False
+            task = oldest._handler_task
+            # 5.9's rule, past the cap only. Its disconnect future resolved
+            # at its own reset, so no alive() cancel can be in flight.
+            if task is not None and not _task_done(task) and task.cancelling() == 0:
+                task.cancel()
+        ex._h2_abandoned = True
+        self.h2_abandoned_handlers[ex] = None
 
     cdef void _h2_begin_stream(self, int32_t stream_id):
         cdef RequestExchange ex
@@ -3540,8 +3589,7 @@ cdef class CHttpProtocol(HttpConnection):
             nghttp2_session_set_stream_user_data(self.h2, stream_id, NULL)
         ex = self.h2_streams.pop(stream_id, None)
         if ex is None:
-            if not self.h2_streams and not self.rejected:
-                self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
+            self._h2_arm_idle()
             return
 
         self._h2_settle(ex)
@@ -3559,9 +3607,10 @@ cdef class CHttpProtocol(HttpConnection):
                 # (an alive() block cancels itself, as on HTTP/1.1); writes
                 # go nowhere and the handler runs on until it returns. The
                 # exchange is not recycled before that: _maybe_recycle waits
-                # for handler_done, set by on_handler_done. The handler still
-                # counts in h2_running, so it holds its stream slot.
+                # for handler_done, set by on_handler_done. The connection
+                # holds the handler, capped (_h2_abandon).
                 ex.c_client_gone(self.loop.time())
+                self._h2_abandon(ex)
                 self._h2_count_abandoned_stream()
             elif not ex.handler_started:
                 ex.c_abort()
@@ -3576,15 +3625,28 @@ cdef class CHttpProtocol(HttpConnection):
         else:
             ex._maybe_recycle()
 
-        if not self.h2_streams and not self.rejected:
+        self._h2_arm_idle()
+
+    cdef void _h2_arm_idle(self):
+        """Idle timeout once no stream is open and no reset handler runs.
+
+        A connection whose only work is handlers of reset streams stays
+        open until they end, so their work is not cut by the idle close (the
+        close would start their grace). There are at most H2_ABANDONED_MAX.
+        """
+        if (
+            not self.h2_streams
+            and not self.h2_abandoned_handlers
+            and not self.rejected
+            and not self.closed
+        ):
             self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
 
     cdef void _h2_count_abandoned_stream(self):
         """Rate-limit streams the server had to give up on.
 
-        Called for a stream that closes while its handler is running, for a
-        stream refused because too many handlers still run, and for a header
-        block rejected or cut off mid-way.
+        Called for a stream that closes while its handler is running, and
+        for a header block rejected or cut off mid-way.
 
         nghttp2's reset limit counts RST_STREAM frames the client sends. A
         client can also make the server reset a stream it already dispatched

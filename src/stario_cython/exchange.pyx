@@ -95,6 +95,7 @@ include "router.pxi"
 # this module for `Headers` and `Ticked`, and so does not load the server's
 # handler, telemetry and redirect code. `router.pxi` binds its names the
 # same way.
+cdef object _asyncio_sleep = asyncio.sleep
 cdef object EMPTY_MATCH = None
 cdef object _Alive = None
 cdef object on_handler_done = None
@@ -193,6 +194,7 @@ cdef class HttpConnection:
         raise NotImplementedError("ensure_stream_disconnect")
 
     cdef object drain_waiter(self, RequestExchange exchange):
+        """A future to await, None to go ahead, False when the client is gone."""
         return None
 
     cdef void h2_respond(
@@ -232,8 +234,8 @@ cdef class HttpConnection:
     cdef void h2_handler_ended(self, RequestExchange ex):
         pass
 
-    cdef void gone_write(self, RequestExchange ex):
-        pass
+    cdef bint gone_expired(self, RequestExchange ex):
+        return False
 
 
 cdef class Ticked:
@@ -990,7 +992,7 @@ cdef class RequestExchange:
         self._stream_disc = None
         self._client_gone = False
         self._gone_at = 0.0
-        self._h2_running = False
+        self._h2_abandoned = False
         self._h2_date_line = None
         self._h2_date_bare = None
         self._req_content_length = -1
@@ -1632,7 +1634,7 @@ cdef class RequestExchange:
         self.handler_done = False
         self.handler_started = False
         self._client_gone = False
-        self._h2_running = False
+        self._h2_abandoned = False
         # A connection is H1 or H2 for life. Skip the H2 block on H1 reuse.
         # An H2 exchange recycled onto this thread still has _http2 set.
         if self._http2:
@@ -1938,9 +1940,9 @@ cdef class RequestExchange:
 
     cdef void handler_finished(self):
         self.handler_done = True
-        if self._h2_running:
-            # Before recycle: the connection stops counting this handler.
-            self._h2_running = False
+        if self._h2_abandoned:
+            # Before recycle: the connection stops holding this handler.
+            self._h2_abandoned = False
             self._connection.h2_handler_ended(self)
         if self._body_active and not self._body_complete:
             self._discard_body = True
@@ -2693,10 +2695,15 @@ cdef class RequestExchange:
         cdef size_t native_len = 0
         if self._client_gone or self._t_is_closing():
             self._free_compressors()
-            if self._client_gone and not self._completed:
-                # Streaming on to a client that left: past the grace, the
-                # handler is cancelled (it does not check c.disconnected).
-                self._connection.gone_write(self)
+            if (
+                self._client_gone
+                and not self._completed
+                and self._connection.gone_expired(self)
+            ):
+                # Streaming on to a client that left, past the grace: the
+                # handler does not check c.disconnected. Raised here, at the
+                # call, so the code around it can still clean up.
+                raise ClientDisconnected()
             return self
         if self._completed:
             if self._head_request:
@@ -4136,6 +4143,18 @@ cdef class RequestHandle:
             return
         waiter = ex._connection.drain_waiter(ex)
         while waiter is not None:
+            if waiter is False:
+                # The client is gone: nothing to wait for, but yield once, so
+                # a `write(); await drain()` loop cannot hold the event loop.
+                await _asyncio_sleep(0)
+                ex = self._ex
+                if (
+                    ex is not None
+                    and ex._client_gone
+                    and ex._connection.gone_expired(ex)
+                ):
+                    raise ClientDisconnected()
+                return
             await waiter
             ex = self._ex
             if ex is None:
