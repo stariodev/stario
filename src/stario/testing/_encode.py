@@ -7,6 +7,9 @@ import zlib
 
 from stario.http.client._cookies import parse_set_cookie_headers
 from stario.http.client._encode import (
+    FileData,
+    FormData,
+    QueryParamInput,
     _encode_multipart,
     _quote_disposition,
     encode_request_body,
@@ -16,12 +19,17 @@ from stario.http.headers import Headers
 from stario_cython.codecs import brotli_decompress, zstd_decompress
 
 __all__ = [
+    # Names 5.9's module exposed through its imports.
+    "FileData",
+    "FormData",
+    "QueryParamInput",
     "_encode_multipart",
     "_quote_disposition",
     "decode_content_encoding",
     "encode_request_body",
     "expand_pairs",
     "parse_response_cookies",
+    "parse_set_cookie_headers",
 ]
 
 

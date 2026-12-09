@@ -47,16 +47,26 @@ RESERVED = frozenset(
 )
 
 
+# C0 controls and DEL: refused in a name or a value. Python 3.14.6's
+# SimpleCookie refuses them too, 3.14.0's does not; this does on every one.
+_has_control = re.compile("[\x00-\x1f\x7f]").search
+
+
 def cookie_pair(name: str, value: object) -> str:
-    """`name=value` as SimpleCookie writes it; `CookieError` where it raises.
+    """`name=value` as SimpleCookie writes it, for a name and value it accepts.
 
     The value is `str(value)`, quoted unless it is all legal characters.
+    `CookieError` for a reserved or illegal name, and for a control
+    character (0x00 to 0x1F, 0x7F) in the name or the value, whatever the
+    Python version.
     """
     if name.lower() in RESERVED:
         raise CookieError(f"Attempt to set a reserved key {name!r}")
     if not is_legal(name):
         raise CookieError(f"Illegal key {name!r}")
     text = str(value)
+    if _has_control(text):
+        raise CookieError("Control characters are not allowed in cookies")
     return f"{name}={text if is_legal(text) else '"' + text.translate(QUOTE) + '"'}"
 
 

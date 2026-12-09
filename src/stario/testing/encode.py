@@ -33,6 +33,13 @@ REPLACEMENTS = {
         "read `response.cookies` of a TestResponse, a TestStreamResponse or a "
         "stario.http.client.Response. Removed in 6.0."
     ),
+    "parse_set_cookie_headers": (
+        "read `response.cookies` of a TestResponse, a TestStreamResponse or a "
+        "stario.http.client.Response. Removed in 6.0."
+    ),
+    "FileData": "a type alias with no public replacement. Removed in 6.0.",
+    "FormData": "a type alias with no public replacement. Removed in 6.0.",
+    "QueryParamInput": "a type alias with no public replacement. Removed in 6.0.",
     "_encode_multipart": "a private helper with no replacement. Removed in 6.0.",
     "_quote_disposition": "a private helper with no replacement. Removed in 6.0.",
 }

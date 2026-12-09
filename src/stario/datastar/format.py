@@ -746,10 +746,29 @@ def to_kebab_key(key: str) -> str:
     return "".join(parts)
 
 
+# 5.9 names that moved: `time_to_string` stays as it was (a 5.8 shim that
+# warns when called); the others warn when they are read.
+_MOVED = {
+    "legacy_duration": "stario.datastar._legacy",
+    "legacy_duration_ms": "stario.datastar._legacy",
+    "warn_deprecated": "stario._deprecate",
+}
+
+
 def __getattr__(name: str) -> Any:
     # `time_to_string` is a 5.8 shim; it lives in `_legacy`, which 6.0 deletes.
     if name == "time_to_string":
         from stario.datastar import _legacy
 
         return _legacy.time_to_string
+    if name in _MOVED:
+        import importlib
+
+        from stario._deprecate import warn_deprecated
+
+        warn_deprecated(
+            f"stario.datastar.format.{name} is deprecated: it was an internal "
+            "helper, with no public replacement. Removed in 6.0."
+        )
+        return getattr(importlib.import_module(_MOVED[name]), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

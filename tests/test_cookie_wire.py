@@ -41,7 +41,14 @@ VALUES = st.one_of(
 
 
 def simple_cookie(name: str, value: object, **attributes: Any) -> str:
-    """What `SimpleCookie` writes for one cookie; raises `CookieError`."""
+    """What `SimpleCookie` writes for one cookie; raises `CookieError`.
+
+    A control character in the value raises, as on Python 3.14.6 (3.14.0's
+    SimpleCookie quotes it as octal): the client refuses it on every
+    version, so the oracle does too.
+    """
+    if has_control(str(value)):
+        raise CookieError("Control characters are not allowed in cookies")
     jar = http.cookies.SimpleCookie()
     jar[name] = value  # type: ignore[assignment]
     for key, attribute in attributes.items():
@@ -65,12 +72,22 @@ def test_the_reserved_names_are_morsels() -> None:
 def test_every_code_point_to_0xff_quotes_as_simplecookie_does() -> None:
     for cp in range(256):
         for value in (chr(cp), f"a{chr(cp)}b", chr(cp) * 3):
+            if has_control(value):
+                with pytest.raises(CookieError, match="Control characters"):
+                    cookie_pair("k", value)
+                continue
             assert cookie_pair("k", value) == simple_cookie("k", value), hex(cp)
     assert cookie_pair("k", "\u0100") == simple_cookie("k", "\u0100")
 
 
 @given(NAMES, VALUES)
 def test_cookie_pair_is_simplecookie_output_or_its_error(name: str, value: str) -> None:
+    if has_control(name) or has_control(value):
+        # Refused either way; which message comes first differs between
+        # Python patch releases, so only the refusal is compared.
+        with pytest.raises(CookieError):
+            cookie_pair(name, value)
+        return
     assert outcome(lambda: cookie_pair(name, value)) == outcome(
         lambda: simple_cookie(name, value)
     )

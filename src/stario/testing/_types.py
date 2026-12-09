@@ -11,6 +11,7 @@ from stario.http.client._encode import (
     QueryScalar,
     QueryValue,
 )
+from stario.http.headers import Headers
 
 __all__ = [
     "CookieMap",
@@ -19,6 +20,7 @@ __all__ = [
     "FormData",
     "FormValue",
     "HeaderMap",
+    "Headers",  # 5.9's module exposed it through its import
     "QueryParamInput",
     "QueryScalar",
     "QueryValue",

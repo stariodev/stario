@@ -37,6 +37,7 @@ _NAMES = (
 REPLACEMENTS = {
     name: "a type alias with no public replacement. Removed in 6.0." for name in _NAMES
 }
+REPLACEMENTS["Headers"] = "import it from stario.http.headers. Removed in 6.0."
 
 __all__ = [
     "CookieMap",

@@ -1505,6 +1505,9 @@ cdef int _h2_frame_send(
                 )
                 conn._last_error = None
         elif ftype == NGHTTP2_GOAWAY and frame.goaway.error_code != NGHTTP2_NO_ERROR:
+            # This client ended the connection: no new stream goes here, so
+            # the pool passes it over before its transport has closed.
+            conn._no_new = True
             if conn.failure is None:
                 conn.failure = (
                     f"HTTP/2 connection error: the server broke the protocol "

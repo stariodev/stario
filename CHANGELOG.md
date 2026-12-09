@@ -351,6 +351,17 @@ Each one keeps its 5.9 behaviour, warns with the replacement (the warning
 points at your line), and goes in 6.0. `TestClient` used the normal way
 does not warn.
 
+- **`stario_cython.xxh64`** (the 5.1 replacement for the `xxhash`
+  package): reading `xxh64` from it warns; import it from
+  `stario_cython.codecs`. The module goes in 6.0. Asset fingerprints are
+  unchanged.
+- **The 5.8 `debounce=` and `throttle=` tuple warnings point at your
+  line** instead of a line inside `stario.datastar.attributes`, so the
+  default warning filters now show them, and a filter keyed to that module
+  no longer matches.
+- **`stario.datastar.format.legacy_duration`, `legacy_duration_ms` and
+  `warn_deprecated`** were internal helpers without an underscore: reading
+  them warns, and they go in 6.0.
 - **`TestStreamResponse.iter_events()` without `rules=`.** It reads the
   stream by the 5.9 rules and gives the 5.9 output. The WHATWG reader runs
   beside it, and the stream warns once when 6.0 would give something else.

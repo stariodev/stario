@@ -1229,7 +1229,8 @@ def test_any_frames_leave_the_connection_in_a_defined_state(
                 assert one.status_code >= 200
             one.reset()
         assert conn.buffered == 0
-        if not conn.closed and not conn.can_take and not conn.goaway:
+        if conn.usable and not conn.can_take:
+            # Still usable, yet no stream may open: only the server's limit.
             assert conn.remote_max_streams == 0 or conn.active
         conn.abort()
         await asyncio.sleep(0)

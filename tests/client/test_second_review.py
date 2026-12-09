@@ -881,3 +881,82 @@ def test_public_client_values_pickle_by_the_public_path() -> None:
     assert type(error) is ProtocolError
     assert isinstance(error, ClientError)
     assert repr(ProtocolError).startswith("<class 'stario.http.client.ProtocolError'")
+
+
+# -- review of the cleanup round ----------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["a\nb", "a\x00", "a\x7f", "\tab", "x\r"])
+def test_a_control_character_in_a_cookie_is_refused_on_every_python(bad: str) -> None:
+    """Python 3.14.6's SimpleCookie refuses these; 3.14.0's does not. The
+    client refuses them on both, as the server always did."""
+    from stario._cookie_wire import CookieError, cookie_pair
+    from stario.exceptions import StarioError
+    from stario.http.client._cookies import serialize_cookie_header
+
+    with pytest.raises(CookieError, match="Control characters"):
+        cookie_pair("n", bad)
+    with pytest.raises(StarioError, match="Invalid cookie"):
+        serialize_cookie_header({"n": bad})
+    jar = CookieJar()
+    with pytest.raises(StarioError, match="Invalid cookie"):
+        jar.set("n", bad, domain="a.test")
+
+
+def test_the_old_xxh64_module_warns_at_the_callers_line() -> None:
+    import warnings
+
+    from stario_cython.codecs import xxh64 as current
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        from stario_cython.xxh64 import xxh64
+    assert xxh64 is current
+    (warning,) = [w for w in caught if w.category is DeprecationWarning]
+    assert warning.filename == __file__
+    assert "stario_cython.codecs" in str(warning.message)
+    assert xxh64(b"abc").hexdigest() == current(b"abc").hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("module", "name"),
+    [
+        ("stario.datastar.format", "legacy_duration"),
+        ("stario.datastar.format", "legacy_duration_ms"),
+        ("stario.datastar.format", "warn_deprecated"),
+        ("stario.testing.encode", "parse_set_cookie_headers"),
+        ("stario.testing.encode", "FileData"),
+        ("stario.testing.encode", "FormData"),
+        ("stario.testing.encode", "QueryParamInput"),
+        ("stario.testing.cookies", "morsels_from_lines"),
+        ("stario.testing.types", "Headers"),
+    ],
+)
+def test_a_name_the_59_module_had_still_resolves_and_warns(
+    module: str, name: str
+) -> None:
+    import importlib
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        value = getattr(importlib.import_module(module), name)
+    assert value is not None
+    named = [w for w in caught if f"{module}.{name}" in str(w.message)]
+    assert named, [str(w.message) for w in caught]
+    assert all(w.category is DeprecationWarning for w in named)
+    assert "Removed in 6.0" in str(named[0].message)
+
+
+async def test_a_connection_the_client_ended_with_goaway_takes_no_new_stream() -> None:
+    """Found by Hypothesis: a window overflow makes nghttp2 send GOAWAY
+    (FLOW_CONTROL_ERROR). The connection is then not usable, at once."""
+    peer = Peer()
+    peer.start()
+    conn = peer.conn
+    _get(peer)
+    peer.feed(h2.rst(1, 0), h2.window_update(0, 0x7FFFFFFF))
+    assert conn.failure is not None
+    assert "FLOW_CONTROL_ERROR" in conn.failure
+    assert not conn.usable
+    assert not conn.can_take

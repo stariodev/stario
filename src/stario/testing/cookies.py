@@ -25,6 +25,10 @@ REPLACEMENTS = {
         "read `response.cookies` of a TestResponse, a TestStreamResponse or a "
         "stario.http.client.Response. Removed in 6.0."
     ),
+    "morsels_from_lines": (
+        "stario.cookies.morsels_from_lines (the server's cookie helpers). "
+        "Removed in 6.0."
+    ),
     "serialize_cookie_header": (
         "no replacement: the client writes the Cookie header from "
         "`client.cookies` and the `cookies=` of a call. Removed in 6.0."
