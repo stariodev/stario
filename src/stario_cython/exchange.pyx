@@ -2693,8 +2693,8 @@ cdef class RequestExchange:
         cdef size_t native_len = 0
         if self._client_gone or self._t_is_closing():
             self._free_compressors()
-            if self._client_gone:
-                # Writing on to a client that left: past the grace, the
+            if self._client_gone and not self._completed:
+                # Streaming on to a client that left: past the grace, the
                 # handler is cancelled (it does not check c.disconnected).
                 self._connection.gone_write(self)
             return self

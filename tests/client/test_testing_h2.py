@@ -134,3 +134,45 @@ async def test_redirects_and_cookies() -> None:
         assert r.json()["cookie"] == "session=abc"
         assert [h.status_code for h in r.history] == [303]
         assert r.http_version == "HTTP/2"
+
+
+def _polling_app(events: list[str]) -> App:
+    a = App()
+
+    async def poll(c: Context, w: Writer) -> None:
+        w.headers.set("content-type", "text/event-stream")
+        w.write_headers(200)
+        w.write(b"data: one\n\n")
+        while not c.disconnected:
+            await asyncio.sleep(0.01)
+            w.write(b"data: more\n\n")
+        events.append("after loop")
+
+    a.add(Route("GET /poll"), poll)
+    return a
+
+
+async def test_leaving_a_stream_early_lets_the_handler_finish() -> None:
+    """5.10: the client's RST_STREAM is a signal, not a cancel, so a handler
+    that polls `c.disconnected` runs its code after the loop, as on HTTP/1.1."""
+    events: list[str] = []
+    async with TestClient(_polling_app(events), http2=True) as client:
+        async with client.stream("GET", "/poll") as s:
+            assert await anext(s.iter_events()) == {"data": "one"}
+        async with asyncio.timeout(2):
+            while not events:
+                await asyncio.sleep(0.01)
+    assert events == ["after loop"]
+
+    events.clear()
+    transport = AppTransport(_polling_app(events), http2=True)
+    async with Client(base_url="http://app", transport=transport) as api:
+        async with api.stream("GET", "/poll") as r:
+            assert r.http_version == "HTTP/2"
+            async for chunk in r.iter_bytes():
+                assert chunk.startswith(b"data: one")
+                break
+        async with asyncio.timeout(2):
+            while not events:
+                await asyncio.sleep(0.01)
+    assert events == ["after loop"]
