@@ -130,7 +130,31 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
             w.abort()
     else:
         exc = task.exception()
-        if isinstance(exc, ClientDisconnected) and _server_closed(w):
+        if exc is None:
+            if w.started and not w.completed:
+                # Streamed body, clean return: finish the frame the handler left open.
+                w.end()
+            elif not w.completed:
+                if _client_left(c, w):
+                    # A 500 here is text/plain. Datastar retries that, so a
+                    # client that already left becomes a request storm.
+                    if record:
+                        span.attr("request.client_left", True)
+                    w.abort()
+                else:
+                    if record:
+                        span.fail(
+                            "Handler returned without sending a response "
+                            f"({c.req.method} {c.req.path})"
+                        )
+                    else:
+                        _log.error(
+                            "Handler returned without sending a response (%s %s)",
+                            c.req.method,
+                            c.req.path,
+                        )
+                    _finish_incomplete(w)
+        elif isinstance(exc, ClientDisconnected) and _server_closed(w):
             # The server closed the connection (a malformed body, trailers
             # past the limit): say so, not "the client left".
             if record:
@@ -150,7 +174,7 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
                 span.attr("request.client_left", True)
             if not w.completed:
                 w.abort()
-        elif exc is not None:
+        else:
             if not w.started:
                 exc = _answer_framework_exception(w, exc)
             if exc is not None:
@@ -160,29 +184,6 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
                     span.exception(exc)
                 else:
                     _log.error("Handler failed", exc_info=exc)
-                _finish_incomplete(w)
-        elif w.started and not w.completed:
-            # Streamed body, clean return: finish the frame the handler left open.
-            w.end()
-        elif not w.completed:
-            if _client_left(c, w):
-                # A 500 here is text/plain. Datastar retries that, so a
-                # client that already left becomes a request storm.
-                if record:
-                    span.attr("request.client_left", True)
-                w.abort()
-            else:
-                if record:
-                    span.fail(
-                        "Handler returned without sending a response "
-                        f"({c.req.method} {c.req.path})"
-                    )
-                else:
-                    _log.error(
-                        "Handler returned without sending a response (%s %s)",
-                        c.req.method,
-                        c.req.path,
-                    )
                 _finish_incomplete(w)
 
     if record:
