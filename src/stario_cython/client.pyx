@@ -30,7 +30,12 @@ cimport cython
 from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc
 from libc.string cimport memchr, memcmp, memcpy, strlen
-from cpython.bytearray cimport PyByteArray_FromStringAndSize
+from cpython.bytearray cimport (
+    PyByteArray_AS_STRING,
+    PyByteArray_FromStringAndSize,
+    PyByteArray_GET_SIZE,
+    PyByteArray_Resize,
+)
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
 from cpython.object cimport PyObject
 from cpython.tuple cimport PyTuple_GET_ITEM, PyTuple_GET_SIZE
@@ -71,6 +76,11 @@ cdef enum:
     # and resumes below LOW (a stream nobody reads stops the server).
     READ_HIGH = 256 * 1024
     READ_LOW = 64 * 1024
+    # Body pieces shorter than SMALL_PIECE are joined, up to JOINED bytes,
+    # so a peer that sends many tiny chunks or DATA frames costs their
+    # bytes, not an object each.
+    SMALL_PIECE = 4096
+    JOINED = 64 * 1024
     # Below this, head and body go out in one write.
     JOIN_BODY = 16 * 1024
     # ``Headers`` keeps names up to this length.
@@ -564,6 +574,33 @@ cdef int _cb_message_complete(llhttp_t* parser) noexcept:
 _bind_settings()
 
 
+cdef int _keep_piece(object chunks, const char* data, Py_ssize_t n) except -1:
+    """Append body bytes to ``chunks``; small pieces share one bytearray."""
+    cdef object last
+    cdef Py_ssize_t size
+    if n >= SMALL_PIECE:
+        chunks.append(PyBytes_FromStringAndSize(data, n))
+        return 0
+    if chunks:
+        last = chunks[len(chunks) - 1]
+        if type(last) is bytearray:
+            size = PyByteArray_GET_SIZE(last)
+            if size < JOINED:
+                PyByteArray_Resize(last, size + n)
+                memcpy(PyByteArray_AS_STRING(last) + size, data, <size_t>n)
+                return 0
+    chunks.append(PyByteArray_FromStringAndSize(data, n))
+    return 0
+
+
+cdef inline bytes _take_piece(object chunks):
+    """The oldest piece of ``chunks`` (not empty), as bytes."""
+    cdef object piece = chunks.popleft()
+    if type(piece) is bytes:
+        return <bytes>piece
+    return bytes(piece)
+
+
 cdef void _abort(object transport):
     """Drop the connection now; a transport without ``abort`` is closed."""
     try:
@@ -978,7 +1015,13 @@ cdef class ClientProtocol(Ticked):
         self.closed = True
         self._pooled = False
         self._unread = False
-        self._end_of_input()
+        if exc is not None and self._state == ST_BODY:
+            # Lost, not closed: a body that ends where the connection ends
+            # (no length, not chunked) was cut, not finished.
+            self.failure = f"The connection was lost in the middle of the response body: {exc}"
+            self._fail()
+        else:
+            self._end_of_input()
         self._wake()
         if self._drain is not None and not self._drain.done():
             self._drain.set_result(None)
@@ -1135,7 +1178,9 @@ cdef class ClientProtocol(Ticked):
                 return -1
             self._interim = True
             self._pairs = []
-            return 0
+            # A 1xx ends at its header section (RFC 9110 section 15.2),
+            # whatever length it declares.
+            return 1
         # Exactly one field holding exactly "chunked" (any case, spaces
         # around it); anything else could be framed differently by llhttp.
         chunked = bool(self._te)
@@ -1171,7 +1216,7 @@ cdef class ClientProtocol(Ticked):
     cdef int _on_body(self, const char* at, size_t n) noexcept:
         if self._interim:
             return 0
-        self._chunks.append(PyBytes_FromStringAndSize(at, <Py_ssize_t>n))
+        _keep_piece(self._chunks, at, <Py_ssize_t>n)
         self.buffered += <Py_ssize_t>n
         if self.buffered > READ_HIGH and not self._reading_paused:
             self._pause_reading()
@@ -1207,7 +1252,7 @@ cdef class ClientProtocol(Ticked):
         bytes target not None,
         bytes authority not None,
         Headers headers not None,
-        object body=None,
+        bytes body=None,
         bint chunked=False,
         bint head=False,
         bint host_as_header=False,
@@ -1333,7 +1378,7 @@ cdef class ClientProtocol(Ticked):
         self._unread = False  # someone reads: the body is the caller's to finish
         if not self._chunks:
             return None
-        chunk = self._chunks.popleft()
+        chunk = _take_piece(self._chunks)
         self.buffered -= PyBytes_GET_SIZE(chunk)
         if self._reading_paused and self.buffered < READ_LOW and self.transport is not None:
             self._reading_paused = False
@@ -1851,7 +1896,7 @@ cdef class H2Stream:
             self.deadline._progress()
         if self.closed or self.reset_sent:
             return False
-        self._chunks.append(PyBytes_FromStringAndSize(<const char*>data, <Py_ssize_t>n))
+        _keep_piece(self._chunks, <const char*>data, <Py_ssize_t>n)
         self.buffered += <Py_ssize_t>n
         self.connection.buffered += <Py_ssize_t>n
         self._wake()
@@ -1997,7 +2042,7 @@ cdef class H2Stream:
         cdef H2Connection conn
         if not self._chunks:
             return None
-        chunk = self._chunks.popleft()
+        chunk = _take_piece(self._chunks)
         self.buffered -= PyBytes_GET_SIZE(chunk)
         conn = self.connection
         conn.buffered -= PyBytes_GET_SIZE(chunk)
@@ -2405,7 +2450,7 @@ cdef class H2Connection(Ticked):
         bytes authority not None,
         bytes path not None,
         Headers headers not None,
-        object body=None,
+        bytes body=None,
         bint streaming=False,
         bint authority_as_header=False,
     ):

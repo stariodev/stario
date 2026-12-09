@@ -152,9 +152,10 @@ class H2Body:
             await self._wait(deadline, idle)
 
     def _end(self) -> None:
-        """No more of this exchange is wanted: free the stream if it is still open."""
-        if not self.stream.closed:
-            self.stream.reset()
+        """No more of this exchange is wanted: reset the stream if it is still
+        open, and give what nobody read back to the connection window (also
+        when the server already ended the stream)."""
+        self.stream.reset()
 
     async def finish(self, deadline: float | None) -> None:
         self._end()

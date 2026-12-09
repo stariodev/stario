@@ -1,0 +1,157 @@
+"""Defects found by the second review of the client (December 2026).
+
+Each test failed on the reviewed commit. The HTTP/1.1 tests feed
+`ClientProtocol` bytes directly; the HTTP/2 tests use the raw-frame peer.
+"""
+
+from __future__ import annotations
+
+import struct
+import tracemalloc
+
+import pytest
+
+from stario.http.client.h2 import H2Body
+from stario.http.headers import Headers
+from stario_cython.client import H2Stream
+from tests.client import h2peer as h2
+from tests.client.h2peer import Peer
+from tests.client.test_protocol import body_of, connect, get
+
+
+def _get(peer: Peer) -> H2Stream:
+    return peer.conn.submit(b"GET", b"https", b"example.com", b"/", Headers())
+
+
+def _credit(frames: list[h2.Frame], stream: int = 0) -> int:
+    return sum(
+        struct.unpack(">I", f.payload)[0]
+        for f in frames
+        if f.kind == h2.WINDOW_UPDATE and f.stream == stream
+    )
+
+
+# -- HTTP/2: the connection window ------------------------------------------
+
+
+async def test_a_finished_response_closed_unread_gives_its_window_back() -> None:
+    """`async with client.stream()` that checks the status and leaves.
+
+    The server already ended the stream, so nothing is reset; the unread
+    bytes must still go back to the connection window, or 16 MiB of such
+    responses stall the connection for good.
+    """
+    peer = Peer()
+    peer.start()
+    peer.take()
+    size = 1_000_000
+    for _ in range(9):  # nghttp2 acknowledges by half windows (8 MiB)
+        stream = _get(peer)
+        frames = [h2.headers(stream.stream_id, h2.status())]
+        frames += [h2.data(stream.stream_id, b"x" * 16384) for _ in range(size // 16384)]
+        frames.append(h2.data(stream.stream_id, b"x" * (size % 16384), end=True))
+        peer.feed(*frames)
+        assert stream.closed and stream.done
+        await H2Body(stream).close(None)
+    assert peer.conn.buffered == 0
+    assert _credit(peer.take(h2.WINDOW_UPDATE)) >= 8 * 1024 * 1024
+
+
+async def test_tiny_data_frames_hold_no_more_than_their_window() -> None:
+    """Many 2-byte DATA frames: memory follows the bytes, not the frame count."""
+    peer = Peer()
+    peer.start()
+    stream = _get(peer)
+    peer.feed(h2.headers(stream.stream_id, h2.status()))
+    frames = [h2.data(stream.stream_id, b"ab") for _ in range(100_000)]
+    tracemalloc.start()
+    try:
+        peer.feed(*frames)
+        held = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert stream.buffered == 200_000
+    assert held < 3 * 200_000
+    out = b""
+    while (chunk := stream.read()) is not None:
+        out += chunk
+    assert out == b"ab" * 100_000
+    assert peer.conn.buffered == 0
+
+
+async def test_a_body_that_is_not_bytes_is_refused_before_anything_is_sent() -> None:
+    peer = Peer()
+    peer.start()
+    peer.take()
+    with pytest.raises(TypeError):
+        peer.conn.submit(
+            b"POST", b"https", b"example.com", b"/", Headers(), bytearray(b"x")
+        )
+    assert not peer.take(h2.HEADERS)
+    assert _get(peer).stream_id == 1  # no stream id was used
+
+
+# -- HTTP/1.1 ---------------------------------------------------------------
+
+
+async def test_a_lost_connection_does_not_end_a_close_delimited_body() -> None:
+    """A reset in the middle of a body with no length is not its end."""
+    protocol, _ = connect()
+    get(protocol)
+    protocol.data_received(b"HTTP/1.1 200 OK\r\n\r\npartial bo")
+    protocol.connection_lost(ConnectionResetError(54, "Connection reset by peer"))
+    assert not protocol.done
+    assert protocol.failure is not None
+    assert "Connection reset" in protocol.failure
+
+
+async def test_a_clean_close_still_ends_a_close_delimited_body() -> None:
+    protocol, _ = connect()
+    get(protocol)
+    protocol.data_received(b"HTTP/1.1 200 OK\r\n\r\nall of it")
+    protocol.eof_received()
+    protocol.connection_lost(None)
+    assert protocol.done and protocol.failure is None
+    assert body_of(protocol) == b"all of it"
+
+
+@pytest.mark.parametrize("status", [100, 102, 103, 104, 199])
+async def test_an_interim_response_has_no_body_whatever_it_declares(status: int) -> None:
+    """RFC 9110 section 15.2: a 1xx ends at its header section."""
+    protocol, _ = connect()
+    get(protocol)
+    protocol.data_received(
+        b"HTTP/1.1 %d X\r\ncontent-length: 17\r\n\r\n"
+        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok" % status
+    )
+    assert protocol.failure is None
+    assert protocol.status_code == 200 and protocol.done
+    assert body_of(protocol) == b"ok"
+
+
+async def test_a_str_body_is_refused_and_the_connection_stays_usable() -> None:
+    protocol, sink = connect()
+    with pytest.raises(TypeError):
+        protocol.send_request(b"POST", b"/x", b"example.com", Headers(), "text")
+    assert sink.wire == b""
+    get(protocol)  # still idle: the next request goes out
+    assert sink.wire.startswith(b"GET /x HTTP/1.1\r\n")
+
+
+async def test_one_byte_chunks_hold_no_more_than_their_bytes() -> None:
+    protocol, _ = connect()
+    get(protocol)
+    protocol.data_received(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+    piece = b"1\r\na\r\n" * 1000
+    tracemalloc.start()
+    try:
+        for _ in range(100):
+            protocol.data_received(piece)
+        held = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert protocol.buffered == 100_000
+    assert held < 3 * 100_000
+    assert body_of(protocol) == b"a" * 100_000
+
+
