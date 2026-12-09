@@ -525,8 +525,13 @@ async def test_check_request_and_the_testclient_follow_the_same_rule() -> None:
 
     app = upload_app({})
     async with TestClient(app) as client:
-        with pytest.raises(ValueError, match="content-length"):
-            await client.put("/up", content=b"abcde", headers={"content-length": "5"})
+        # A bytes body: the client writes the length (5.9 overwrote a test's
+        # own); the test's header goes, with a warning.
+        with pytest.warns(DeprecationWarning, match="content-length"):
+            response = await client.put(
+                "/up", content=b"abcde", headers={"content-length": "5"}
+            )
+        assert response.text == "5"
         assert (
             await client.put(
                 "/up", content=pieces(b"abc", b"de"), headers={"content-length": "5"}

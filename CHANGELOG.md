@@ -32,6 +32,9 @@ Documentation:
 - **Responses and streams:** `client.stream(...)` returns at the headers.
   `body()`, `iter_bytes()`, `iter_lines()` and `iter_events()` read the
   rest. `iter_events()` reads server-sent events by the WHATWG rules.
+  `iter_lines()` holds a line of at most `max_line_length` characters
+  (1 MiB) and `iter_events()` an event of at most `max_event_bytes`
+  (1 MiB); past either the response ends with `ProtocolError`.
 - **The `stario.http.client` names:**
   - `Request`, `Response`, `CookieJar`
   - `ClientMiddleware`, `Send`
@@ -52,6 +55,20 @@ Documentation:
 - **Defaults:** `timeout` 30 s, `connect_timeout` 10 s,
   `max_response_bytes` 10 MiB. An unused connection closes after 90 s. No
   cookies, no redirects. `None` turns a limit off, and it has to be written.
+- **Deadlines fire on time.** `timeout`, `connect_timeout` and
+  `stall_timeout` sit on the loop's 1 s tick; one that falls before the
+  next tick gets a `loop.call_at` timer of its own, so `timeout=0.2` ends
+  the call at 0.2 s. A call that ends before the last second of its
+  deadline arms no timer.
+- **Uploads:** a large body goes out in 64 KiB pieces, each written once
+  the socket took the one before (HTTP/1.1: a bytes body over 256 KiB and
+  any large streamed piece; HTTP/2: at most 64 KiB of frames per write).
+  So `stall_timeout` sees a slow, steady upload move. A streamed upload
+  stops when the response ends or a final head of 300 or more arrives (Go's
+  rule; a 1xx or 2xx head lets the upload go on), and the response is
+  returned: a server that answers 413 and stops reading no longer makes the
+  call time out. The HTTP/1.1 connection then closes after the response;
+  the HTTP/2 stream ends with `RST_STREAM` `NO_ERROR` (RFC 9113 8.1).
 - **Transport:** one retry, only where nothing can happen twice, never on a
   status code. HTTP/2 pings (15 s), bounds its receive window and refuses
   server push. HTTP/1.1 has no pipelining. Addresses are tried as RFC 8305
@@ -98,7 +115,10 @@ The rules hold whatever a redirect function says. Each rule has a test. The
 full rules are at https://stario.dev/reference/client.
 
 - Decompression is bounded: `max_response_bytes` counts decoded bytes, and
-  a bomb raises `ResponseTooLarge`.
+  a bomb raises `ResponseTooLarge`. A zstd response may use a window of at
+  most 8 MiB (RFC 9659); a frame that asks for more fails with
+  `ProtocolError` at its header, before the window is allocated (libzstd
+  allows 128 MiB, which a 5 KB frame could make one stream hold).
 - A `base_url` keeps every request on its origin: a scheme, `//`, a
   backslash, or `.` and `..` segments raise `ValueError`.
 - A redirect to another origin drops the default headers, the params, and
@@ -115,8 +135,10 @@ full rules are at https://stario.dev/reference/client.
   streamed body may declare its own `Content-Length`).
 - Cookies follow RFC 6265, and the jar has size limits.
 - Bytes nobody asked for close the connection.
-- Error messages show a URL without its query string and credentials.
-- A proxy URL with a path, a query or an `@` after the host is refused.
+- Error messages, and the `repr` of a `Request` or `Response`, show a URL
+  without its query string, fragment and credentials.
+- A proxy URL with a path, a query or an `@` after the host is refused. The
+  absolute-form target sent to an HTTP proxy has no fragment.
 - A body is never cut short: a close without `close_notify` fails it.
 
 A client middleware runs on every hop of a redirect chain. A middleware
@@ -156,6 +178,13 @@ What the client does not do, so an app has to:
   - the query is written again as 5.9 wrote it (`?q=a b&flag` goes as
     `q=a+b&flag=`);
   - a `host` header is sent as given;
+  - a test's own `content-length` is replaced by the body's length, and its
+    `transfer-encoding` is sent next to it, so the app answers 400 (both
+    warn: see Deprecated);
+  - leaving a `stream()` block waits for the handler until the request's
+    deadline (`request_timeout`, 30 s), then cancels it;
+  - a redirect chain that fails (too many redirects, a timeout) records
+    each hop it read in `client.exchanges`;
   - `raise_for_status()` says `"404 Not Found: <the whole body>"` (the
     client's own says only `"404 Not Found"`, the body stays on
     `exc.response`), and too many redirects says `"Too many redirects. Exceeded configured limit of
@@ -315,6 +344,13 @@ The server:
   per data line counted on top) is yielded and warns. In 6.0 it raises
   `ProtocolError`, as `rules="whatwg"` does now. A new bound: an unfinished
   event over 64 MiB ends the stream with `ProtocolError`.
+- **A `content-length` or `transfer-encoding` header on a `TestClient`
+  request** warns at your line. 5.10 keeps 5.9's outcome: the client writes
+  the length from the body, and a test's `transfer-encoding` goes on the
+  wire next to it (the app answers 400). In 6.0 both raise `ValueError`, as
+  on `stario.Client`. Leave them out. A streamed body (`content=` an async
+  iterable) may still declare its `content-length`. Over HTTP/2
+  (`http2=True`, which 5.9 did not have) `transfer-encoding` raises now.
 - **`stario.testing.wire` and `stario.testing.request`:** use `TestClient`,
   or `Client(transport=AppTransport(app))`. `Client.build_request(...)`
   builds the request of a call; set each field with
@@ -361,9 +397,9 @@ Added:
   body goes out with that length and no chunked framing, on HTTP/1.1 and
   HTTP/2. A stream that yields fewer or more bytes raises `ProtocolError`
   and closes the connection or resets the stream; no byte past the declared
-  length is sent. `content-length` stays refused with a bytes body, with
-  no body, and in `TestClient` the same way; `transfer-encoding` and `host`
-  stay refused.
+  length is sent. `content-length` stays refused with a bytes body and with
+  no body; `transfer-encoding` and `host` stay refused. (`TestClient` keeps
+  5.9's handling of the first two, with a warning: see Deprecated.)
 - **`CookieJar(public_suffix=...)`** (keyword-only): a function `(domain) -> bool`. A
   `Set-Cookie` whose `Domain` is a public suffix is ignored, or host-only
   when it is the request host (RFC 6265 section 5.3, step 5). Stario ships no
@@ -378,7 +414,11 @@ Changed:
   body that ends within it is kept as the hop's `content` in `history`. A
   longer one closes the HTTP/1.1 connection or resets the HTTP/2 stream, and
   the hop's `content` is empty. Before, a hop was read whole, up to
-  `max_response_bytes`, and a large one raised `ResponseTooLarge`.
+  `max_response_bytes`, and a large one raised `ResponseTooLarge`. As in
+  Go, an error in that read (a corrupt encoding, a body cut short, a TLS
+  close without `close_notify`) is ignored: the hop's `content` is empty,
+  its connection is not used again, and the redirect is followed. The hop
+  is read before `max_redirects` is checked, as Go does.
 - **A decoded response has no `Content-Encoding` and no `Content-Length`**
   in `response.headers` (Go does the same), so that forwarded headers match
   the body in hand. This is decided when the headers arrive, for any

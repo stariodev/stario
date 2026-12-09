@@ -116,7 +116,7 @@ int stario_brotli_decoder_push_bounded(
 int stario_brotli_decoder_finished(const StarioBrotliDecoder* decoder);
 void stario_brotli_decoder_free(StarioBrotliDecoder* decoder);
 
-StarioZstdDecoder* stario_zstd_decoder_new(void);
+StarioZstdDecoder* stario_zstd_decoder_new(int window_log_max);
 int stario_zstd_decoder_push_borrowed(
     StarioZstdDecoder* decoder,
     const unsigned char* in,

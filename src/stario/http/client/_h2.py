@@ -87,8 +87,10 @@ async def send_h2_body(
 ) -> None:
     """Send an async body as DATA frames, waiting while too much is unsent.
 
-    Stops early when the stream failed or closed (the server answered or
-    reset it before the body ended).
+    Stops early when the stream failed, closed or was reset, or when the
+    server answered (`answered`); a wait for room also ends at the
+    response's progress, so a server that answers and stops granting window
+    never hides its response.
     """
     declared = body.length if type(body) is Declared else -1
     sent = 0
@@ -102,7 +104,7 @@ async def send_h2_body(
             raise TypeError(
                 f"An async request body must yield bytes, not {type(piece).__name__}."
             )
-        if stream.closed or stream.failure is not None or stream.reset_sent:
+        if answered(stream):
             return
         if declared >= 0:
             sent += len(piece)
@@ -112,10 +114,28 @@ async def send_h2_body(
         stream.send(bytes(piece))
         while (drain := stream.drain_waiter()) is not None:
             await within(shield(drain), deadline, idle)
+            if answered(stream):
+                return
     if declared >= 0 and sent != declared:
         stream.reset()
         raise length_error(declared, sent, over=False)
     stream.end_body()
+
+
+def answered(stream: H2Stream) -> bool:
+    """Whether an upload stops here: as on HTTP/1.1 (`_h1.answered`).
+
+    A failed, closed or reset stream stops. So does a response that ended or
+    a final head of 300 or more: what is queued is dropped, no END_STREAM is
+    sent, and `finish` ends the stream with RST_STREAM NO_ERROR once the
+    response is read (RFC 9113 section 8.1, as Go does).
+    """
+    if stream.closed or stream.failure is not None or stream.reset_sent:
+        return True
+    if stream.done or (stream.head_ready and stream.status_code >= 300):
+        stream.stop_body()
+        return True
+    return False
 
 
 async def _wait_progress(
@@ -173,14 +193,18 @@ class H2Body:
                 )
             await self._wait(deadline, idle)
 
-    def _end(self) -> None:
+    def _end(self, no_error: bool = False) -> None:
         """No more of this exchange is wanted: reset the stream if it is still
         open, and give what nobody read back to the connection window (also
-        when the server already ended the stream)."""
-        self.stream.reset()
+        when the server already ended the stream).
+
+        `no_error`: the response was read to its end; a stream still open
+        then is one whose request body the server did not wait for.
+        """
+        self.stream.reset(no_error)
 
     async def finish(self, deadline: float | None) -> None:
-        self._end()
+        self._end(True)
 
     async def close(self, deadline: float | None, failed: bool = False) -> None:
         self._end()

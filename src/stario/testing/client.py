@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime
@@ -14,6 +15,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 from uuid import UUID
 
 from stario._cookie_wire import morsels_from_lines
+from stario._deprecate import warn_deprecated
 from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
 from stario.http.client._client import Client, _merge_headers
@@ -26,6 +28,7 @@ from stario.http.client._encode import (
     expand_pairs,
 )
 from stario.http.client._errors import ClientError
+from stario.http.client._h1 import start_request
 from stario.http.client._memory import AppBody, AppTransport
 from stario.http.client._models import Request, Response
 from stario.http.client._url import absolute_url
@@ -38,6 +41,7 @@ from stario.testing.load import aload_run
 from stario.testing.models import ClientRequest
 from stario.testing.response import TestResponse, TestStreamResponse
 from stario.testing.tracer import TestTracer
+from stario_cython.client import ClientProtocol
 from stario_cython.protocol import Connections
 
 
@@ -77,6 +81,8 @@ class _TestTransport(AppTransport):
         return request.headers.get("host")
 
     _keep_encoding = True  # 5.9 showed the server's headers
+    # Leaving a `stream()` block waits for the handler until the deadline.
+    _close_grace = None
 
     async def __call__(self, request: Request) -> Response:
         response = await super().__call__(request)
@@ -97,6 +103,53 @@ class _TestTransport(AppTransport):
         # None for a streamed body with a declared length: `__call__` takes
         # the span once the response head arrives.
         body.span_id = self._test_tracer.last_created
+
+    def _start_h1(
+        self, client: ClientProtocol, request: Request
+    ) -> AsyncIterable[bytes] | None:
+        """A test's own `transfer-encoding` goes on the wire, as in 5.9.
+
+        `stario.Client` refuses that header. 5.9's `TestClient` sent it next
+        to the `content-length` it wrote, so the app answered 400; this keeps
+        that outcome (and warns, in `TestClient._prepare`). The head is
+        written by the client without the header, then the header is put in.
+        """
+        values = request.headers.getlist("transfer-encoding")
+        if not values:
+            return super()._start_h1(client, request)
+        own = request.headers
+        clean = Headers()
+        for name, value in own.unsafe_items():
+            if name != b"transfer-encoding":
+                clean.unsafe_add(name, value)
+        wire = client.transport
+        capture = _Capture()
+        request.headers = clean
+        client.connection_made(capture)
+        try:
+            stream = start_request(client, request, host=self._host(request))
+        finally:
+            client.connection_made(wire)
+            request.headers = own
+        head, _, rest = bytes(capture.data).partition(b"\r\n\r\n")
+        for value in values:
+            head += b"\r\ntransfer-encoding: " + value.encode("latin-1")
+        wire.write(head + b"\r\n\r\n" + rest)
+        return stream
+
+
+class _Capture(asyncio.Transport):
+    """Collects what the client writes (the head with a test's own framing)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.data = bytearray()
+
+    def write(self, data: Any) -> None:
+        self.data += data
+
+    def is_closing(self) -> bool:
+        return False
 
 
 class _TestCookies:
@@ -141,6 +194,11 @@ def _test_url(base_url: str, url: str, params: Sequence[QueryParamInput | None])
     return absolute_url(urlunsplit((parts.scheme, parts.netloc, path, query, "")))
 
 
+# The redirect hops a `TestClient.request` call has read so far, so that a
+# chain that fails still records each of them in `exchanges`, as 5.9 did.
+_HOPS: ContextVar[list[Response] | None] = ContextVar("_HOPS", default=None)
+
+
 class _TestClientCore(Client):
     """`Client` with `TestClient`'s 5.x redirect rules.
 
@@ -156,6 +214,11 @@ class _TestClientCore(Client):
 
     def _leaves_origin(self, url: str, target: str) -> bool:
         return False
+
+    def _hop_read(self, response: Response) -> None:
+        hops = _HOPS.get()
+        if hops is not None:
+            hops.append(response)
 
     def _update_call_cookies(self, cookies: dict[str, str], response: Response) -> None:
         # The 5.9 reading of `Set-Cookie`, as `_TestCookies.store` keeps it.
@@ -267,7 +330,10 @@ class TestClient:
 
     Streaming — `stream` yields a `TestStreamResponse` as soon as headers are
     in; read with `iter_bytes` / `iter_events`. Leaving the block hangs up
-    (the handler sees `c.disconnected`) and waits for the handler to finish.
+    (the handler sees `c.disconnected`) and waits for the handler to finish,
+    up to the request's deadline (`timeout`, or `request_timeout`); a
+    handler still running then is cancelled. An error that leaves the
+    block cancels the handler at once.
 
     `timeout` / `request_timeout` cap one exchange. Past it the client hangs
     up, cancels that handler, and raises `TimeoutError`. `timeout=None` on a
@@ -575,7 +641,7 @@ class TestClient:
     # --- requests ------------------------------------------------------
 
     def _prepare(
-        self, url: str, headers: HeaderMap | None
+        self, url: str, headers: HeaderMap | None, content: Any = None
     ) -> tuple[Client, str, Headers]:
         """The client, the URL, and the defaults merged with this call's headers."""
         client = self._client
@@ -591,6 +657,25 @@ class TestClient:
         merged = Headers()
         _merge_headers(merged, self.default_headers)
         _merge_headers(merged, headers)
+        streamed = content is not None and not isinstance(content, (bytes, str))
+        if "content-length" in merged and not streamed:
+            # 5.9 replaced it with the body's length (or removed it). A
+            # streamed body may declare its length, as on stario.Client.
+            merged.remove("content-length")
+            warn_deprecated(
+                "A 'content-length' header on a TestClient request",
+                "leave it out, the client writes it from the body (in 6.0 it "
+                "raises ValueError, as on stario.Client)",
+            )
+        if "transfer-encoding" in merged and not self.http2:
+            # Sent as given, as in 5.9 (`_TestTransport._start_h1`). Over
+            # HTTP/2, which 5.9 did not speak, it raises as on stario.Client.
+            warn_deprecated(
+                "A 'transfer-encoding' header on a TestClient request",
+                "leave it out, the client frames the body itself (5.9 sent it "
+                "and the app answered 400; in 6.0 it raises ValueError, as on "
+                "stario.Client)",
+            )
         return client, url, merged
 
     @asynccontextmanager
@@ -611,11 +696,12 @@ class TestClient:
         """Start a request and yield `TestStreamResponse` once headers are available.
 
         Does not follow redirects (inspect `Location` yourself). Leaving the
-        block hangs up this connection and waits for the handler coroutine.
+        block hangs up this connection and waits for the handler coroutine,
+        up to the deadline (then it is cancelled).
         `timeout` caps the whole exchange, including body iteration after
         headers. Known `Content-Encoding`s are decoded as the body arrives.
         """
-        client, url, merged = self._prepare(url, headers)
+        client, url, merged = self._prepare(url, headers, content)
         async with client.stream(
             method,
             url,
@@ -654,38 +740,55 @@ class TestClient:
         in the handler is done (`app.create_task` work is not; see
         `drain_tasks`).
         """
-        client, url, merged = self._prepare(url, headers)
-        response = await client.request(
-            method,
-            url,
-            params=params,
-            headers=merged,
-            cookies=cookies,
-            json=json,
-            data=data,
-            files=files,
-            content=content,
-            follow_redirects=(
-                self.default_follow_redirects
-                if follow_redirects is None
-                else follow_redirects
-            ),
-            timeout=self.request_timeout if timeout is None else timeout,
+        client, url, merged = self._prepare(url, headers, content)
+        hops: list[Response] = []
+        token = _HOPS.set(hops)
+        try:
+            response = await client.request(
+                method,
+                url,
+                params=params,
+                headers=merged,
+                cookies=cookies,
+                json=json,
+                data=data,
+                files=files,
+                content=content,
+                follow_redirects=(
+                    self.default_follow_redirects
+                    if follow_redirects is None
+                    else follow_redirects
+                ),
+                timeout=self.request_timeout if timeout is None else timeout,
+            )
+        except BaseException:
+            # A chain that fails (too many redirects, a timeout): the hops
+            # read so far are recorded before the error goes on, as in 5.9.
+            self._record(hops)
+            raise
+        finally:
+            _HOPS.reset(token)
+        history = self._record(response.history)
+        result = TestResponse._of(
+            response, _app_body(response), _client_request(response.request)
         )
+        result.history = list(history)
+        self.exchanges.append(TestExchange(request=result.request, response=result))
+        return result
+
+    def _record(self, hops: list[Response]) -> list[TestResponse]:
+        """Record redirect hops in `exchanges`, each with the hops before it."""
         history: list[TestResponse] = []
-        for hop in response.history:
+        for hop in hops:
             converted = TestResponse._of(
                 hop, _app_body(hop), _client_request(hop.request)
             )
             converted.history = list(history)
             history.append(converted)
-        result = TestResponse._of(
-            response, _app_body(response), _client_request(response.request)
-        )
-        result.history = list(history)
-        for hop in [*history, result]:
-            self.exchanges.append(TestExchange(request=hop.request, response=hop))
-        return result
+            self.exchanges.append(
+                TestExchange(request=converted.request, response=converted)
+            )
+        return history
 
     # --- Shortcuts: same `**kwargs` as `request` ---
 

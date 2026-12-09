@@ -264,16 +264,34 @@ cdef class ZstdDecoder:
     """Streaming decoder. ``decompress(data, max_length)`` returns at most
     ``max_length`` bytes (0: no bound) and keeps the input it did not take in
     ``unconsumed_tail``, like ``zlib.decompressobj``. Call again with that
-    tail (or ``b""`` to drain held output) while the output came back full."""
+    tail (or ``b""`` to drain held output) while the output came back full.
+
+    ``window_log_max``: the largest window a frame may ask for, as a power of
+    two (0: libzstd's limit, 2^27). HTTP's ``zstd`` coding allows 2^23, 8 MiB
+    (RFC 9659); the client passes 23. A frame over it raises ``StarioError``
+    at its header, before the window is allocated."""
 
     cdef StarioZstdDecoder* _dec
     cdef readonly bytes unconsumed_tail
+    cdef int _window_log_max
 
-    def __cinit__(self):
+    def __cinit__(self, int window_log_max=0):
+        if window_log_max != 0 and not (10 <= window_log_max <= 31):
+            raise ValueError("window_log_max must be 0 or between 10 and 31")
         self.unconsumed_tail = b""
-        self._dec = stario_zstd_decoder_new()
+        self._window_log_max = window_log_max
+        self._dec = stario_zstd_decoder_new(window_log_max)
         if self._dec == NULL:
             raise StarioError("zstd decoder init failed")
+
+    cdef object _failure(self, int code):
+        if code == -2:
+            return StarioError(
+                "zstd frame window is larger than "
+                f"{1 << self._window_log_max} bytes (window_log_max "
+                f"{self._window_log_max})"
+            )
+        return StarioError("zstd decompression failed")
 
     def __dealloc__(self):
         if self._dec != NULL:
@@ -286,19 +304,22 @@ cdef class ZstdDecoder:
         cdef size_t consumed = 0
         cdef const unsigned char* ptr
         cdef size_t n
+        cdef int code
         if max_length < 0:
             raise ValueError("max_length must be 0 (no bound) or positive")
         with cython.critical_section(self):
             ptr = _bytes_ptr(data, &n)
             if max_length == 0:
-                if stario_zstd_decoder_push_borrowed(self._dec, ptr, n, &out, &out_len) != 0:
-                    raise StarioError("zstd decompression failed")
+                code = stario_zstd_decoder_push_borrowed(self._dec, ptr, n, &out, &out_len)
+                if code != 0:
+                    raise self._failure(code)
                 self.unconsumed_tail = b""
                 return _owned_bytes(out, out_len)
-            if stario_zstd_decoder_push_bounded(
+            code = stario_zstd_decoder_push_bounded(
                 self._dec, ptr, n, <size_t>max_length, &consumed, &out, &out_len
-            ) != 0:
-                raise StarioError("zstd decompression failed")
+            )
+            if code != 0:
+                raise self._failure(code)
             self.unconsumed_tail = data[consumed:] if consumed < n else b""
             return _owned_bytes(out, out_len)
 

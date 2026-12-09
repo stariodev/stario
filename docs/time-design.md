@@ -36,6 +36,15 @@ never early and at most one tick late. Exact deadlines would need either a
 Python clock call per request or a C clock that disagrees with the loop's
 clock under virtual time; neither is worth the sub-second precision.
 
+The client's deadlines are different: a caller sets them (`timeout=0.2`)
+and expects them to the millisecond. They sit on the same tick, which
+compares them once a second, and a deadline that falls before the next
+tick gets one `loop.call_at` timer: the tick arms it in the deadline's last
+second, a wait arms it for a `stall_timeout` shorter than a tick, and
+setting `connect_at` arms it for a short `connect_timeout`. The timer runs
+the tick's comparison for that one deadline, at the deadline. A request
+that ends before its last second never arms one.
+
 ## Why handlers get no `app.sleep()`
 
 A handler-facing time dependency would exist only so tests can advance

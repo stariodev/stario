@@ -275,8 +275,13 @@ with handlers, which Stario users already know how to write.
 ## 6. How it fits the core
 
 - **One clock per loop.** The client's deadlines are fields on the same
-  `Connections` tick the server uses. No `TimerHandle` per request, and
-  `VirtualTimeLoop` tests of client timeouts do not wait.
+  `Connections` tick the server uses, and `VirtualTimeLoop` tests of client
+  timeouts do not wait. The tick runs once a second, so a deadline that
+  falls before the next tick gets one `loop.call_at` timer of its own: the
+  tick arms it in a deadline's last second (and a wait arms it for a
+  `stall_timeout` shorter than the tick). Every client deadline fires on
+  time; a request with the default 30 s timeout that ends in time never
+  holds a `TimerHandle`.
 - **One loop per thread.** A `Client` is built once in bootstrap and shared
   by every worker loop (section 7).
 - **Cython.** The extension `stario_cython.client` holds a client protocol

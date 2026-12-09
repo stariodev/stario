@@ -30,12 +30,13 @@ from tests.client.net import Raw, ok, read_request, serve_raw, settle
 
 pytestmark = pytest.mark.usefixtures("no_leaks")
 
-TICK = 1.0  # the default `Connections` sweep interval
 EPS = 0.05
 
 
 def assert_on_time(elapsed: float, limit: float) -> None:
-    assert limit <= elapsed <= limit + TICK + EPS, (elapsed, limit)
+    # A deadline before the next tick has a timer of its own: on time, give
+    # or take the rounding of loop times.
+    assert limit - 1e-6 <= elapsed <= limit + EPS, (elapsed, limit)
 
 
 async def never_answer(raw: Raw, reader: asyncio.StreamReader, writer: Any) -> None:
@@ -596,7 +597,7 @@ async def test_gaps_under_idle_timeout_are_never_cut() -> None:
 
 
 @pytest.mark.parametrize("idle", [0.2, 0.7, 1.7, 2.3])
-async def test_idle_timeout_is_at_most_one_tick_late(idle: float) -> None:
+async def test_idle_timeout_is_on_time(idle: float) -> None:
     loop = asyncio.get_running_loop()
     async with (
         serve_raw(never_answer) as raw,

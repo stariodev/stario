@@ -194,6 +194,8 @@ cdef class Ticked:
     cdef Py_ssize_t _tick_index
     cdef void tick(self, double now)
     cdef void drain(self)
+    cdef void due(self, double next_tick)
+    cdef void unwatched(self)
 
 cdef class AppState:
     cdef public bint host_routing

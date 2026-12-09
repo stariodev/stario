@@ -112,7 +112,7 @@ cdef extern from "compression_buf.h":
     ctypedef struct StarioZstdDecoder:
         pass
 
-    StarioZstdDecoder* stario_zstd_decoder_new()
+    StarioZstdDecoder* stario_zstd_decoder_new(int window_log_max)
     int stario_zstd_decoder_push_borrowed(
         StarioZstdDecoder* decoder,
         const unsigned char* data,
