@@ -421,20 +421,6 @@ cdef Py_ssize_t _plain(
     return start
 
 
-def untouched_bytearray(Py_ssize_t size):
-    """A bytearray of ``size`` bytes that are not written here.
-
-    ``bytearray(size)`` writes zeros over every byte, so all its pages are
-    resident at once. This one leaves them as malloc gives them (for a large
-    size, pages the system maps on first write), for a buffer that a socket
-    read fills from the start: a read touches only the pages it writes. The
-    content is undefined until written.
-    """
-    if size < 0:
-        raise ValueError("size must not be negative")
-    return PyByteArray_FromStringAndSize(NULL, size)
-
-
 def plain_url(str url not None):
     """``url`` as the client sends it, when it is plain (see ``_plain``); else None.
 

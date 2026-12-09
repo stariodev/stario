@@ -196,10 +196,11 @@ What the client does not do, so an app has to:
   | Small JSON, 100 at a time, HTTP/2 (requests/s) | 1,876 | | 41,271 |
   | Server-sent events (events/s) | 1,005,610 | 410,868 | 2,164,814 |
   | Import, over a bare process (MB) | 5.7 | 18.1 | 3.1 |
-  | Each open HTTP/1.1 stream over TLS (KB) | 58 | 355 | 127 |
+  | Each open HTTP/1.1 stream over TLS (KB) | 58 | 355 | 319 |
 
-  An open HTTP/1.1 stream over TLS costs about twice what httpx uses: the
-  cost is asyncio's TLS layer. It stays: a TLS layer of Stario's own would
+  An open HTTP/1.1 stream over TLS costs about five times what httpx
+  uses: the cost is the 256 KiB read buffer of asyncio's TLS layer (uvloop
+  does not have it). HTTP/2 carries 100 streams on one such connection. It stays: a TLS layer of Stario's own would
   add security surface that CPython maintains for us today (design,
   section 11).
 - **`stario.http.client.AppTransport(app)`:** a Stario app as the other

@@ -140,6 +140,11 @@ RSS of a fresh process with its `.pyc` files written. The design's section
 | Harness: one idle connection (MB) | 0.29-0.35 | 0.06-0.13 |
 | Harness: 100 open HTTP/1.1 streams (MB) | 35.9 | 12.2 |
 
+The TLS rows above are stage 5's. The second review (December 2026) took
+the lean TLS read buffer out again (design, section 8), so an idle TLS
+connection is back at about 324 KB (HTTP/1.1) and 349 KB (HTTP/2), and 100
+open HTTP/1.1 streams at 31.9 MB, on asyncio's own loop.
+
 Speed did not move beyond the noise: `bench.py --quick` with the two
 Stario lanes, three interleaved runs of each build, best of each, every
 line within -2% to +4% (first byte -15% to +4%); `benchmarks/server/inproc.py`,

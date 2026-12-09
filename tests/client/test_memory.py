@@ -14,11 +14,12 @@ within a few KB), K = 32, per item:
 | --- | ---: | ---: |
 | Idle HTTP/1.1 connection, cleartext | 1 KB | 2-4 KB |
 | Idle HTTP/2 connection, cleartext | 24 KB | 23-28 KB |
-| Idle HTTP/1.1 connection, TLS | 323 KB | 85-114 KB |
-| Idle HTTP/2 connection, TLS | 346 KB | 106-124 KB |
+| Idle HTTP/1.1 connection, TLS | 323 KB | 324 KB |
+| Idle HTTP/2 connection, TLS | 346 KB | 349 KB |
 | Open HTTP/2 stream | 1-4 KB | 2-3 KB |
 
-TLS was asyncio's zero-filled 256 KiB read buffer (see `dial.py`). The rest
+256 KiB of a TLS connection is the zero-filled read buffer of asyncio's TLS
+layer, which the client uses as it is (design, section 8). The rest
 of a TLS connection is OpenSSL's own state and buffers; of an HTTP/2
 connection, the nghttp2 session. A page is 16 KiB here, so a number below
 1 KB per item is inside the noise. The ceilings are these numbers with a
@@ -217,13 +218,13 @@ def _per_item(servers: dict[str, str], mode: str, rounds: int = 3) -> dict:
     return middle
 
 
-# Ceilings in KB: (GIL, free-threaded). An idle TLS connection with asyncio's
-# zero-filled buffer is over 300 KB, so the TLS ceilings guard that fix.
+# Ceilings in KB: (GIL, free-threaded). The TLS ceilings hold asyncio's
+# 256 KiB read buffer and guard what the client adds to it.
 CEILINGS = {
     "h1 cleartext": (24, 32),
     "h2 cleartext": (48, 56),
-    "h1 tls": (160, 190),
-    "h2 tls": (190, 220),
+    "h1 tls": (400, 430),
+    "h2 tls": (430, 460),
     "stream h2 tls": (16, 20),
 }
 

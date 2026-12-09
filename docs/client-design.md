@@ -778,34 +778,40 @@ and only catch a whole server or client being loaded:
    `idna` codec that asyncio's first host lookup would import (50 KB).
 3. **A connection and a stream have a measured cost** (RSS per item, 16 KiB
    pages; `tests/client/test_memory.py`): an idle HTTP/1.1 connection 2 to
-   4 KB in cleartext and 85 to 114 KB over TLS (323 KB before); an idle
-   HTTP/2 connection 23 to 28 KB in cleartext and 106 to 124 KB over TLS
-   (346 KB before); an open HTTP/2 stream 2 to 4 KB. A compressed stream
+   8 KB in cleartext and about 324 KB over TLS on asyncio's loop (256 KiB
+   of it is asyncio's read buffer, see below); an idle HTTP/2 connection
+   23 to 30 KB in cleartext and about 349 KB over TLS; an open HTTP/2
+   stream 2 to 5 KB. A compressed stream
    also holds its decoder: a zstd decoder is about 100 KB. With N worker
    loops an origin can hold N connections, so these numbers are multiplied
    by the loops that call out.
 
-### Where an idle connection's memory went
+### Where an idle connection's memory goes
 
-80% of an idle TLS connection was asyncio's TLS layer: `SSLProtocol` reads
+80% of an idle TLS connection is asyncio's TLS layer: `SSLProtocol` reads
 the socket into `bytearray(256 * 1024)`, which writes zeros over all of
-it, so every connection kept 256 KiB resident from its first moment. The
-client now runs the steps of `BaseEventLoop.start_tls` with a subclass
-whose buffer of the same size is never zero-filled
-(`untouched_bytearray`): reads keep their sizes and their calls, and only
-the pages a read writes become resident. uvloop has its own TLS layer,
-whose buffer is allocated without being written, and keeps its own
-`start_tls`. What is left of a TLS connection is OpenSSL's state and
-buffers (the `ssl` module does not let them be released when idle); of an
-HTTP/2 connection, the nghttp2 session (about 20 KB). The llhttp parser,
-the client protocol and the pool entry are a few KB.
+it, so every connection keeps 256 KiB resident from its first moment, on
+asyncio's own loops. uvloop has its own TLS layer, whose buffer is
+allocated without being written.
 
-In the harness (`bench.py --quick`, TLS) one idle connection went from
-0.30 MB to 0.06 to 0.13 MB, and 100 open HTTP/1.1 streams (100 TLS
-connections) from 35.9 MB to 12.2 MB. Speed did not change beyond the
-noise, on the client and on the server (`benchmarks/server/inproc.py`).
+Stage 5 replaced that buffer with one that was never zero-filled, through
+a subclass of `SSLProtocol` and a copy of the steps of
+`BaseEventLoop.start_tls`. The second review (December 2026) took it out
+again: it depended on private attributes of asyncio's TLS layer behind a
+version gate, it handed uninitialised memory to Python, uvloop never ran
+it, and decision 6 says CPython's TLS layer is used as it is. The client
+calls `loop.start_tls` and nothing else.
 
-A Stario server that terminates TLS itself still keeps 256 KiB per
+What is left of a TLS connection besides that buffer is OpenSSL's state
+and buffers (the `ssl` module does not let them be released when idle);
+of an HTTP/2 connection, the nghttp2 session (about 20 KB). The llhttp
+parser, the client protocol and the pool entry are a few KB.
+
+In the harness (`bench.py --quick`, TLS, asyncio's loop) one idle
+connection is 0.32 MB and 100 open HTTP/1.1 streams (100 TLS connections)
+are 31.9 MB. HTTP/2 carries 100 streams on one connection for 0.8 MB.
+
+A Stario server that terminates TLS itself keeps the same 256 KiB per
 connection: its connections use asyncio's `SSLProtocol` too. Apps behind a
 proxy that terminates TLS (Caddy under Yard) do not pay it.
 
@@ -853,8 +859,9 @@ rounds of 3 seconds, on the same M1 (load 2). The table is in
   second now: 2.16 M over HTTP/1.1 and 1.93 M over HTTP/2, against 1.01 M
   and 655 k for `httpx` and 411 k for `aiohttp`.
 - **Memory: met for import, not for the three other lines.** An open
-  HTTP/1.1 stream is a TLS connection, and Stario's costs about twice what
-  `httpx`'s does (127 KB against 58). The cause is asyncio's TLS layer,
+  HTTP/1.1 stream is a TLS connection, and Stario's cost about twice what
+  `httpx`'s does at stage 6 (127 KB against 58; 319 KB since the second
+  review took the lean read buffer out, see section 8). The cause is asyncio's TLS layer,
   not the client's own objects. Measured per connection on plain asyncio
   (64 connections, RSS): asyncio's `SSLProtocol` as stage 5 left it 90 KB;
   the `ssl.SSLObject` and `MemoryBIO` stream that `httpx` runs on (anyio)
@@ -960,8 +967,8 @@ new, so it has nothing to keep.
    `except RuntimeError` still catches them. The lazy imports and
    `stario.json` reading the GIL state change nothing an app sees.
 6. **No TLS layer of the client's own.** asyncio's TLS stays. An open
-   HTTP/1.1 stream over TLS costs 127 KB against 58 KB for `httpx`
-   (section 9), and that gap is accepted: a TLS layer of our own on
+   HTTP/1.1 stream over TLS costs 319 KB on asyncio's loop against 58 KB
+   for `httpx` (section 8), and that gap is accepted: a TLS layer of our own on
    `ssl.SSLObject` adds security surface that CPython maintains for us
    today. Revisit it only if a real app needs many parallel HTTP/1.1 TLS
    streams.
