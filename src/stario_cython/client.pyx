@@ -53,14 +53,12 @@ from stario_cython.llhttp cimport (
     llhttp_get_http_minor,
     llhttp_get_status_code,
     llhttp_init,
-    llhttp_resume,
     llhttp_settings_t,
     llhttp_should_keep_alive,
     llhttp_t,
     stario_parser_del,
     stario_parser_get_data,
     stario_parser_new,
-    stario_parser_content_length,
     stario_parser_set_data,
     stario_settings_new,
 )
@@ -87,17 +85,12 @@ cdef enum:
     MAX_NAME = 253
     # Interim (1xx) responses before the final one.
     MAX_INTERIM = 10
-    # A chunk-size line with its extensions.
+    # The extensions of one chunk-size line.
     MAX_CHUNK_LINE = 16 * 1024
     # CR and LF bytes skipped before a status line (RFC 9112 section 2.2).
     MAX_LEADING_LINE_ENDS = 32
     # Status line bytes besides the reason phrase ("HTTP/1.1 200 " and CRLF).
     STATUS_LINE = 15
-    # Why the parser paused: a chunk-size line starts, or one ended, or
-    # the response ended.
-    LINE_STARTS = 1
-    LINE_ENDS = 2
-    MESSAGE_ENDS = 3
 
 DEFAULT_MAX_HEADER_BYTES = 64 * 1024
 
@@ -501,7 +494,6 @@ cdef void _bind_settings() except *:
     settings.on_message_begin = _cb_message_begin
     settings.on_status = _cb_status
     settings.on_chunk_header = _cb_chunk_header
-    settings.on_chunk_complete = _cb_chunk_complete
     settings.on_chunk_extension_name = _cb_chunk_extension
     settings.on_chunk_extension_value = _cb_chunk_extension
     settings.on_header_field = _cb_header_field
@@ -523,10 +515,6 @@ cdef int _cb_status(llhttp_t* parser, const char* at, size_t n) noexcept:
 
 cdef int _cb_chunk_header(llhttp_t* parser) noexcept:
     return (<ClientProtocol>stario_parser_get_data(parser))._on_chunk_header()
-
-
-cdef int _cb_chunk_complete(llhttp_t* parser) noexcept:
-    return (<ClientProtocol>stario_parser_get_data(parser))._on_chunk_complete()
 
 
 cdef int _cb_chunk_extension(llhttp_t* parser, const char* at, size_t n) noexcept:
@@ -752,20 +740,15 @@ cdef class ClientProtocol(Ticked):
     cdef Py_ssize_t _max_header_bytes
     cdef Py_ssize_t _header_bytes
     cdef int _interims
-    # Chunk-size lines: bytes fed so far, where the open line started (a
-    # pause at the end of the head or of a chunk marks it), and the
-    # extension bytes of the current line.
+    # Bytes of the current response fed so far, and the extension bytes
+    # of the chunk-size line being read.
     cdef Py_ssize_t _fed
-    cdef Py_ssize_t _line_start
-    cdef bint _line_open
-    cdef bint _last_chunk
     cdef Py_ssize_t _line_ext
     cdef bytearray _field
     cdef bytearray _value
     cdef bint _in_value
     cdef list _pairs
     cdef list _te
-    cdef int _pause_kind
     cdef object _chunks
     cdef object _waiter
     cdef bint _reading_paused
@@ -888,16 +871,12 @@ cdef class ClientProtocol(Ticked):
         self._interims = 0
         self._fed = 0
         self._lead = 0
-        self._line_start = 0
-        self._line_open = False
-        self._last_chunk = False
         self._line_ext = 0
         self._in_value = False
         del self._field[:]
         del self._value[:]
         self._pairs = []
         self._te = []
-        self._pause_kind = 0
         self._chunks.clear()
 
     # -- asyncio protocol ---------------------------------------------------
@@ -947,37 +926,16 @@ cdef class ClientProtocol(Ticked):
                 return
             if offset == n:
                 return  # nothing of the response yet
-        while True:
-            err = llhttp_execute(self._parser, base + offset, <size_t>(n - offset))
-            if err != HPE_PAUSED:
-                break
-            # Paused where a chunk-size line starts or ends: exact offsets,
-            # so the outcome never depends on how the bytes were split.
-            offset = <Py_ssize_t>(llhttp_get_error_pos(self._parser) - base)
-            if self._pause_kind == MESSAGE_ENDS:
-                # The response ended at `offset`. Any byte after it is a byte
-                # nobody asked for, in this piece as in a later one (llhttp
-                # itself would skip a CR or LF here without a word).
-                if offset < n:
-                    self._stray = True
-                err = HPE_OK
-                break
-            llhttp_resume(self._parser)
-            if self._pause_kind == LINE_STARTS:
-                self._line_start = self._fed + offset
-            elif self._fed + offset - self._line_start > MAX_CHUNK_LINE:
-                self._fed += n
-                self.failure = self._chunk_line_failure()
-                self._fail()
-                return
-            if offset >= n:
-                err = HPE_OK
-                break
+        err = llhttp_execute(self._parser, base + offset, <size_t>(n - offset))
         self._fed += n
+        if err == HPE_PAUSED:
+            # The response ended (the only pause). Any byte after it is a
+            # byte nobody asked for, in this piece as in a later one (llhttp
+            # itself would skip a CR or LF here without a word).
+            if llhttp_get_error_pos(self._parser) < base + n:
+                self._stray = True
+            return
         if err == HPE_OK:
-            if self._line_open and self._fed - self._line_start > MAX_CHUNK_LINE:
-                self.failure = self._chunk_line_failure()
-                self._fail()
             return
         if self._state == ST_DONE:
             # Stopped by bytes after the end of the message (``_stray``).
@@ -990,7 +948,7 @@ cdef class ClientProtocol(Ticked):
         self._fail()
 
     cdef object _chunk_line_failure(self):
-        return f"A chunk-size line (with its extensions) is longer than {MAX_CHUNK_LINE} bytes"
+        return f"The extensions of a chunk-size line are longer than {MAX_CHUNK_LINE} bytes"
 
     def eof_received(self):
         self._end_of_input()
@@ -1085,21 +1043,13 @@ cdef class ClientProtocol(Ticked):
         return -1 if self._over_limit(n) else 0
 
     cdef int _on_chunk_header(self) noexcept:
-        # The chunk size is in content_length here; 0 is the last chunk.
-        self._last_chunk = stario_parser_content_length(self._parser) == 0
-        self._line_open = False
-        self._line_ext = 0
-        self._pause_kind = LINE_ENDS  # measure the line where it ended
-        return HPE_PAUSED
-
-    cdef int _on_chunk_complete(self) noexcept:
-        if self._last_chunk:
-            return 0  # the message ends here; no line follows
-        self._line_open = True
-        self._pause_kind = LINE_STARTS
-        return HPE_PAUSED
+        self._line_ext = 0  # the line ended; the next one counts afresh
+        return 0
 
     cdef int _on_chunk_extension(self, size_t n) noexcept:
+        # The size itself needs no bound: llhttp refuses one that overflows,
+        # and leading zeros hold no memory (as a body, they end with the
+        # exchange deadline).
         self._line_ext += <Py_ssize_t>n
         if self._line_ext > MAX_CHUNK_LINE:
             self.failure = self._chunk_line_failure()
@@ -1192,11 +1142,6 @@ cdef class ClientProtocol(Ticked):
         self._wake()
         if self._head_request:
             return 1  # no body, whatever the headers say
-        if chunked and status != 204 and status != 304:
-            # The first chunk-size line starts here: pause to note where.
-            self._line_open = True
-            self._pause_kind = LINE_STARTS
-            return HPE_PAUSED
         return 0
 
     cdef int _on_body(self, const char* at, size_t n) noexcept:
@@ -1214,11 +1159,9 @@ cdef class ClientProtocol(Ticked):
             self._interim = False
             return 0
         self._keep_alive = llhttp_should_keep_alive(self._parser) != 0
-        self._line_open = False
         self._state = ST_DONE
         self._wake()
         # Stop here, so the bytes after the response are seen, not parsed.
-        self._pause_kind = MESSAGE_ENDS
         return HPE_PAUSED
 
     cdef void _pause_reading(self):
@@ -1564,15 +1507,9 @@ cdef int _h2_begin_headers(
 ) noexcept:
     cdef H2Stream stream
     try:
-        if frame.hd.type == NGHTTP2_PUSH_PROMISE:
-            # Push is off (SETTINGS_ENABLE_PUSH 0). Before the server has
-            # our SETTINGS it may still push: the promised stream is reset.
-            nghttp2_submit_rst_stream(
-                session, NGHTTP2_FLAG_NONE, frame.push_promise.promised_stream_id,
-                NGHTTP2_CANCEL,
-            )
-            (<H2Connection>user_data).pushes_refused += 1
-            return 0
+        # Push is off (SETTINGS_ENABLE_PUSH 0): nghttp2 itself resets a
+        # stream promised before the server had our SETTINGS, and fails the
+        # connection for one promised after.
         if frame.hd.type == NGHTTP2_HEADERS:
             stream = _stream_of(session, frame.hd.stream_id)
             if stream is not None:
@@ -2108,7 +2045,6 @@ cdef class H2Connection(Ticked):
     cdef readonly Py_ssize_t buffered
     cdef readonly Py_ssize_t streams_opened
     cdef readonly Py_ssize_t pings_sent
-    cdef public Py_ssize_t pushes_refused
     cdef public object on_lost
     cdef public object on_change
     cdef public object pool_key

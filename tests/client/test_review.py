@@ -420,14 +420,23 @@ async def test_ten_interim_responses_are_fine() -> None:
 
 @pytest.mark.parametrize(
     "line",
-    [b"5;" + b"e" * 20_000, b"0" * 20_000 + b"5", b"5;a=" + b"v" * 20_000],
+    [b"5;" + b"e" * 20_000, b"5;a=" + b"v" * 20_000],
 )
-async def test_a_long_chunk_size_line_fails(line: bytes) -> None:
+async def test_long_chunk_extensions_fail(line: bytes) -> None:
     head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
     pieces = [head] + [line[i : i + 1000] for i in range(0, len(line), 1000)]
     protocol = parse(*pieces)
     assert protocol.failure is not None
     assert "chunk" in protocol.failure
+
+
+async def test_leading_zeros_of_a_chunk_size_hold_no_memory() -> None:
+    """Zeros before a chunk size are read and dropped: they cost the server
+    bytes, as a body does, and the client nothing. The deadline ends them."""
+    head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+    protocol = parse(head, b"0" * 200_000, b"5\r\nhello\r\n0\r\n\r\n")
+    assert protocol.failure is None and protocol.done
+    assert protocol.buffered == 5
 
 
 async def test_ordinary_chunk_extensions_pass() -> None:

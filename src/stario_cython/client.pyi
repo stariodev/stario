@@ -145,7 +145,6 @@ class H2Connection(asyncio.Protocol):
     buffered: int
     streams_opened: int
     pings_sent: int
-    pushes_refused: int
     on_lost: Any
     on_change: Any
     pool_key: Any
