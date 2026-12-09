@@ -221,3 +221,42 @@ def test_a_refused_url_is_shown_without_its_secrets(url: str) -> None:
     with pytest.raises(ValueError) as caught:
         absolute_url(url)
     assert "hunter2" not in str(caught.value) and "SECRET" not in str(caught.value)
+
+
+# -- a request that cannot be sent ------------------------------------------
+
+
+def _bad_requests(base: str) -> list:
+    from stario.http.client import Request
+
+    crlf = Request("GET", base + "/")
+    crlf.headers.unsafe_add(b"x-a", b"line\nbreak")
+    length = Request("GET", base + "/")
+    length.headers.unsafe_add(b"content-length", b"3")
+    return [crlf, length, Request("GE T", base + "/")]
+
+
+async def test_a_request_that_cannot_be_sent_takes_no_connection() -> None:
+    from stario import App, Context, Route, Writer
+    from stario.http.client import Client, Transport
+    from tests.client.net import serve_app
+
+    app = App()
+
+    async def hello(c: Context, w: Writer) -> None:
+        w.text("hello")
+
+    app.add(Route("GET /"), hello)
+    transport = Transport()
+    async with serve_app(app) as served, Client(transport=transport) as api:
+        for request in _bad_requests(served.base):
+            with pytest.raises(ValueError):
+                await api.send(request)
+        assert transport.stats()[1] == 0  # nothing was dialled
+        assert (await api.get(served.base + "/")).text == "hello"
+        assert transport.stats()[1:] == (1, 1)
+        for request in _bad_requests(served.base):
+            with pytest.raises(ValueError):
+                await api.send(request)
+        assert transport.stats()[1:] == (1, 1)  # the pooled connection stayed
+        await transport.aclose()

@@ -477,6 +477,48 @@ cdef bint _all_in(const uint8_t* table, bytes data, bint allow_empty) noexcept:
     return True
 
 
+cdef int _check_fields(bytes method, Headers headers) except -1:
+    """The method and every header field as either protocol may send them.
+
+    One check for HTTP/1.1 and HTTP/2, so the two never differ; the
+    transport also runs it before it takes a connection.
+    """
+    cdef Py_ssize_t i
+    cdef bytes wire
+    cdef bytes line
+    cdef bytes name
+    if not _all_in(_TOKEN, method, False):
+        raise ValueError(f"Invalid request method {method!r}: use a token such as GET.")
+    for i in range(headers._n):
+        wire = <bytes>headers._names[i]
+        line = <bytes>headers._values[i]
+        # Stored as b"name: " and b"value\r\n".
+        name = wire[:PyBytes_GET_SIZE(wire) - 2]
+        if not _all_in(_TOKEN, name, False):
+            raise ValueError(f"Invalid header name {name!r}.")
+        if not _all_in(_VALUE, line[:PyBytes_GET_SIZE(line) - 2], True):
+            raise ValueError(
+                f"Invalid value for header {name.decode('latin-1')!r}: "
+                "CR, LF, NUL and other control characters are not allowed."
+            )
+        name = name.lower()
+        if name == b"host" or name == b"content-length" or name == b"transfer-encoding":
+            raise ValueError(
+                f"Do not set {name.decode('latin-1')!r} yourself: the client writes it "
+                "from the URL and the body."
+            )
+    return 0
+
+
+def check_request(bytes method not None, Headers headers not None):
+    """Raise ``ValueError`` for a method or header field that cannot be sent.
+
+    ``send_request`` and ``submit`` run the same check; a transport calls
+    this first, so a request that cannot go out never takes a connection.
+    """
+    _check_fields(method, headers)
+
+
 cdef void _bind_settings() except *:
     """The llhttp settings for response mode, built once, at import.
 
@@ -1215,8 +1257,7 @@ cdef class ClientProtocol(Ticked):
             )
         if body is not None and chunked:
             raise ValueError("Pass a bytes body or chunked=True, not both.")
-        if not _all_in(_TOKEN, method, False):
-            raise ValueError(f"Invalid request method {method!r}: use a token such as GET.")
+        _check_fields(method, headers)
         if not _all_in(_TARGET, target, False) or (
             not target.startswith(b"http://")
             if absolute
@@ -1242,20 +1283,7 @@ cdef class ClientProtocol(Ticked):
         for i in range(headers._n):
             wire = <bytes>headers._names[i]
             line = <bytes>headers._values[i]
-            # Stored as b"name: " and b"value\r\n".
-            name = wire[:PyBytes_GET_SIZE(wire) - 2]
-            if not _all_in(_TOKEN, name, False):
-                raise ValueError(f"Invalid header name {name!r}.")
-            if not _all_in(_VALUE, line[:PyBytes_GET_SIZE(line) - 2], True):
-                raise ValueError(
-                    f"Invalid value for header {name.decode('latin-1')!r}: "
-                    "CR, LF, NUL and other control characters are not allowed."
-                )
-            if name == b"host" or name == b"content-length" or name == b"transfer-encoding":
-                raise ValueError(
-                    f"Do not set {name.decode('latin-1')!r} yourself: the client writes it "
-                    "from the URL and the body."
-                )
+            # Stored as b"name: " and b"value\r\n" (checked above).
             out += wire
             out += line
         if chunked:
@@ -2403,8 +2431,7 @@ cdef class H2Connection(Ticked):
             )
         if body is not None and streaming:
             raise ValueError("Pass a bytes body or streaming=True, not both.")
-        if not _all_in(_TOKEN, method, False):
-            raise ValueError(f"Invalid request method {method!r}: use a token such as GET.")
+        _check_fields(method, headers)
         if not _all_in(_TARGET, path, False) or (path[0] != 0x2F and path != b"*"):
             raise ValueError(
                 f"Invalid request target {path!r}: it must start with '/' and hold no "
@@ -2427,18 +2454,6 @@ cdef class H2Connection(Ticked):
             line = <bytes>headers._values[i]
             name = wire[:PyBytes_GET_SIZE(wire) - 2].lower()
             value = line[:PyBytes_GET_SIZE(line) - 2]
-            if not _all_in(_TOKEN, name, False):
-                raise ValueError(f"Invalid header name {name!r}.")
-            if not _all_in(_VALUE, value, True):
-                raise ValueError(
-                    f"Invalid value for header {name.decode('latin-1')!r}: "
-                    "CR, LF, NUL and other control characters are not allowed."
-                )
-            if name == b"host" or name == b"content-length" or name == b"transfer-encoding":
-                raise ValueError(
-                    f"Do not set {name.decode('latin-1')!r} yourself: the client writes it "
-                    "from the URL and the body."
-                )
             if _h2_dropped(name, value):
                 continue
             # Leading and trailing spaces are not allowed in an HTTP/2 value.

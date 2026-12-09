@@ -52,6 +52,7 @@ from stario_cython.client import (
     H2Connection,
     H2Stream,
     Shared,
+    check_request,
     freeze,
     freeze_code,
     split_plain,
@@ -493,6 +494,9 @@ class Transport(metaclass=Shared):
         plain = split_plain(request.url)  # the common case, read in C
         if plain is None:
             _refuse_unencoded(request.url)
+        # Before a connection is taken: a request that cannot go on the
+        # wire must not cost one (or a dial).
+        check_request(request.method.encode("latin-1"), request.headers)
         state = self._state()
         key: Key = (
             (plain[0], plain[1], plain[2]) if plain is not None else self._key(request)
