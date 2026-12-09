@@ -12,7 +12,7 @@ from typing import Any
 # this file: skip it here, and let the warning land on the caller.
 _SKIP = (os.path.dirname(os.path.abspath(__file__)) + os.sep,)
 
-__all__ = ["xxh64"]
+__all__ = ["xxh64"]  # noqa: F822 (served by __getattr__ below)
 
 
 def __getattr__(name: str) -> Any:
