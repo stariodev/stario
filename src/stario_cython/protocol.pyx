@@ -1079,7 +1079,6 @@ cdef class CHttpProtocol(HttpConnection):
     cdef object held_data
     cdef Py_ssize_t held_offset
     cdef bint pump_scheduled
-    cdef AppState _app_state
     cdef object _in_buf
     cdef object _in_view
     cdef public int parse_mode
@@ -2229,6 +2228,8 @@ cdef class CHttpProtocol(HttpConnection):
         # answer, then close.
         if (flags & F_TRANSFER_ENCODING) and http_minor == 0:
             exchange._keep_alive = False
+        # RFC 9112 C.2.2: an HTTP/1.0 keep-alive needs the answer to say so.
+        exchange._h10_keep_alive = http_minor == 0 and exchange._keep_alive
 
         if self.h1_headers_too_large:
             # Keep-alive only when there is no body to drain. A huge POST

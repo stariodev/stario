@@ -554,6 +554,17 @@ cdef inline bint _may_have_body(int status) noexcept:
     return not (100 <= status < 200)
 
 
+cdef inline bint _app_shutting_down(HttpConnection conn, object app) noexcept:
+    """The app is draining: an HTTP/1 response closes its connection."""
+    cdef AppState state = conn._app_state if conn is not None else None
+    if state is not None:
+        return stario_flag_get(&state._shutting_down) != 0
+    try:
+        return bool(getattr(app, "shutting_down", False))
+    except Exception:
+        return False
+
+
 cdef inline int _require_final_status(int status) except -1:
     # RFC 9110 §15: final responses are 200-599 (1xx is interim, >599 invalid).
     if status < 200 or status > 599:
@@ -1029,6 +1040,7 @@ cdef class RequestExchange:
         self.in_pool = False
         self._body_active = False
         self._discard_body = False
+        self._discard_limit = 0
         self._read_max_size = -1
         self._stream_max_chunk = DEFAULT_STREAM_CHUNK
 
@@ -1753,6 +1765,42 @@ cdef class RequestExchange:
         self.handler_started = True
         self.reset_response(self._req_encoding)
 
+    cdef void _h1_connection_field(self, Headers headers, bint known_length):
+        """Set the ``Connection`` field of this HTTP/1 response head.
+
+        The callers check the cheap conditions first; this runs only for
+        an unfinished request body, an HTTP/1.0 keep-alive request, or a
+        draining app. ``c_set`` replaces any earlier value, so the head
+        never carries two ``Connection`` fields.
+
+        - The app is draining: close (as Go's ``doKeepAlives``).
+        - More than SMALL_BODY of a declared body is still unsent, or a
+          chunked body is unfinished and unread: close instead of reading
+          it (RFC 9112 9.6; Go's ``maxPostHandlerReadBytes``).
+        - HTTP/1.0 asked for keep-alive and the response has a known
+          length: say ``keep-alive``, or the client closes after each
+          response (RFC 9112 C.2.2). A handler's own field is kept.
+        """
+        cdef bint close = False
+        if _app_shutting_down(self._connection, self.app):
+            close = True
+        elif self._keep_alive and self._body_active and not self._body_complete:
+            if self._expected_size >= 0:
+                close = self._expected_size - self._total_read > SMALL_BODY
+            else:
+                close = self._consumed_as == CONSUMED_NONE
+        if close:
+            self._keep_alive = False
+            headers.c_set(b"connection", b"close")
+            return
+        if (
+            self._h10_keep_alive
+            and self._keep_alive
+            and known_length
+            and headers.c_get(b"connection") is None
+        ):
+            headers.c_set(b"connection", b"keep-alive")
+
     cdef void _clear_request_binding(self) noexcept:
         self._req = None
         self._method = None
@@ -1762,6 +1810,7 @@ cdef class RequestExchange:
         # Default until headers-complete. Recycle is not "this request
         # stays open" — callers that still need the value snapshot first.
         self._keep_alive = True
+        self._h10_keep_alive = False
         self._path_flags = 0
         self._protocol_status = 0
         self._protocol_body = None
@@ -1946,6 +1995,8 @@ cdef class RequestExchange:
             self._connection.h2_handler_ended(self)
         if self._body_active and not self._body_complete:
             self._discard_body = True
+            # Drain at most SMALL_BODY more (Go's maxPostHandlerReadBytes).
+            self._discard_limit = self._total_read + SMALL_BODY
             self._cached = None
             self._clear_body_storage()
             self._cancel_stall_timer()
@@ -2379,6 +2430,13 @@ cdef class RequestExchange:
         if self._http2:
             self._h2_respond(body, content_type, status, nbytes)
             return
+        if (
+            self._h10_keep_alive
+            or (self._body_active and not self._body_complete)
+            or _app_shutting_down(self._connection, self.app)
+        ):
+            # Off the fast path below: the head needs a Connection field.
+            self._h1_connection_field(h, True)
 
         # Empty headers + no compression: interned fragments via writev.
         # uvloop may hold the last write; interned status/date/CL pieces are stable.
@@ -2661,6 +2719,12 @@ cdef class RequestExchange:
                 self._finish_head()
             return self
 
+        if (
+            self._h10_keep_alive
+            or (self._body_active and not self._body_complete)
+            or _app_shutting_down(self._connection, self.app)
+        ):
+            self._h1_connection_field(headers, not self._close_delimited)
         self._buf_bytes(_status_line(status_code))
         self._buf_bytes(self._connection.date_line())
         if self._out_buf is None:
@@ -3203,13 +3267,11 @@ cdef class RequestExchange:
             self._connection.set_body_paused(self, True)
 
     cdef inline Py_ssize_t _feed_limit(self) noexcept:
-        # A body nobody will read (handler done) drains up to the default.
         # A read sets its own limit. Before a read, the pause above bounds
         # the buffer, so only the C int caps it: a later read may accept
         # more than the default. After the response, an unread body keeps
-        # the default as its cap.
-        if self._discard_body:
-            return self._max_size
+        # the default as its cap. A discarded body (handler done) has its
+        # own cap in ``c_feed``.
         if self._read_max_size >= 0:
             return self._read_max_size
         if self._completed:
@@ -3222,19 +3284,22 @@ cdef class RequestExchange:
         if not self._body_active:
             self.reset_body(False, -1)
         new_total = self._total_read + <Py_ssize_t>length
-        # Discard leftover DATA on HTTP/2, or a small declared HTTP/1 body
-        # the handler did not read, without closing the socket. Any other
-        # HTTP/1 body is drained up to the default limit, then closes.
+        # The handler is done: drop the rest of the body. HTTP/2 DATA costs
+        # nothing to drop (flow control bounds it). An HTTP/1 body drains
+        # at most SMALL_BODY past the handler's end (Go's
+        # maxPostHandlerReadBytes), then the connection closes lingering.
+        # A head that saw more than that unsent already said close.
         if self._discard_body:
-            if (
-                self._http2
-                or (
-                    self._expected_size >= 0
-                    and self._expected_size <= SMALL_BODY
-                )
-            ):
-                self._total_read = new_total
+            if not self._http2 and new_total > self._discard_limit:
+                self._abort_reason = ABORT_TOO_LARGE
+                self._cancel_stall_timer()
+                self._clear_body_storage()
+                self._connection.set_body_paused(self, False)
+                self._wake()
+                self._connection.close_lingering()
                 return 0
+            self._total_read = new_total
+            return 0
 
         if new_total > self._feed_limit():
             self._abort_reason = ABORT_TOO_LARGE
@@ -3242,12 +3307,6 @@ cdef class RequestExchange:
             self._clear_body_storage()
             self._connection.set_body_paused(self, False)
             self._wake()
-            if not self._http2 and self._discard_body:
-                self._connection.close_lingering()
-            return 0
-
-        if self._discard_body:
-            self._total_read = new_total
             return 0
 
         used = self._body_used + <Py_ssize_t>length

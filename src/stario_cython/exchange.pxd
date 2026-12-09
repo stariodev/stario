@@ -27,8 +27,9 @@ cdef enum:
     ABORT_DISCONNECTED = 2
     ABORT_TIMEOUT = 3
     # Bodies this size dispatch once complete (body() is already bytes).
-    # An unread declared body this small is drained on keep-alive
-    # instead of closing the connection.
+    # Also Go's maxPostHandlerReadBytes: an HTTP/1 response head says
+    # ``Connection: close`` when more than this of the body is still
+    # unsent, and the server drains at most this much after the handler.
     SMALL_BODY = 256 * 1024
     # The largest body a read can accept (the limits are C ints).
     # ``RequestPolicy.max_body_bytes`` is only the default for one read.
@@ -143,9 +144,14 @@ cdef Request make_request(
     object body,
 )
 
+cdef class AppState
+
 cdef class HttpConnection:
     """``cdef`` hooks implemented by ``CHttpProtocol``. Per-request flags live on RequestExchange."""
     cdef public int timeout_cleanup
+    # The app's shared flags (None for an app without one): an HTTP/1 head
+    # reads the shutdown flag here without a call through the vtable.
+    cdef AppState _app_state
     cdef void release_exchange(self, RequestExchange exchange)
     cdef void response_completed(self, RequestExchange exchange)
     cdef void close_lingering(self)
@@ -323,6 +329,9 @@ cdef class RequestExchange:
     # HTTP/1 keep-alive for this request. Set at headers-complete.
     # Recycle resets it; snapshot first if the connection still needs it.
     cdef bint _keep_alive
+    # An HTTP/1.0 request that asked for keep-alive: a response of known
+    # length says ``Connection: keep-alive`` (RFC 9112 C.2.2).
+    cdef bint _h10_keep_alive
     cdef int _path_flags
     # Protocol-level answer (keep-alive 413/431) sent in order at dispatch.
     cdef int _protocol_status
@@ -399,6 +408,9 @@ cdef class RequestExchange:
     cdef bint _expect_continue
     cdef bint _waiting
     cdef bint _discard_body
+    # ``_total_read`` past which a discarded HTTP/1 body closes the
+    # connection: SMALL_BODY more than had arrived when the handler ended.
+    cdef Py_ssize_t _discard_limit
     cdef object _body_buf
     cdef Py_ssize_t _body_used
     cdef Py_ssize_t _body_cap
@@ -418,6 +430,7 @@ cdef class RequestExchange:
     cdef object _h2_date_value(self)
     cdef void _h2_respond(self, object body, object content_type, int status, Py_ssize_t nbytes)
     cdef void start_response(self)
+    cdef void _h1_connection_field(self, Headers headers, bint known_length)
     cdef void _clear_request_binding(self) noexcept
     cdef const char* path_ptr(self, Py_ssize_t* n) noexcept
     cdef RequestHeaders _ensure_view(self)
