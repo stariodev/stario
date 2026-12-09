@@ -700,7 +700,7 @@ def test_compressed_bodies_through_thread_local_codec_pools() -> None:
                         f"{origin.base}/big?tag={tag}",
                         headers={"accept-encoding": coding},
                     )
-                    assert response.headers.get("content-encoding") == coding
+                    assert response.decoded_from == coding
                     assert response.text == (tag + " ") * 4000
 
             await together(*(one(t) for t in range(6)))
