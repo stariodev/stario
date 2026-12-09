@@ -26,7 +26,7 @@ from hypothesis import strategies as st
 
 from stario import App, Context, Route, Writer
 from stario.http.client import Client, ProtocolError
-from stario.http.client.client import absolute_url
+from stario.http.client._url import absolute_url
 from stario.http.client.cookies import (
     MAX_COOKIES,
     MAX_PER_DOMAIN,

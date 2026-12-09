@@ -13,6 +13,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit
 
+from stario.http.client._url import shown_url
 from stario.http.client.errors import ProtocolError, foreign_loop_error
 from stario.http.client.models import Request
 from stario.http.headers import Headers
@@ -33,15 +34,9 @@ def wire_target(url: str) -> tuple[bytes, bytes]:
         return target.encode("ascii"), parts.netloc.encode("ascii")
     except UnicodeEncodeError:
         raise ValueError(
-            f"The URL {_shown(url)!r} is not ASCII: build requests with the client, "
+            f"The URL {shown_url(url)!r} is not ASCII: build requests with the client, "
             "which percent-encodes the path and IDNA-encodes the host."
         ) from None
-
-
-def _shown(url: str) -> str:
-    from stario.http.client.client import shown_url
-
-    return shown_url(url)
 
 
 def start_request(

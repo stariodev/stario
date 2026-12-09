@@ -32,6 +32,7 @@ from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
+from stario.http.client._url import absolute_url, shown_url
 from stario.http.client.dial import BY_ALPN, H1_ONLY, PRIOR, Destination
 from stario.http.client.errors import (
     ClientError,
@@ -137,22 +138,9 @@ def _refuse_unencoded(url: str) -> None:
     if _CONTROL.search(url):
         # urlsplit would drop tabs and line breaks without a word.
         raise ValueError(
-            f"The URL {_shown(url)!r} holds a space or a control character; "
+            f"The URL {shown_url(url)!r} holds a space or a control character; "
             "percent-encode it."
         )
-
-
-def _wire_url(url: str) -> str:
-    """`url` with its host checked and IDNA-encoded, by the client's own rules."""
-    from stario.http.client.client import absolute_url
-
-    return absolute_url(url)
-
-
-def _shown(url: str) -> str:
-    from stario.http.client.client import shown_url
-
-    return shown_url(url)
 
 
 def _on_its_loop(state: LoopState) -> None:
@@ -503,7 +491,7 @@ class Transport(metaclass=Shared):
             # before a connection is taken (the request writer would refuse
             # it only then).
             raise ValueError(
-                f"The URL {_shown(request.url)!r} is not ASCII: build requests "
+                f"The URL {shown_url(request.url)!r} is not ASCII: build requests "
                 "with the client, which percent-encodes the path and "
                 "IDNA-encodes the host."
             )
@@ -528,16 +516,18 @@ class Transport(metaclass=Shared):
         scheme = parts.scheme
         host = parts.hostname or ""
         if scheme not in _DEFAULT_PORTS or not host:
-            raise ValueError(f"{_shown(request.url)!r} is not an absolute http(s) URL.")
+            raise ValueError(
+                f"{shown_url(request.url)!r} is not an absolute http(s) URL."
+            )
         if not _HOST.fullmatch(host) or "@" in parts.netloc:
             # Not a plain host (or credentials): the client's rules decide,
             # also for a Request built by hand and sent with `send()`.
-            request.url = _wire_url(request.url)
+            request.url = absolute_url(request.url)
             parts = urlsplit(request.url)
             host = parts.hostname or ""
             if not _HOST.fullmatch(host):
                 raise ValueError(
-                    f"Invalid host {host!r} in {_shown(request.url)!r}: use a DNS name, "
+                    f"Invalid host {host!r} in {shown_url(request.url)!r}: use a DNS name, "
                     "an IP address, or the xn-- form of an international name."
                 )
         try:
@@ -548,7 +538,7 @@ class Transport(metaclass=Shared):
             ) from None
         if port == 0:
             raise ValueError(
-                f"The URL {_shown(request.url)!r} names port 0; no server listens there."
+                f"The URL {shown_url(request.url)!r} names port 0; no server listens there."
             )
         return (scheme, host, port or _DEFAULT_PORTS[scheme])
 

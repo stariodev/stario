@@ -11,7 +11,7 @@ import tracemalloc
 
 import pytest
 
-from stario.http.client.client import absolute_url, build_url
+from stario.http.client._url import absolute_url, build_url
 from stario.http.client.cookies import CookieJar, apply_set_cookie
 from stario.http.client.h2 import H2Body
 from stario.http.client.proxy import ProxyRules

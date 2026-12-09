@@ -16,8 +16,9 @@ from uuid import UUID
 from stario._cookie_lines import morsels_from_lines
 from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
+from stario.http.client._url import absolute_url
 from stario.http.client.app import AppBody, AppTransport
-from stario.http.client.client import Client, absolute_url, merge_headers
+from stario.http.client.client import Client, merge_headers
 from stario.http.client.encode import expand_pairs
 from stario.http.client.errors import ClientError
 from stario.http.client.models import Request, Response

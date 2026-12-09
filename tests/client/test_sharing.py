@@ -41,7 +41,8 @@ from stario.http.client import (
     Transport,
 )
 from stario.http.client import transport as transport_module
-from stario.http.client.client import absolute_url, is_shared, urllib_absolute_url
+from stario.http.client._url import absolute_url, urllib_absolute_url
+from stario.http.client.client import is_shared
 from stario.http.client.h1 import wire_target
 from stario.http.compression import CompressionConfig
 from stario.http.config import ServerConfig

@@ -33,7 +33,7 @@ from hypothesis import strategies as st
 import stario.http.client.dial as dial_module
 from stario.exceptions import StarioError
 from stario.http.client import Client, ConnectError, Transport
-from stario.http.client.client import (
+from stario.http.client._url import (
     absolute_url,
     build_url,
     urllib_absolute_url,
