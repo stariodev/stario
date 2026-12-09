@@ -59,7 +59,13 @@ FIVE_NINE = {
 
 
 # Deprecated in 5.10, removed in 6.0: they import and work, and warn.
-DEPRECATED = {"stario.testing.request", "stario.testing.wire"}
+DEPRECATED = {
+    "stario.testing.cookies",
+    "stario.testing.encode",
+    "stario.testing.request",
+    "stario.testing.types",
+    "stario.testing.wire",
+}
 
 
 @pytest.mark.parametrize(("module", "names"), sorted(FIVE_NINE.items()))
@@ -82,7 +88,10 @@ def test_every_5_9_module_path_still_imports(module: str, names: list[str]) -> N
 def test_cookie_helpers_behave_as_in_5_9() -> None:
     """honorata and kran-fundament import these in their tests."""
     from stario.http.headers import Headers
-    from stario.testing.cookies import merge_cookie_jar, parse_set_cookie_headers
+
+    sys.modules.pop("stario.testing.cookies", None)
+    with pytest.deprecated_call():
+        from stario.testing.cookies import merge_cookie_jar, parse_set_cookie_headers
 
     assert parse_set_cookie_headers(["sid=abc; Path=/", "gone=; Max-Age=0"]) == {
         "sid": "abc"

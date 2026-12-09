@@ -1,7 +1,7 @@
-"""Build the request a test asked for: URL, headers, cookies, encoded body.
+"""The 5.9 request builder: URL, headers, cookies and encoded body of a call.
 
 The code behind `stario.testing.request`, which is deprecated and goes in
-6.0: `TestClient` now builds requests with `stario.Client` and does not use
+6.0. `TestClient` builds requests with `stario.Client` and does not use
 this module.
 """
 
@@ -11,9 +11,9 @@ from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 from stario.http.headers import Headers
-from stario.testing.cookies import serialize_cookie_header
-from stario.testing.encode import encode_request_body, expand_pairs
-from stario.testing.types import (
+from stario.testing._cookies import serialize_cookie_header
+from stario.testing._encode import encode_request_body, expand_pairs
+from stario.testing._types import (
     CookieMap,
     FileData,
     FormData,

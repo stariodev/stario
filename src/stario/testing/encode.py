@@ -1,19 +1,41 @@
-"""Request body encoding and response parsing for TestClient.
+"""Deprecated, removed in Stario 6.0: the 5.9 body encoding of `TestClient`.
 
-Kept from 5.9: body encoding now lives in the HTTP client (`stario.http.client`).
+Importing this module, and reading any name from it, warns with what to
+write instead. The code is in `stario.testing._encode` until 6.0.
 """
 
-import zlib
+from typing import TYPE_CHECKING
 
-from stario.http.client._encode import (
-    _encode_multipart,
-    _quote_disposition,
-    encode_request_body,
-    expand_pairs,
+from stario.testing import _shim
+
+if TYPE_CHECKING:
+    from stario.testing._encode import (
+        _encode_multipart,
+        _quote_disposition,
+        decode_content_encoding,
+        encode_request_body,
+        expand_pairs,
+        parse_response_cookies,
+    )
+
+_BODY = (
+    "stario.Client.build_request(method, url, json=..., data=..., files=...) "
+    "encodes the body of a call. Removed in 6.0."
 )
-from stario.http.headers import Headers
-from stario.testing.cookies import parse_set_cookie_headers
-from stario_cython.codecs import brotli_decompress, zstd_decompress
+
+REPLACEMENTS = {
+    "decode_content_encoding": (
+        "no replacement: the client decodes Content-Encoding by itself. Removed in 6.0."
+    ),
+    "encode_request_body": _BODY,
+    "expand_pairs": _BODY,
+    "parse_response_cookies": (
+        "read `response.cookies` of a TestResponse, a TestStreamResponse or a "
+        "stario.http.client.Response. Removed in 6.0."
+    ),
+    "_encode_multipart": "a private helper with no replacement. Removed in 6.0.",
+    "_quote_disposition": "a private helper with no replacement. Removed in 6.0.",
+}
 
 __all__ = [
     "_encode_multipart",
@@ -24,25 +46,4 @@ __all__ = [
     "parse_response_cookies",
 ]
 
-
-def decode_content_encoding(body: bytes, encoding: str | None) -> bytes:
-    # HEAD responses carry Content-Encoding with an empty body; nothing to decode.
-    if not encoding or not body:
-        return body
-    normalized = encoding.lower()
-    if normalized == "gzip":
-        return zlib.decompress(body, wbits=31)
-    if normalized == "deflate":
-        return zlib.decompress(body)
-    if normalized == "br":
-        return brotli_decompress(body)
-    if normalized == "zstd":
-        return zstd_decompress(body)
-    raise RuntimeError(
-        f"TestClient does not support Content-Encoding={encoding!r}; "
-        "use Accept-Encoding that yields identity."
-    )
-
-
-def parse_response_cookies(headers: Headers) -> dict[str, str]:
-    return parse_set_cookie_headers(headers.getlist("set-cookie"))
+_shim.install(globals(), "stario.testing._encode", REPLACEMENTS)

@@ -1,22 +1,36 @@
-"""Cookie wire helpers for TestClient (request `Cookie` and response `Set-Cookie`).
+"""Deprecated, removed in Stario 6.0: the 5.9 cookie helpers of `TestClient`.
 
-Kept from 5.9: the helpers now live in the HTTP client (`stario.http.client`).
+Importing this module, and reading any name from it, warns with what to
+write instead. The code is in `stario.testing._cookies` until 6.0.
 """
 
-from stario._cookie_lines import morsels_from_lines
-from stario.http.client._cookies import (
-    parse_set_cookie_headers,
-    serialize_cookie_header,
-)
-from stario.http.headers import Headers
+from typing import TYPE_CHECKING
+
+from stario.testing import _shim
+
+if TYPE_CHECKING:
+    from stario.testing._cookies import (
+        merge_cookie_jar,
+        parse_set_cookie_headers,
+        serialize_cookie_header,
+    )
+
+REPLACEMENTS = {
+    "merge_cookie_jar": (
+        "TestClient updates `client.cookies` from every response by itself, "
+        "and stario.Client(cookies=True) keeps a "
+        "stario.http.client.CookieJar in `client.cookies`. Removed in 6.0."
+    ),
+    "parse_set_cookie_headers": (
+        "read `response.cookies` of a TestResponse, a TestStreamResponse or a "
+        "stario.http.client.Response. Removed in 6.0."
+    ),
+    "serialize_cookie_header": (
+        "no replacement: the client writes the Cookie header from "
+        "`client.cookies` and the `cookies=` of a call. Removed in 6.0."
+    ),
+}
 
 __all__ = ["merge_cookie_jar", "parse_set_cookie_headers", "serialize_cookie_header"]
 
-
-def merge_cookie_jar(jar: dict[str, str], headers: Headers) -> None:
-    """Apply `Set-Cookie` response headers to a client cookie jar."""
-    for name, morsel in morsels_from_lines(headers.getlist("set-cookie")):
-        if morsel["max-age"] == "0" or morsel.value == "":
-            jar.pop(name, None)
-        else:
-            jar[name] = morsel.value
+_shim.install(globals(), "stario.testing._cookies", REPLACEMENTS)

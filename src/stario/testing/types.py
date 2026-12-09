@@ -1,16 +1,42 @@
-"""Shared type aliases for the test client (kept from 5.9; defined in the client)."""
+"""Deprecated, removed in Stario 6.0: the 5.9 type aliases of `TestClient`.
 
-from stario.http.client._encode import (
-    CookieMap,
-    FileData,
-    FileValue,
-    FormData,
-    FormValue,
-    HeaderMap,
-    QueryParamInput,
-    QueryScalar,
-    QueryValue,
+Importing this module, and reading any name from it, warns. The aliases
+have no public replacement: annotate with `Mapping[str, str]` and the like.
+The code is in `stario.testing._types` until 6.0.
+"""
+
+from typing import TYPE_CHECKING
+
+from stario.testing import _shim
+
+if TYPE_CHECKING:
+    from stario.testing._types import (
+        CookieMap,
+        FileData,
+        FileValue,
+        FormData,
+        FormValue,
+        HeaderMap,
+        QueryParamInput,
+        QueryScalar,
+        QueryValue,
+    )
+
+_NAMES = (
+    "CookieMap",
+    "FileData",
+    "FileValue",
+    "FormData",
+    "FormValue",
+    "HeaderMap",
+    "QueryParamInput",
+    "QueryScalar",
+    "QueryValue",
 )
+
+REPLACEMENTS = {
+    name: "a type alias with no public replacement. Removed in 6.0." for name in _NAMES
+}
 
 __all__ = [
     "CookieMap",
@@ -23,3 +49,5 @@ __all__ = [
     "QueryScalar",
     "QueryValue",
 ]
+
+_shim.install(globals(), "stario.testing._types", REPLACEMENTS)

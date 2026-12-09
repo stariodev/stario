@@ -78,6 +78,146 @@ def test_the_5_9_modules_warn_on_import_and_on_each_name(
     assert used[0].filename == __file__
 
 
+# -- stario.testing.cookies, .encode and .types ------------------------------------
+
+# (module, name, what its warning tells the caller to use instead)
+NAMED = [
+    ("cookies", "merge_cookie_jar", "client.cookies"),
+    ("cookies", "parse_set_cookie_headers", "response.cookies"),
+    ("cookies", "serialize_cookie_header", "no replacement"),
+    ("encode", "decode_content_encoding", "no replacement"),
+    ("encode", "encode_request_body", "build_request"),
+    ("encode", "expand_pairs", "build_request"),
+    ("encode", "parse_response_cookies", "response.cookies"),
+    ("encode", "_encode_multipart", "no replacement"),
+    ("encode", "_quote_disposition", "no replacement"),
+    *[
+        ("types", name, "no public replacement")
+        for name in (
+            "CookieMap",
+            "FileData",
+            "FileValue",
+            "FormData",
+            "FormValue",
+            "HeaderMap",
+            "QueryParamInput",
+            "QueryScalar",
+            "QueryValue",
+        )
+    ],
+]
+
+
+@pytest.mark.parametrize(("short", "name", "instead"), NAMED)
+def test_each_name_warns_at_the_callers_line_with_its_replacement(
+    short: str, name: str, instead: str
+) -> None:
+    module = f"stario.testing.{short}"
+    sys.modules.pop(module, None)
+    with pytest.warns(DeprecationWarning, match="Removed in 6.0") as imported:
+        loaded = importlib.import_module(module)
+    assert {w.filename for w in imported} == {__file__}
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing") as used:
+        getattr(loaded, name)
+    assert str(used[0].message).startswith(f"{module}.{name} is deprecated")
+    assert instead in str(used[0].message)
+    assert str(used[0].message).endswith("Removed in 6.0.")
+    assert {w.filename for w in used} == {__file__}
+
+
+def test_a_from_import_warns_at_the_import_line() -> None:
+    sys.modules.pop("stario.testing.cookies", None)
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing") as caught:
+        from stario.testing.cookies import parse_set_cookie_headers  # noqa: F401
+    assert len(caught) == 2  # the module, then the name
+    assert {w.filename for w in caught} == {__file__}
+
+
+def test_an_unknown_name_is_an_attribute_error() -> None:
+    sys.modules.pop("stario.testing.types", None)
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        loaded = importlib.import_module("stario.testing.types")
+    with pytest.raises(AttributeError, match="no attribute 'Nope'"):
+        loaded.Nope  # noqa: B018
+    assert "FormData" in dir(loaded)
+
+
+def test_the_cookie_helpers_keep_their_5_9_behaviour() -> None:
+    from stario.http.headers import Headers
+
+    sys.modules.pop("stario.testing.cookies", None)
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        cookies = importlib.import_module("stario.testing.cookies")
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        parse = cookies.parse_set_cookie_headers
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        serialize = cookies.serialize_cookie_header
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        merge = cookies.merge_cookie_jar
+    assert parse(["sid=abc; Path=/", "gone=; Max-Age=0"]) == {"sid": "abc"}
+    assert serialize({"x": "a;b", "y": "2"}) == 'x="a\\073b"; y=2'
+    jar = {"gone": "1", "old": "1"}
+    headers = Headers()
+    headers.add("set-cookie", "gone=; Max-Age=0")
+    headers.add("set-cookie", "new=2")
+    merge(jar, headers)
+    assert jar == {"old": "1", "new": "2"}
+
+
+def test_the_encode_and_types_names_keep_their_5_9_behaviour() -> None:
+    import zlib
+
+    from stario.http.headers import Headers
+
+    for short in ("encode", "types"):
+        sys.modules.pop(f"stario.testing.{short}", None)
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        encode = importlib.import_module("stario.testing.encode")
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        types = importlib.import_module("stario.testing.types")
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        decode = encode.decode_content_encoding
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        parse = encode.parse_response_cookies
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        pairs = encode.expand_pairs
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        body = encode.encode_request_body
+    with pytest.warns(DeprecationWarning, match=r"stario\.testing"):
+        form = types.FormData
+    assert form is not None
+    assert decode(zlib.compress(b"hi"), "deflate") == b"hi"
+    assert decode(b"", "gzip") == b""
+    headers = Headers()
+    headers.add("set-cookie", "a=1; Path=/")
+    assert parse(headers) == {"a": "1"}
+    assert callable(pairs)
+    assert callable(body)
+
+
+async def test_testclient_and_stario_do_not_warn_about_themselves() -> None:
+    code = (
+        "import warnings; warnings.simplefilter('error', DeprecationWarning)\n"
+        "import asyncio\n"
+        "from stario import App, Route\n"
+        "from stario.testing import TestClient\n"
+        "from stario.testing import _request, _encode, _cookies, _types\n"
+        "async def go():\n"
+        "    app = App()\n"
+        "    async def h(c, w): w.text('x')\n"
+        "    app.add(Route('GET /'), h)\n"
+        "    async with TestClient(app) as c:\n"
+        "        (await c.get('/', cookies={'a': 'b'})).raise_for_status()\n"
+        "asyncio.run(go())\n"
+    )
+    import subprocess
+
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+
+
 def test_the_warnings_name_the_replacement() -> None:
     sys.modules.pop("stario.testing.wire", None)
     sys.modules.pop("stario.testing.request", None)
@@ -117,7 +257,7 @@ async def test_normal_testclient_use_does_not_warn() -> None:
     app.add(Route("GET /events"), events)
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
-        for kept in ("cookies", "encode", "types", "models"):
+        for kept in ("models",):
             importlib.import_module(f"stario.testing.{kept}")
 
         async with TestClient(app) as client:

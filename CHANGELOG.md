@@ -366,6 +366,29 @@ does not warn.
   Use `TestClient`, or `Client(transport=AppTransport(app))` for an app in
   memory; `Client.build_request(...)` builds the request a call would
   send, and `stario.http.client.merge_headers` merges headers.
+- **`stario.testing.cookies`, `stario.testing.encode` and
+  `stario.testing.types`** (5.9 helpers that `TestClient` no longer uses;
+  the code is in private modules). Importing a module, and reading any
+  name from it, warns, and the warning of a name says what to write
+  instead. In 6.0 the three modules are gone: the import raises
+  `ModuleNotFoundError`. `TestClient` used the normal way does not warn.
+  - `cookies.parse_set_cookie_headers` and `encode.parse_response_cookies`:
+    read `response.cookies` (`TestResponse`, `TestStreamResponse` and
+    `stario.http.client.Response` have it).
+  - `cookies.merge_cookie_jar`: `TestClient` updates `client.cookies`
+    from every response; `Client(cookies=True)` keeps a `CookieJar`.
+  - `cookies.serialize_cookie_header`: no replacement; the client writes
+    the `Cookie` header from `client.cookies` and the `cookies=` of a call.
+  - `encode.encode_request_body` and `encode.expand_pairs`:
+    `Client.build_request(method, url, json=..., data=..., files=...)`
+    encodes the body of a call.
+  - `encode.decode_content_encoding`: no replacement; the client decodes
+    `Content-Encoding` by itself.
+  - `encode._encode_multipart` and `encode._quote_disposition`: private
+    helpers, no replacement.
+  - `types.CookieMap`, `FileData`, `FileValue`, `FormData`, `FormValue`,
+    `HeaderMap`, `QueryParamInput`, `QueryScalar` and `QueryValue`: no
+    public replacement; annotate with `Mapping[str, str]` and the like.
 
 ## 5.9.0 - 2026-11-24
 
