@@ -4241,6 +4241,7 @@ cdef class RequestHandle:
                 if (
                     ex is not None
                     and ex._client_gone
+                    and not ex._completed
                     and ex._connection.gone_expired(ex)
                 ):
                     raise ClientDisconnected()
