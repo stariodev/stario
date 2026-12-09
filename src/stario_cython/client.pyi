@@ -58,7 +58,6 @@ class ClientProtocol(asyncio.Protocol):
     pool_key: Any
     deadline: Deadline | None
     pooled: bool
-    unread: bool
     closed: bool
     status_code: int
     http_version: str | None

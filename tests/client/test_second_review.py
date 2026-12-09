@@ -77,7 +77,7 @@ async def test_tiny_data_frames_hold_no_more_than_their_window() -> None:
     finally:
         tracemalloc.stop()
     assert stream.buffered == 200_000
-    assert held < 3 * 200_000
+    assert held < 2 * 200_000
     out = b""
     while (chunk := stream.read()) is not None:
         out += chunk
@@ -166,7 +166,7 @@ async def test_one_byte_chunks_hold_no_more_than_their_bytes() -> None:
     finally:
         tracemalloc.stop()
     assert protocol.buffered == 100_000
-    assert held < 3 * 100_000
+    assert held < 2 * 100_000
     assert body_of(protocol) == b"a" * 100_000
 
 
@@ -428,3 +428,106 @@ async def test_bearer_takes_a_function_and_keeps_the_callers_header() -> None:
         assert (await api.get("/")).text == "Bearer two"
         mine = await api.get("/", headers={"authorization": "Basic x"})
         assert mine.text == "Basic x"
+
+
+# -- a flood of zeros in a chunk size -----------------------------------------
+
+
+async def test_a_flood_of_chunk_size_zeros_holds_no_memory() -> None:
+    protocol, _ = connect()
+    get(protocol)
+    protocol.data_received(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+    zeros = b"0" * 65536
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        for _ in range(160):  # 10 MiB of zeros, as the socket would hand them over
+            protocol.data_received(zeros)
+        held = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        tracemalloc.stop()
+    assert protocol.failure is None
+    assert protocol.buffered == 0
+    assert held < 16 * 1024
+
+
+def test_the_deadline_ends_a_flood_of_chunk_size_zeros() -> None:
+    """The server never stops; the loop still runs and `timeout` ends it.
+
+    On a real clock (`asyncio.run`): the suite's virtual clock moves only
+    while the loop is idle, and this loop never is.
+    """
+    import asyncio
+
+    from stario.http.client import Client
+    from tests.client.net import Raw, read_request, serve_raw
+
+    async def zeros(
+        raw: Raw, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await read_request(reader)
+        writer.write(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+        while True:
+            writer.write(b"0" * 65536)
+            await writer.drain()
+
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    async def main() -> float:
+        loop = asyncio.get_running_loop()
+        side = asyncio.ensure_future(ticker())
+        started = loop.time()
+        try:
+            async with serve_raw(zeros) as raw, Client(base_url=raw.base) as api:
+                with pytest.raises(TimeoutError):
+                    await api.get("/", timeout=1.0)
+        finally:
+            side.cancel()
+        return loop.time() - started
+
+    took = asyncio.run(main())
+    assert took < 5.0  # the deadline, at most one tick late
+    assert ticks >= 10  # the loop was not starved while the zeros came in
+
+
+async def test_a_handwritten_auth_middleware_as_the_docs_advise_does_not_leak() -> None:
+    from stario import App, Context, Route, Writer
+    from stario.http.client import Client, Request, Response, Send
+    from tests.client.net import serve_app
+
+    def api_key(key: str):
+        def wrap(send: Send) -> Send:
+            async def with_key(request: Request) -> Response:
+                if not request.left_origin:
+                    request.headers.set("authorization", f"Bearer {key}")
+                return await send(request)
+
+            return with_key
+
+        return wrap
+
+    b, seen = _two_origins()
+    async with serve_app(b) as served_b:
+        a = App()
+
+        async def away(c: Context, w: Writer) -> None:
+            w.redirect(served_b.base + "/landed", 302)
+
+        a.add(Route("GET /away"), away)
+        async with (
+            serve_app(a) as served_a,
+            Client(
+                base_url=served_a.base,
+                follow_redirects=True,
+                middleware=[api_key("SECRET")],
+            ) as api,
+        ):
+            response = await api.get("/away")
+    assert response.text == "b"
+    assert seen == [{"authorization": None, "x-api-key": None}]

@@ -261,6 +261,7 @@ class NetBody(H1Body):
             # The tick ended this response (its deadline passed while nobody
             # read): say so, not "the connection closed".
             raise timeout_error(self.deadline, ended=True)
+        self.deadline.unread_after = 0.0  # someone reads: the caller's to finish
         return await super().next_chunk(deadline, idle)
 
     def check_loop(self) -> None:
@@ -269,7 +270,7 @@ class NetBody(H1Body):
 
     def _done(self) -> None:
         self.ended = True
-        self.protocol.unread = False
+        self.deadline.unread_after = 0.0
         self.state.unwatch(self.deadline)
         self.protocol.deadline = None
 
@@ -629,7 +630,7 @@ class Transport(metaclass=Shared):
             deadline.on_expire = partial(state.expire, protocol, deadline)
             # Until someone reads the body, the response holds a pool slot:
             # the tick ends it after idle_connection_timeout.
-            protocol.unread = True
+            deadline.unread_after = self.idle_connection_timeout or 0.0
             headers = protocol.headers
             assert headers is not None
             return Response(

@@ -85,7 +85,12 @@ so one that adds a credential must check `request.left_origin`; the
   breaks no request; more than 32 of them fail the response, and any other
   byte there is a protocol error.
 - **Error messages and contexts carry a URL without its query string,**
-  which may hold a key.
+  which may hold a key, and without credentials; a proxy URL is shown
+  without its user and password.
+- **A response cut short is an error.** A connection that is lost (a
+  reset) in the middle of a body with no length fails the response; only
+  a clean close ends such a body. An interim (1xx) response has no body,
+  whatever length it declares.
 
 What the client does not do, so an app has to:
 
@@ -93,7 +98,23 @@ What the client does not do, so an app has to:
   users give (webhooks, previews, imports) must check the host itself: the
   client connects to `127.0.0.1`, `10.0.0.0/8`, `169.254.169.254` and the
   rest like any other address. A guard is a candidate for a later minor,
-  as an opt-in `Transport` option.
+  as an opt-in `Transport` option. A check of the URL text is not enough:
+  the system resolver reads `http://2130706433/`, `http://0x7f.1/` and
+  `http://127.1/` as `127.0.0.1`, and a name can resolve to a private
+  address.
+- **Only three headers are dropped on a redirect to another origin.** Of
+  the headers passed on one call, `authorization`, `cookie` and
+  `proxy-authorization` do not follow; any other (an `x-api-key`) does.
+  Put a key in the client's default `headers` (never sent to another
+  origin) or use `bearer`.
+- **A DNS lookup cannot be cancelled.** `connect_timeout` ends the wait,
+  but the lookup's thread in asyncio's default executor runs until the
+  system resolver gives up. Many requests to a name whose DNS does not
+  answer can fill that executor.
+- **A path under `base_url` is checked as text.** `.` and `..` segments
+  are refused, also encoded, behind an encoded slash, or with `;`
+  parameters; an encoded slash alone (`group%2Fproject`) passes. How a
+  server reads other forms is its own.
 - **No public-suffix list.** The jar refuses a `Domain` with a single label
   (`com`) unless it is the host, but it cannot know that `co.uk` or
   `github.io` are public suffixes. A client with `cookies=True` should talk

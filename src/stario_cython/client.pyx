@@ -656,9 +656,10 @@ cdef class Deadline(Ticked):
     # False while connecting or waiting for a pool slot: no bytes are due,
     # so the idle timeout does not run (connect_timeout and ``at`` do).
     cdef public bint idle_on
-    # HTTP/2: a response handed out whose body nobody started to read ends
+    # A response handed out whose body nobody started to read ends
     # (FIRED_UNREAD) this many seconds after the first tick that saw it
-    # unread (0: off). HTTP/1.1 keeps this rule on its connection instead.
+    # unread (0: off): ``on_expire`` closes its HTTP/1.1 connection, or
+    # resets its HTTP/2 stream.
     cdef double _unread_after
     cdef double _unread_at
 
@@ -798,7 +799,6 @@ cdef class ClientProtocol(Ticked):
     cdef object _drain
     # Pool bookkeeping (the network transport; ``AppTransport`` leaves them).
     cdef bint _pooled
-    cdef bint _unread
     cdef bint _no_reuse
     cdef Py_ssize_t _lead      # CR and LF bytes skipped before the status line
     cdef double _close_at
@@ -832,7 +832,6 @@ cdef class ClientProtocol(Ticked):
         self._value = bytearray()
         self._pairs = []
         self._pooled = False
-        self._unread = False
         self._no_reuse = False
         self._close_at = 0.0
         self.idle_close_after = 0.0
@@ -844,34 +843,15 @@ cdef class ClientProtocol(Ticked):
     # -- the tick (pooled connections) ------------------------------------
 
     cdef void tick(self, double now):
-        cdef Deadline deadline
-        if not (self._pooled or self._unread) or self.idle_close_after <= 0.0:
+        # A response nobody reads is ended by its ``Deadline``
+        # (``unread_after``), on both protocols; this is the pool's timer.
+        if not self._pooled or self.idle_close_after <= 0.0:
             return
         if self._close_at == 0.0:
             self._close_at = now + self.idle_close_after
         elif now >= self._close_at:
-            if self._unread:
-                # A response handed out whose body nobody started to read:
-                # it holds a pool slot, so it ends as an idle connection does.
-                self._unread = False
-                deadline = self.deadline
-                if deadline is not None and deadline.task is None and deadline.fired == FIRED_NONE:
-                    deadline._fire(FIRED_UNREAD)  # ends the connection, unwatches
-                if not self.closed and self.transport is not None:
-                    _abort(self.transport)
-                return
             self._pooled = False
             self.close()
-
-    @property
-    def unread(self):
-        """True from the response head being handed out until its body is first read."""
-        return self._unread
-
-    @unread.setter
-    def unread(self, bint value):
-        self._unread = value
-        self._close_at = 0.0
 
     cdef void drain(self):
         # The loop's server is draining: no connection is kept for reuse.
@@ -1000,7 +980,6 @@ cdef class ClientProtocol(Ticked):
         cdef object on_lost
         self.closed = True
         self._pooled = False
-        self._unread = False
         if exc is not None and self._state == ST_BODY:
             # Lost, not closed: a body that ends where the connection ends
             # (no length, not chunked) was cut, not finished.
@@ -1332,7 +1311,6 @@ cdef class ClientProtocol(Ticked):
     def read(self):
         """The next buffered body bytes, or None when none are buffered."""
         cdef bytes chunk
-        self._unread = False  # someone reads: the body is the caller's to finish
         if not self._chunks:
             return None
         chunk = _take_piece(self._chunks)
@@ -1770,6 +1748,10 @@ cdef class H2Stream:
     # -- receiving (called from nghttp2's callbacks) ---------------------------
 
     cdef void _begin_block(self):
+        # Progress once for a header block, not for each of its fields
+        # (each call reads the loop's clock when an idle timeout is set).
+        if self.deadline is not None:
+            self.deadline._progress()
         if self.headers is not None:
             # Trailers: read (and bounded) but dropped.
             self._trailers = True
@@ -1780,8 +1762,6 @@ cdef class H2Stream:
         cdef int status = 0
         cdef size_t i
         self.received = True
-        if self.deadline is not None:
-            self.deadline._progress()
         self._header_bytes += <Py_ssize_t>(nlen + vlen + H2_FIELD_OVERHEAD)
         if self._header_bytes > limit:
             self.failure = (
