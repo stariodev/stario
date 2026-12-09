@@ -184,6 +184,9 @@ cdef class HttpConnection:
     cdef void close_lingering(self):
         raise NotImplementedError("close_lingering")
 
+    cdef void close_on_handler_return(self, RequestExchange exchange):
+        raise NotImplementedError("close_on_handler_return")
+
     cdef object date_line(self):
         """The loop clock's ``date: ...\\r\\n`` line for this response."""
         raise NotImplementedError("date_line")
@@ -1809,6 +1812,8 @@ cdef class RequestExchange:
         # stays open" — callers that still need the value snapshot first.
         self._keep_alive = True
         self._h10_keep_alive = False
+        self._close_on_return = False
+        self._server_closed = False
         self._path_flags = 0
         self._protocol_status = 0
         self._protocol_body = None
@@ -2001,6 +2006,10 @@ cdef class RequestExchange:
             self._connection.set_body_paused(self, False)
             if self._http2:
                 self._connection.h2_handler_finished(self)
+        if self._close_on_return:
+            # The head said close; the handler may read the body until here.
+            self._close_on_return = False
+            self._connection.close_on_handler_return(self)
         self._maybe_recycle()
 
     cdef void cancel_before_start(self):
@@ -2096,9 +2105,14 @@ cdef class RequestExchange:
             # c.disconnect / c.alive() before the connection moves on.
             # A future made later is resolved in RequestHandle.disconnect.
             self._stream_disc.set_result(None)
-        if self._body_active and self._consumed_as == CONSUMED_NONE:
+        if (
+            self._body_active
+            and self._consumed_as == CONSUMED_NONE
+            and self._keep_alive
+        ):
             # Response is out; an unread body may buffer again (up to the cap)
-            # so the connection can move on.
+            # so the connection can move on. A response that closes keeps
+            # the pause: nothing follows, and a late read resumes it.
             self._connection.set_body_paused(self, False)
         self._connection.response_completed(self)
         self._maybe_recycle()
@@ -3248,7 +3262,7 @@ cdef class RequestExchange:
         if (
             self._consumed_as == CONSUMED_NONE
             and self.handler_started
-            and not self._completed
+            and (not self._completed or not self._keep_alive)
             and self._body_used > BODY_HIGH_WATER
         ):
             self._connection.set_body_paused(self, True)
@@ -4068,6 +4082,17 @@ cdef class RequestHandle:
     @property
     def shutting_down(self):
         return self.app.shutting_down
+
+    @property
+    def server_closed(self):
+        """True when the server, not the client, ended this connection.
+
+        A protocol error in the request (a malformed body, trailers past
+        the limit) or the server's own close. ``closing`` and
+        ``disconnected`` are then True too; this tells the two apart.
+        """
+        cdef RequestExchange ex = self._ex
+        return ex is not None and ex._server_closed
 
     @property
     def closing(self):

@@ -6,7 +6,9 @@ A write-then-raise keeps the bytes already on the wire. Cancellation still abort
 A handler that returns with no bytes is a span error while the client is still
 connected. A client that already left is not: abort, mark the span with
 `request.client_left`, and do not fail or log. The same holds for a handler
-that ends with `ClientDisconnected` because its client left.
+that ends with `ClientDisconnected` because its client left. When the server
+closed the connection itself (`w.server_closed`), the span gets
+`request.server_closed` instead (or an info log line without a span).
 Without a recording span the failure falls back to the `stario.http` logger —
 otherwise the crash would leave no trace at all.
 """
@@ -34,11 +36,20 @@ _INTERNAL_ERROR = b"Internal Server Error"
 _PLAIN = b"text/plain; charset=utf-8"
 
 
+def _server_closed(w: Writer) -> bool:
+    """True when the server, not the client, ended the connection."""
+    return bool(getattr(w, "server_closed", False))
+
+
 def _client_left(c: Context, w: Writer) -> bool:
     """True when this request's client is gone.
 
     App shutdown alone is not enough: a connected client still needs a response.
+    A connection the server closed itself (a protocol error in the request)
+    is not a client that left.
     """
+    if _server_closed(w):
+        return False
     if c.disconnected:
         return True
     return w.closing and not c.shutting_down
@@ -119,7 +130,20 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
             w.abort()
     else:
         exc = task.exception()
-        if isinstance(exc, ClientDisconnected) and _client_left(c, w):
+        if isinstance(exc, ClientDisconnected) and _server_closed(w):
+            # The server closed the connection (a malformed body, trailers
+            # past the limit): say so, not "the client left".
+            if record:
+                span.attr("request.server_closed", True)
+            else:
+                _log.info(
+                    "Connection closed by the server during the handler (%s %s)",
+                    c.req.method,
+                    c.req.path,
+                )
+            if not w.completed:
+                w.abort()
+        elif isinstance(exc, ClientDisconnected) and _client_left(c, w):
             # A body read, or a write or drain past the grace, found the
             # client gone: a quiet end, as a cancel by alive() is.
             if record:

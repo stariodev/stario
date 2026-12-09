@@ -157,6 +157,7 @@ cdef class HttpConnection:
     cdef void release_exchange(self, RequestExchange exchange)
     cdef void response_completed(self, RequestExchange exchange)
     cdef void close_lingering(self)
+    cdef void close_on_handler_return(self, RequestExchange exchange)
     cdef object date_line(self)
     cdef void set_body_paused(self, RequestExchange exchange, bint paused)
     cdef object ensure_disconnect(self)
@@ -334,6 +335,13 @@ cdef class RequestExchange:
     # An HTTP/1.0 request that asked for keep-alive: a response of known
     # length says ``Connection: keep-alive`` (RFC 9112 C.2.2).
     cdef bint _h10_keep_alive
+    # The response said close while the handler still runs with the body
+    # unfinished: the connection closes when the handler returns, so body
+    # reads keep working until then (as Go).
+    cdef bint _close_on_return
+    # The server closed the connection itself (a protocol error, or its
+    # own close), not the client: ``w.server_closed``.
+    cdef bint _server_closed
     cdef int _path_flags
     # Protocol-level answer (keep-alive 413/431) sent in order at dispatch.
     cdef int _protocol_status

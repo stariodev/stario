@@ -13,12 +13,15 @@ Four rules from Go's net/http and RFC 9112 (5.10):
 from __future__ import annotations
 
 import asyncio
+import logging
 import tracemalloc
 
 import pytest
 
 from stario import App, Route
+from tests.cython import h2wire as h2
 from tests.cython.http import RecordingTransport, make_protocol, response_statuses
+from tests.helpers import assert_status_span
 
 GIB = 1 << 30
 KIB = 1024
@@ -348,6 +351,166 @@ async def test_unread_expect_continue_body_still_closes_without_100() -> None:
         await _finish(app, transport)
 
 
+# --- 1b. A body read after the response (5.9 behaviour) ---------------------
+
+
+def _late_reader(got: dict[str, object]):
+    async def accept_then_read(c, w) -> None:
+        w.text("accepted", status=202)
+        try:
+            got["len"] = len(await c.req.body())
+        except BaseException as exc:
+            got["err"] = repr(exc)
+
+    return accept_then_read
+
+
+@pytest.mark.parametrize("n", [300 * KIB, 1 << 20])
+async def test_h1_body_read_after_the_response_is_whole(n: int) -> None:
+    """The head says close, but reads work until the handler returns (Go)."""
+    app = App()
+    got: dict[str, object] = {}
+    app.add(Route("POST /"), _late_reader(got))
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n" % n
+        )
+        await _settle(app, wait=False)
+        assert response_statuses(transport.writes) == [202]
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+        for _ in range(16):
+            proto.data_received(b"y" * (n // 16))
+            await asyncio.sleep(0)
+        # A request after the body is not read: the head said close.
+        proto.data_received(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+        await _settle(app)
+        assert got == {"len": n}
+        assert response_statuses(transport.writes) == [202]
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_h1_chunked_body_after_the_response_is_whole() -> None:
+    app = App()
+    got: dict[str, object] = {}
+    app.add(Route("POST /"), _late_reader(got))
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        await _settle(app, wait=False)
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+        proto.data_received(b"5\r\nhello\r\n0\r\n\r\n")
+        await _settle(app)
+        assert got == {"len": 5}
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+@pytest.mark.parametrize("n", [300 * KIB, 1 << 20])
+async def test_h2_body_read_after_the_response_is_whole(n: int) -> None:
+    app = App()
+    got: dict[str, object] = {}
+    app.add(Route("POST /"), _late_reader(got))
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(h2.H2_PREFACE + h2.pack_frame(h2.TYPE_SETTINGS, 0, 0))
+        proto.data_received(h2.pack_frame(h2.TYPE_SETTINGS, h2.FLAG_ACK, 0))
+        proto.data_received(
+            h2.pack_frame(
+                h2.TYPE_HEADERS,
+                h2.FLAG_END_HEADERS,
+                1,
+                h2.encode_request(
+                    method="POST",
+                    extra=[(b"content-length", str(n).encode())],
+                ),
+            )
+        )
+        await _settle(app, wait=False)
+        frame = 16 * KIB
+        for off in range(0, n, frame):
+            end = h2.FLAG_END_STREAM if off + frame >= n else 0
+            size = min(frame, n - off)
+            proto.data_received(h2.pack_frame(h2.TYPE_DATA, end, 1, b"y" * size))
+            await asyncio.sleep(0)
+        async with asyncio.timeout(5):
+            await _settle(app)
+        assert got == {"len": n}
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_unread_body_after_the_response_stays_paused_then_closes() -> None:
+    """Responded, never read, still running: the socket is paused, so the
+    server holds about 64 KiB; when the handler returns, a lingering close."""
+    app = App()
+    release = asyncio.Event()
+    seen: dict[str, object] = {}
+
+    async def respond_then_wait(c, w) -> None:
+        w.text("no", status=401)
+        await release.wait()
+        seen["used"] = c._exchange_id
+
+    app.add(Route("POST /"), respond_then_wait)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n" % GIB
+        )
+        await _settle(app, wait=False)
+        for _ in range(16):
+            proto.data_received(b"y" * (64 * KIB))
+            await asyncio.sleep(0)
+        assert transport.reading_calls[-1] == "pause"
+        assert not transport.eof
+        release.set()
+        await _settle(app)
+        _assert_lingering(proto, transport)
+    finally:
+        release.set()
+        await _finish(app, transport)
+
+
+async def test_malformed_body_while_reading_is_marked_server_closed() -> None:
+    """A protocol error closes the connection: the handler's
+    ClientDisconnected is the server's close, not a client that left."""
+    from stario.testing.tracer import TestTracer
+
+    app = App()
+    seen: dict[str, object] = {}
+
+    async def read(c, w) -> None:
+        try:
+            await c.req.body()
+        finally:
+            seen["server_closed"] = w.server_closed
+
+    app.add(Route("POST /"), read)
+    with TestTracer() as tracer:
+        proto, transport = _attach(app, tracer=tracer)
+        try:
+            proto.data_received(
+                b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"3\r\nabc\r\nzz\r\n"
+            )
+            await _settle(app)
+            assert seen == {"server_closed": True}
+            assert response_statuses(transport.writes) == [400]
+            # The protocol error already ended the span with its 400.
+            assert_status_span(tracer, 400)
+            spans = tracer.finished_spans()
+            assert not any(sp.attributes.get("request.client_left") for sp in spans)
+        finally:
+            await _finish(app, transport)
+
+
 # --- 2. A draining app --------------------------------------------------------
 
 
@@ -665,5 +828,27 @@ async def test_http11_response_has_no_connection_field() -> None:
         await _settle(app)
         assert _connection_fields(_heads(transport)[0]) == []
         assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_server_close_during_a_read_is_logged_not_called_a_client_leaving(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = App()
+
+    async def read(c, _w) -> None:
+        await c.req.body()
+
+    app.add(Route("POST /"), read)
+    proto, transport = _attach(app)
+    try:
+        with caplog.at_level(logging.INFO, logger="stario.http"):
+            proto.data_received(
+                b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"3\r\nabc\r\nzz\r\n"
+            )
+            await _settle(app)
+        assert "Connection closed by the server" in caplog.text
     finally:
         await _finish(app, transport)

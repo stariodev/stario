@@ -203,10 +203,15 @@ What the client does not do, so an app has to:
 - **HTTP/1 keep-alive follows Go's net/http and RFC 9112:**
   - A response head says `Connection: close` when more than 256 KiB of the
     request body is still unsent, or a chunked body is unfinished and
-    unread (RFC 9112 9.6). After the handler, the server drains at most
-    256 KiB of an unread body (5.9 drained up to `max_body_bytes`), then
-    closes with a lingering close. Read the body before you respond: a
-    body that is read after a `Connection: close` response is dropped.
+    unread, or a read of it failed (RFC 9112 9.6). As in Go, the handler
+    can still read the body after that response: the connection closes
+    (a lingering close) when the handler returns. After the handler
+    returns, the server drains at most 256 KiB of an unread body on a
+    kept connection (5.9 drained up to `max_body_bytes`).
+  - `w.server_closed` is True when the server, not the client, ended the
+    connection (a malformed body, trailers past the limit). A handler that
+    then ends with `ClientDisconnected` is not marked
+    `request.client_left`.
   - While the app shuts down, every HTTP/1 response head says
     `Connection: close` (5.9 closed without saying so).
   - Chunked trailers count against `max_header_bytes` together with the

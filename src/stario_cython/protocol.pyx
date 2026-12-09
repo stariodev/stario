@@ -1057,6 +1057,9 @@ cdef class CHttpProtocol(HttpConnection):
     cdef RequestExchange reading_exchange
     cdef RequestExchange active_exchange
     cdef RequestExchange idle_exchange
+    # The response said close but its handler still reads the body: the
+    # connection closes when that handler returns (``close_on_handler_return``).
+    cdef RequestExchange close_on_return
     cdef object pending_exchanges
     cdef int head_bytes
     cdef int max_header_bytes
@@ -1385,6 +1388,7 @@ cdef class CHttpProtocol(HttpConnection):
         if self.idle_exchange is not None:
             self.idle_exchange.recycle()
             self.idle_exchange = None
+        self.close_on_return = None
         if self.reading_exchange is not None:
             self.reading_exchange.c_client_gone(now)
         for exchange in self.pending_exchanges:
@@ -1947,6 +1951,34 @@ cdef class CHttpProtocol(HttpConnection):
         self.lingering = True
         self.linger_deadline = 0.0
 
+    cdef void _close_when_done(self, RequestExchange exchange):
+        """Close after this response, or when its handler returns.
+
+        Go decides ``Connection: close`` at the head, but body reads keep
+        working until the handler returns. So while the handler runs and
+        the body is unfinished, only stop taking new requests; the close
+        (lingering, after the discard cap) waits for the handler.
+        """
+        if (
+            exchange.handler_started
+            and not exchange.handler_done
+            and exchange._body_active
+            and not exchange._body_complete
+        ):
+            self.close_on_return = exchange
+            exchange._close_on_return = True
+            return
+        self._close_after_response(exchange)
+
+    cdef void close_on_handler_return(self, RequestExchange exchange):
+        cdef object transport = self.transport
+        if self.close_on_return is not exchange:
+            return
+        self.close_on_return = None
+        if transport is None or transport.is_closing():
+            return
+        self._close_after_response(exchange)
+
     cdef void _close_after_response(self, RequestExchange exchange):
         # The client may still be sending the body of this request.
         if exchange._body_active and not exchange._body_complete:
@@ -2103,6 +2135,10 @@ cdef class CHttpProtocol(HttpConnection):
 
     cdef void _on_message_begin(self) noexcept:
         if self.rejected:
+            return
+        if self.close_on_return is not None:
+            # The last response said close: no request after it is read.
+            self.rejected = True
             return
         # Pool miss: constructing an exchange can raise. Keep-alive reuse
         # in ``_take_exchange`` is noexcept.
@@ -2783,7 +2819,7 @@ cdef class CHttpProtocol(HttpConnection):
         if conn is not None and (
             conn == b"close" or conn.lower() == b"close"
         ):
-            self._close_after_response(exchange)
+            self._close_when_done(exchange)
             self._drop_pending()
             return
 
@@ -2793,7 +2829,7 @@ cdef class CHttpProtocol(HttpConnection):
             if self._app_state is not None
             else self.app.shutting_down
         ):
-            self._close_after_response(exchange)
+            self._close_when_done(exchange)
             self._drop_pending()
             return
 
@@ -2957,6 +2993,12 @@ cdef class CHttpProtocol(HttpConnection):
         self.request_dispatched = True
         self.rejected = True
         self._cancel_timeout()
+        # The server ends this connection: ``w.server_closed`` tells a
+        # handler's ClientDisconnected apart from a client that left.
+        if exchange is not None:
+            exchange._server_closed = True
+        if self.active_exchange is not None:
+            self.active_exchange._server_closed = True
         try:
             if transport is None or transport.is_closing():
                 self._abort_reading_and_pending()
