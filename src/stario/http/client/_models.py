@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from stario.exceptions import StarioError
 from stario.http.client._cookies import set_cookie_values
 from stario.http.client._errors import ClientError, ProtocolError, ResponseTooLarge
+from stario.http.client._url import shown_url
 from stario.http.headers import Headers
 from stario.json import loads as json_loads
 from stario_cython.client import (
@@ -135,7 +136,9 @@ class Request:
         raise ClientError("This request's body is a stream; it has no bytes to read.")
 
     def __repr__(self) -> str:
-        return f"<Request {self.method} {self.url}>"
+        # As in error messages: no query, fragment or credentials (they may
+        # carry a key, and reprs reach logs).
+        return f"<Request {self.method} {shown_url(self.url)}>"
 
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -752,7 +755,7 @@ class Response:
         return self
 
     def __repr__(self) -> str:
-        return f"<{type(self).__name__} [{self.status_code}] {self.url}>"
+        return f"<{type(self).__name__} [{self.status_code}] {shown_url(self.url)}>"
 
 
 def _too_large(limit: int) -> ProtocolError:
