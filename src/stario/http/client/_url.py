@@ -5,8 +5,7 @@ import unicodedata
 from collections.abc import Sequence
 from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 
-from stario.http.client.encode import expand_pairs
-from stario.http.client.types import QueryParamInput
+from stario.http.client._encode import QueryParamInput, expand_pairs
 from stario_cython.client import freeze, freeze_code
 from stario_cython.client import plain_url as _plain_url
 

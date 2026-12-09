@@ -1,6 +1,6 @@
 """Shared type aliases for the test client (kept from 5.9; defined in the client)."""
 
-from stario.http.client.types import (
+from stario.http.client._encode import (
     CookieMap,
     FileData,
     FileValue,

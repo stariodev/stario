@@ -21,39 +21,24 @@ from typing import TYPE_CHECKING
 from stario._lazy import install
 
 if TYPE_CHECKING:
-    from stario.http.client.app import AppTransport
-    from stario.http.client.client import Client, bearer
-    from stario.http.client.cookies import CookieJar
-    from stario.http.client.errors import (
+    from stario.http.client._client import Client, bearer, merge_headers
+    from stario.http.client._cookies import CookieJar
+    from stario.http.client._errors import (
         ClientError,
         ConnectError,
         ForeignLoopError,
         ProtocolError,
         ResponseTooLarge,
     )
-    from stario.http.client.models import Request, Response, StatusError
-    from stario.http.client.transport import (
+    from stario.http.client._memory import AppTransport
+    from stario.http.client._models import Request, Response, StatusError
+    from stario.http.client._transport import (
         ClientMiddleware,
         Send,
         Transport,
         tls_context,
     )
 
-    from . import (  # noqa: F401  (submodules, as attributes)
-        app,
-        client,
-        cookies,
-        dial,
-        encode,
-        errors,
-        h1,
-        h2,
-        models,
-        pool,
-        proxy,
-        transport,
-        types,
-    )
 
 # Names load on first use, and this package imports none of its submodules
 # when it loads (see stario._lazy). The in-memory transport runs a Stario
@@ -61,38 +46,24 @@ if TYPE_CHECKING:
 install(
     globals(),
     {
-        "AppTransport": "stario.http.client.app",
-        "Client": "stario.http.client.client",
-        "bearer": "stario.http.client.client",
-        "CookieJar": "stario.http.client.cookies",
-        "ClientError": "stario.http.client.errors",
-        "ConnectError": "stario.http.client.errors",
-        "ForeignLoopError": "stario.http.client.errors",
-        "ProtocolError": "stario.http.client.errors",
-        "ResponseTooLarge": "stario.http.client.errors",
-        "Request": "stario.http.client.models",
-        "Response": "stario.http.client.models",
-        "StatusError": "stario.http.client.models",
-        "ClientMiddleware": "stario.http.client.transport",
-        "Send": "stario.http.client.transport",
-        "Transport": "stario.http.client.transport",
-        "tls_context": "stario.http.client.transport",
+        "AppTransport": "stario.http.client._memory",
+        "Client": "stario.http.client._client",
+        "bearer": "stario.http.client._client",
+        "merge_headers": "stario.http.client._client",
+        "CookieJar": "stario.http.client._cookies",
+        "ClientError": "stario.http.client._errors",
+        "ConnectError": "stario.http.client._errors",
+        "ForeignLoopError": "stario.http.client._errors",
+        "ProtocolError": "stario.http.client._errors",
+        "ResponseTooLarge": "stario.http.client._errors",
+        "Request": "stario.http.client._models",
+        "Response": "stario.http.client._models",
+        "StatusError": "stario.http.client._models",
+        "ClientMiddleware": "stario.http.client._transport",
+        "Send": "stario.http.client._transport",
+        "Transport": "stario.http.client._transport",
+        "tls_context": "stario.http.client._transport",
     },
-    (
-        "app",
-        "client",
-        "cookies",
-        "dial",
-        "encode",
-        "errors",
-        "h1",
-        "h2",
-        "models",
-        "pool",
-        "proxy",
-        "transport",
-        "types",
-    ),
 )
 
 
@@ -112,5 +83,6 @@ __all__ = [
     "StatusError",
     "Transport",
     "bearer",
+    "merge_headers",
     "tls_context",
 ]

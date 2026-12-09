@@ -8,16 +8,16 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Literal, Self
 from uuid import UUID
 
-from stario.http.client.cookies import parse_set_cookie_headers
-from stario.http.client.errors import ClientError
-from stario.http.client.models import MAX_EVENT_BYTES, Response, StatusError
+from stario.http.client._cookies import parse_set_cookie_headers
+from stario.http.client._errors import ClientError
+from stario.http.client._models import MAX_EVENT_BYTES, Response, StatusError
 from stario.http.headers import Headers
 from stario.testing._deprecated import warn_deprecated
 from stario.testing._events59 import CompatEvents
 from stario.testing.models import ClientRequest
 
 if TYPE_CHECKING:
-    from stario.http.client.app import AppBody
+    from stario.http.client._memory import AppBody
 
 
 def _copy[R: Response](

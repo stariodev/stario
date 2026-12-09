@@ -36,8 +36,8 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from typing import Any
 
-from stario.http.client.dial import H1_ONLY, PRIOR, Destination, dial
-from stario.http.client.errors import ClientError, ProtocolError
+from stario.http.client._dial import H1_ONLY, PRIOR, Destination, dial
+from stario.http.client._errors import ClientError, ProtocolError
 from stario_cython.client import (
     FIRED_CONNECT,
     FIRED_UNREAD,

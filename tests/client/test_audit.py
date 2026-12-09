@@ -30,15 +30,10 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
-import stario.http.client.dial as dial_module
+import stario.http.client._dial as dial_module
 from stario.exceptions import StarioError
 from stario.http.client import Client, ConnectError, Transport
-from stario.http.client._url import (
-    absolute_url,
-    build_url,
-    urllib_absolute_url,
-)
-from stario.http.client.cookies import (
+from stario.http.client._cookies import (
     MAX_COOKIE_BYTES,
     MAX_COOKIES,
     MAX_PER_DOMAIN,
@@ -46,9 +41,14 @@ from stario.http.client.cookies import (
     parse_set_cookie,
     serialize_cookie_header,
 )
-from stario.http.client.errors import ClientError
-from stario.http.client.h1 import wire_target
-from stario.http.client.models import StatusError
+from stario.http.client._errors import ClientError
+from stario.http.client._h1 import wire_target
+from stario.http.client._models import StatusError
+from stario.http.client._url import (
+    absolute_url,
+    build_url,
+    urllib_absolute_url,
+)
 from stario.http.headers import Headers
 from stario_cython.client import ClientProtocol, split_plain
 from tests.client import h2peer as h2

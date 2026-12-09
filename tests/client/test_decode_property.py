@@ -15,8 +15,8 @@ import zlib
 
 import pytest
 
-from stario.http.client.errors import ProtocolError
-from stario.http.client.models import DECODE_PIECE, _Decoder
+from stario.http.client._errors import ProtocolError
+from stario.http.client._models import DECODE_PIECE, _Decoder
 from stario_cython.codecs import brotli_compress, zstd_compress
 
 ENCODINGS = ("gzip", "deflate", "br", "zstd")

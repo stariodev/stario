@@ -32,19 +32,19 @@ from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
-from stario.http.client._url import absolute_url, shown_url
-from stario.http.client.dial import BY_ALPN, H1_ONLY, PRIOR, Destination
-from stario.http.client.errors import (
+from stario.http.client._dial import BY_ALPN, H1_ONLY, PRIOR, Destination
+from stario.http.client._errors import (
     ClientError,
     ConnectError,
     ProtocolError,
     foreign_loop_error,
 )
-from stario.http.client.h1 import H1Body, send_chunks, start_request
-from stario.http.client.h2 import H2Body, send_h2_body, start_h2_request
-from stario.http.client.models import Request, Response
-from stario.http.client.pool import Key, LoopState, timeout_error, waiting
-from stario.http.client.proxy import ProxyRules
+from stario.http.client._h1 import H1Body, send_chunks, start_request
+from stario.http.client._h2 import H2Body, send_h2_body, start_h2_request
+from stario.http.client._models import Request, Response
+from stario.http.client._pool import Key, LoopState, timeout_error, waiting
+from stario.http.client._proxy import ProxyRules
+from stario.http.client._url import absolute_url, shown_url
 from stario_cython.client import (
     DEFAULT_MAX_HEADER_BYTES,
     ClientProtocol,
@@ -345,7 +345,7 @@ class Transport(metaclass=Shared):
         max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
         shared: bool | None = None,
     ) -> None:
-        from stario.http.client.client import is_shared
+        from stario.http.client._client import is_shared
 
         self._shared = is_shared(shared)
         keep = freeze if self._shared else _keep

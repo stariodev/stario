@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections import deque
 
-from stario.http.client.errors import ProtocolError
+from stario.http.client._errors import ProtocolError
 from stario_cython.client import EventReader, EventTooLarge
 
 # What one unfinished event may hold by the 5.9 rules before the response

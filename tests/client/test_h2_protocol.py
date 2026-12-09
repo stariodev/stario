@@ -17,9 +17,9 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from stario.http.client.errors import ProtocolError
-from stario.http.client.h2 import H2Body
-from stario.http.client.models import Request, Response
+from stario.http.client._errors import ProtocolError
+from stario.http.client._h2 import H2Body
+from stario.http.client._models import Request, Response
 from stario.http.headers import Headers
 from stario_cython.client import H2Connection, H2Stream
 from stario_cython.codecs import BrotliEncoder, ZstdEncoder

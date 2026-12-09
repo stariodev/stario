@@ -1,11 +1,11 @@
 """Request body encoding and response parsing for TestClient.
 
-Kept from 5.9: body encoding now lives in `stario.http.client.encode`.
+Kept from 5.9: body encoding now lives in the HTTP client (`stario.http.client`).
 """
 
 import zlib
 
-from stario.http.client.encode import (
+from stario.http.client._encode import (
     _encode_multipart,
     _quote_disposition,
     encode_request_body,

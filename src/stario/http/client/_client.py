@@ -17,29 +17,30 @@ from typing import Any, Self
 from urllib.parse import urljoin, urlsplit
 
 from stario import __version__
+from stario.http.client._cookies import (
+    CookieJar,
+    CookieStore,
+    apply_set_cookie,
+    serialize_cookie_header,
+)
+from stario.http.client._encode import (
+    CookieMap,
+    FileData,
+    FormData,
+    HeaderMap,
+    QueryParamInput,
+    encode_request_body,
+    expand_pairs,
+)
+from stario.http.client._errors import ClientError
+from stario.http.client._models import Request, Response, origin_of
+from stario.http.client._transport import ClientMiddleware, Send, Transport, _keep
 from stario.http.client._url import (
     absolute_url,
     build_url,
     join_url,
     shown_url,
     url_prefix,
-)
-from stario.http.client.cookies import (
-    CookieJar,
-    CookieStore,
-    apply_set_cookie,
-    serialize_cookie_header,
-)
-from stario.http.client.encode import encode_request_body, expand_pairs
-from stario.http.client.errors import ClientError
-from stario.http.client.models import Request, Response, origin_of
-from stario.http.client.transport import ClientMiddleware, Send, Transport, _keep
-from stario.http.client.types import (
-    CookieMap,
-    FileData,
-    FormData,
-    HeaderMap,
-    QueryParamInput,
 )
 from stario.http.headers import Headers
 from stario.http.sharing import bootstrap_loops
@@ -189,7 +190,7 @@ class Client(metaclass=Shared):
         # The in-memory pair never leaves the process: a secure channel. Its
         # module is not imported here (it loads the server), and a transport
         # cannot be an `AppTransport` while that module was never loaded.
-        app_module = sys.modules.get("stario.http.client.app")
+        app_module = sys.modules.get("stario.http.client._memory")
         self._memory = app_module is not None and isinstance(
             transport, app_module.AppTransport
         )

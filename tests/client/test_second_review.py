@@ -11,10 +11,10 @@ import tracemalloc
 
 import pytest
 
+from stario.http.client._cookies import CookieJar, apply_set_cookie
+from stario.http.client._h2 import H2Body
+from stario.http.client._proxy import ProxyRules
 from stario.http.client._url import absolute_url, build_url
-from stario.http.client.cookies import CookieJar, apply_set_cookie
-from stario.http.client.h2 import H2Body
-from stario.http.client.proxy import ProxyRules
 from stario.http.headers import Headers
 from stario_cython.client import H2Stream
 from tests.client import h2peer as h2
@@ -250,7 +250,7 @@ def test_a_proxy_url_that_could_move_the_host_is_refused(url: str) -> None:
 def test_a_proxy_password_encoded_or_with_a_raw_at_is_read() -> None:
     import base64
 
-    from stario.http.client.proxy import Proxy
+    from stario.http.client._proxy import Proxy
 
     proxy = Proxy("http://admin:1234%2F5678@proxy:3128/")
     assert (proxy.host, proxy.port) == ("proxy", 3128)
@@ -413,8 +413,8 @@ async def test_a_request_that_stops_waiting_leaves_no_waiter_behind() -> None:
     import asyncio
     from types import SimpleNamespace
 
-    from stario.http.client.dial import BY_ALPN, Destination
-    from stario.http.client.pool import LoopState
+    from stario.http.client._dial import BY_ALPN, Destination
+    from stario.http.client._pool import LoopState
     from stario_cython.client import Deadline
 
     loop = asyncio.get_running_loop()

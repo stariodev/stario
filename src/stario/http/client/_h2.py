@@ -15,9 +15,9 @@ from __future__ import annotations
 from asyncio import get_running_loop, shield
 from collections.abc import AsyncIterable
 
-from stario.http.client.errors import ProtocolError, foreign_loop_error
-from stario.http.client.h1 import Within, wire_target, within
-from stario.http.client.models import Request
+from stario.http.client._errors import ProtocolError, foreign_loop_error
+from stario.http.client._h1 import Within, wire_target, within
+from stario.http.client._models import Request
 from stario.http.headers import Headers
 from stario_cython.client import H2Connection, H2Stream, freeze, freeze_code
 

@@ -50,7 +50,7 @@ LINES = [
     "from stario.forms import read_form",
     "import stario.markup.render",
     "import stario.telemetry.spans",
-    "import stario.http.client.models",
+    "import stario.http.client._models",
 ]
 barrier = threading.Barrier(threads)
 seen = [None] * threads

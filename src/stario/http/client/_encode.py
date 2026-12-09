@@ -1,13 +1,25 @@
-"""Request bodies: query pairs, JSON, forms and multipart."""
+"""Request bodies (query pairs, JSON, forms, multipart) and the request argument types."""
 
 from collections.abc import Mapping, Sequence
 from os import urandom
 from typing import Any
 from urllib.parse import urlencode
 
-from stario.http.client.types import FileData, FormData, QueryParamInput
+from stario.http.headers import Headers
 from stario.json import dumps_bytes as json_dumps_bytes
 from stario_cython.client import freeze_code
+
+type QueryScalar = str | int | float | bool
+type QueryValue = QueryScalar | Sequence[QueryScalar]
+type QueryParamInput = Mapping[str, QueryValue] | Sequence[tuple[str, QueryScalar]]
+type HeaderMap = Mapping[str, str] | Headers
+type CookieMap = Mapping[str, str]
+type FormValue = str | int | float | bool
+type FormData = (
+    Mapping[str, FormValue | Sequence[FormValue]] | Sequence[tuple[str, FormValue]]
+)
+type FileValue = bytes | str | tuple[str, bytes | str] | tuple[str, bytes | str, str]
+type FileData = Mapping[str, FileValue] | Sequence[tuple[str, FileValue]]
 
 
 def expand_pairs(items: QueryParamInput | FormData) -> list[tuple[str, str]]:

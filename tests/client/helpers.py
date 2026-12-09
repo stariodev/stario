@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from stario.http.client.h1 import H1Body, send_chunks, start_request
-from stario.http.client.models import Request, Response
+from stario.http.client._h1 import H1Body, send_chunks, start_request
+from stario.http.client._models import Request, Response
 from stario_cython.client import ClientProtocol
 
 

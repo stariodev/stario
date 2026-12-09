@@ -13,9 +13,9 @@ from collections.abc import AsyncIterable, Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit
 
+from stario.http.client._errors import ProtocolError, foreign_loop_error
+from stario.http.client._models import Request
 from stario.http.client._url import shown_url
-from stario.http.client.errors import ProtocolError, foreign_loop_error
-from stario.http.client.models import Request
 from stario.http.headers import Headers
 from stario_cython.client import ClientProtocol, freeze, freeze_code, split_plain
 

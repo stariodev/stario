@@ -1,10 +1,13 @@
 """Cookie wire helpers for TestClient (request `Cookie` and response `Set-Cookie`).
 
-Kept from 5.9: the helpers now live in `stario.http.client.cookies`.
+Kept from 5.9: the helpers now live in the HTTP client (`stario.http.client`).
 """
 
 from stario._cookie_lines import morsels_from_lines
-from stario.http.client.cookies import parse_set_cookie_headers, serialize_cookie_header
+from stario.http.client._cookies import (
+    parse_set_cookie_headers,
+    serialize_cookie_header,
+)
 from stario.http.headers import Headers
 
 __all__ = ["merge_cookie_jar", "parse_set_cookie_headers", "serialize_cookie_header"]

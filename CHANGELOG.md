@@ -365,7 +365,7 @@ does not warn.
   longer uses them. Importing either, or reading any name from it, warns.
   Use `TestClient`, or `Client(transport=AppTransport(app))` for an app in
   memory; `Client.build_request(...)` builds the request a call would
-  send, and `stario.http.client.client.merge_headers` merges headers.
+  send, and `stario.http.client.merge_headers` merges headers.
 
 ## 5.9.0 - 2026-11-24
 

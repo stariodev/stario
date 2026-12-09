@@ -16,7 +16,7 @@ import pytest
 
 from stario import App, Context, Route, Writer
 from stario.http.client import Client, ConnectError, Transport
-from stario.http.client.proxy import Proxy, ProxyRules, _Bypass
+from stario.http.client._proxy import Proxy, ProxyRules, _Bypass
 from tests.client.net import Certs, connect_proxy, serve_app
 
 pytestmark = pytest.mark.usefixtures("no_leaks")

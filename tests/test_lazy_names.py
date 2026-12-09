@@ -47,21 +47,7 @@ SUBMODULES = {
         "tls",
         "writer",
     ],
-    "stario.http.client": [
-        "app",
-        "client",
-        "cookies",
-        "dial",
-        "encode",
-        "errors",
-        "h1",
-        "h2",
-        "models",
-        "pool",
-        "proxy",
-        "transport",
-        "types",
-    ],
+    "stario.http.client": [],  # its submodules are private
     "stario.markup": ["attributes", "escape", "html", "slots", "svg", "tag", "types"],
     "stario.telemetry": ["core", "env", "formatters", "noop", "spans"],
     "stario.datastar": [

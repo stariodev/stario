@@ -23,8 +23,8 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
-from stario.http.client.errors import ConnectError
-from stario.http.client.proxy import Proxy
+from stario.http.client._errors import ConnectError
+from stario.http.client._proxy import Proxy
 
 # A first lookup of a host name imports these: asyncio runs `getaddrinfo` in
 # its default executor, and the socket module encodes the name with the

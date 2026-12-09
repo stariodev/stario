@@ -16,19 +16,19 @@ from uuid import UUID
 from stario._cookie_lines import morsels_from_lines
 from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
-from stario.http.client._url import absolute_url
-from stario.http.client.app import AppBody, AppTransport
-from stario.http.client.client import Client, merge_headers
-from stario.http.client.encode import expand_pairs
-from stario.http.client.errors import ClientError
-from stario.http.client.models import Request, Response
-from stario.http.client.types import (
+from stario.http.client._client import Client, merge_headers
+from stario.http.client._encode import (
     CookieMap,
     FileData,
     FormData,
     HeaderMap,
     QueryParamInput,
+    expand_pairs,
 )
+from stario.http.client._errors import ClientError
+from stario.http.client._memory import AppBody, AppTransport
+from stario.http.client._models import Request, Response
+from stario.http.client._url import absolute_url
 from stario.http.compression import CompressionConfig
 from stario.http.config import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, RequestPolicy
 from stario.http.drain import record_cancelled, task_name

@@ -31,7 +31,7 @@ from hypothesis import strategies as st
 
 from stario import App, Client, Route
 from stario.http.client import AppTransport
-from stario.http.client.errors import ProtocolError
+from stario.http.client._errors import ProtocolError
 from stario_cython.client import DEFAULT_MAX_EVENT_BYTES, EventReader, EventTooLarge
 from stario_cython.codecs import zstd_compress
 

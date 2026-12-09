@@ -18,7 +18,7 @@ settings.load_profile(
 # AppTransport over HTTP/2 (prior knowledge, in memory) unless a test passes
 # http2= itself.
 if os.environ.get("STARIO_TEST_HTTP2", "") not in {"", "0"}:
-    from stario.http.client.app import AppTransport
+    from stario.http.client._memory import AppTransport
     from stario.testing.client import TestClient
 
     for _cls in (TestClient, AppTransport):

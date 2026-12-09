@@ -26,15 +26,15 @@ from hypothesis import strategies as st
 
 from stario import App, Context, Route, Writer
 from stario.http.client import Client, ProtocolError
-from stario.http.client._url import absolute_url
-from stario.http.client.cookies import (
+from stario.http.client._cookies import (
     MAX_COOKIES,
     MAX_PER_DOMAIN,
     CookieJar,
     serialize_cookie_header,
     set_cookie_values,
 )
-from stario.http.client.models import _charset, _Decoder, text_decoder
+from stario.http.client._models import _charset, _Decoder, text_decoder
+from stario.http.client._url import absolute_url
 from stario.http.headers import Headers
 from stario.testing import TestClient
 

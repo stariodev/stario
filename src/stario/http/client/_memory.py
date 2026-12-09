@@ -25,10 +25,10 @@ import asyncio
 from collections.abc import Iterable
 from typing import Any
 
-from stario.http.client.errors import ClientError
-from stario.http.client.h1 import H1Body, send_chunks, start_request
-from stario.http.client.h2 import H2Body, send_h2_body, start_h2_request
-from stario.http.client.models import Request, Response
+from stario.http.client._errors import ClientError
+from stario.http.client._h1 import H1Body, send_chunks, start_request
+from stario.http.client._h2 import H2Body, send_h2_body, start_h2_request
+from stario.http.client._models import Request, Response
 from stario.http.compression import CompressionConfig
 from stario.http.config import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, RequestPolicy
 from stario.telemetry.noop import NoOpTracer

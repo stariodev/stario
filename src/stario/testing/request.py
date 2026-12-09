@@ -3,7 +3,7 @@
 `TestClient` builds requests with `stario.Client` and no longer uses this
 module. Importing it, and reading any name from it, warns. Use
 `stario.Client.build_request(...)` for the request a call would send, and
-`stario.http.client.client.merge_headers` to merge header maps. The code is
+`stario.http.client.merge_headers` to merge header maps. The code is
 in `stario.testing._request` until 6.0.
 """
 
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 MESSAGE = (
     "stario.testing.request is deprecated: TestClient no longer uses it. Use "
     "stario.Client.build_request(...) for the request a call would send, and "
-    "stario.http.client.client.merge_headers to merge headers. Removed in 6.0."
+    "stario.http.client.merge_headers to merge headers. Removed in 6.0."
 )
 
 warn_deprecated(MESSAGE)

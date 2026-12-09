@@ -40,10 +40,10 @@ from stario.http.client import (
     Response,
     Transport,
 )
-from stario.http.client import transport as transport_module
+from stario.http.client import _transport as transport_module
+from stario.http.client._client import is_shared
+from stario.http.client._h1 import wire_target
 from stario.http.client._url import absolute_url, urllib_absolute_url
-from stario.http.client.client import is_shared
-from stario.http.client.h1 import wire_target
 from stario.http.compression import CompressionConfig
 from stario.http.config import ServerConfig
 from stario.http.headers import Headers

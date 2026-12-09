@@ -15,8 +15,8 @@ from typing import Any, Protocol, Self
 from urllib.parse import urlsplit
 
 from stario.exceptions import StarioError
-from stario.http.client.cookies import set_cookie_values
-from stario.http.client.errors import ClientError, ProtocolError, ResponseTooLarge
+from stario.http.client._cookies import set_cookie_values
+from stario.http.client._errors import ClientError, ProtocolError, ResponseTooLarge
 from stario.http.headers import Headers
 from stario.json import loads as json_loads
 from stario_cython.client import (
