@@ -533,6 +533,13 @@ class Client(metaclass=Shared):
                         await self._read_whole(response)
                     response.elapsed = timedelta(seconds=loop.time() - started)
                     return response
+                # The hop is read before the limit is checked, as Go does.
+                if self._slurp_hops:
+                    await self._slurp(response)
+                else:
+                    await self._read_whole(response)
+                response.elapsed = timedelta(seconds=loop.time() - started)
+                self._hop_read(response)
                 if len(history) >= self.max_redirects:
                     raise ClientError(
                         f"Too many redirects. Exceeded configured limit of {self.max_redirects}.",
@@ -540,11 +547,6 @@ class Client(metaclass=Shared):
                         context={"url": hop.url.partition("?")[0]},
                         help_text="Raise max_redirects, or pass follow_redirects=False to see the redirect.",
                     )
-                if self._slurp_hops:
-                    await self._slurp(response)
-                else:
-                    await self._read_whole(response)
-                response.elapsed = timedelta(seconds=loop.time() - started)
                 history.append(response)
                 if self._leaves_origin(hop.url, nxt.url):
                     call_cookies, caller_cookie = {}, None
@@ -600,6 +602,9 @@ class Client(metaclass=Shared):
             return
         response._content = b"".join(parts)
         await response._finish()
+
+    def _hop_read(self, response: Response) -> None:
+        """Hook: a redirect hop was read (`TestClient` records it)."""
 
     async def _read_whole(self, response: Response) -> None:
         response._content = await response._read(self.max_response_bytes)

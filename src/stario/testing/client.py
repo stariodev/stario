@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime
@@ -141,6 +142,11 @@ def _test_url(base_url: str, url: str, params: Sequence[QueryParamInput | None])
     return absolute_url(urlunsplit((parts.scheme, parts.netloc, path, query, "")))
 
 
+# The redirect hops a `TestClient.request` call has read so far, so that a
+# chain that fails still records each of them in `exchanges`, as 5.9 did.
+_HOPS: ContextVar[list[Response] | None] = ContextVar("_HOPS", default=None)
+
+
 class _TestClientCore(Client):
     """`Client` with `TestClient`'s 5.x redirect rules.
 
@@ -156,6 +162,11 @@ class _TestClientCore(Client):
 
     def _leaves_origin(self, url: str, target: str) -> bool:
         return False
+
+    def _hop_read(self, response: Response) -> None:
+        hops = _HOPS.get()
+        if hops is not None:
+            hops.append(response)
 
     def _update_call_cookies(self, cookies: dict[str, str], response: Response) -> None:
         # The 5.9 reading of `Set-Cookie`, as `_TestCookies.store` keeps it.
@@ -655,37 +666,54 @@ class TestClient:
         `drain_tasks`).
         """
         client, url, merged = self._prepare(url, headers)
-        response = await client.request(
-            method,
-            url,
-            params=params,
-            headers=merged,
-            cookies=cookies,
-            json=json,
-            data=data,
-            files=files,
-            content=content,
-            follow_redirects=(
-                self.default_follow_redirects
-                if follow_redirects is None
-                else follow_redirects
-            ),
-            timeout=self.request_timeout if timeout is None else timeout,
+        hops: list[Response] = []
+        token = _HOPS.set(hops)
+        try:
+            response = await client.request(
+                method,
+                url,
+                params=params,
+                headers=merged,
+                cookies=cookies,
+                json=json,
+                data=data,
+                files=files,
+                content=content,
+                follow_redirects=(
+                    self.default_follow_redirects
+                    if follow_redirects is None
+                    else follow_redirects
+                ),
+                timeout=self.request_timeout if timeout is None else timeout,
+            )
+        except BaseException:
+            # A chain that fails (too many redirects, a timeout): the hops
+            # read so far are recorded before the error goes on, as in 5.9.
+            self._record(hops)
+            raise
+        finally:
+            _HOPS.reset(token)
+        history = self._record(response.history)
+        result = TestResponse._of(
+            response, _app_body(response), _client_request(response.request)
         )
+        result.history = list(history)
+        self.exchanges.append(TestExchange(request=result.request, response=result))
+        return result
+
+    def _record(self, hops: list[Response]) -> list[TestResponse]:
+        """Record redirect hops in `exchanges`, each with the hops before it."""
         history: list[TestResponse] = []
-        for hop in response.history:
+        for hop in hops:
             converted = TestResponse._of(
                 hop, _app_body(hop), _client_request(hop.request)
             )
             converted.history = list(history)
             history.append(converted)
-        result = TestResponse._of(
-            response, _app_body(response), _client_request(response.request)
-        )
-        result.history = list(history)
-        for hop in [*history, result]:
-            self.exchanges.append(TestExchange(request=hop.request, response=hop))
-        return result
+            self.exchanges.append(
+                TestExchange(request=converted.request, response=converted)
+            )
+        return history
 
     # --- Shortcuts: same `**kwargs` as `request` ---
 

@@ -15,6 +15,7 @@ from stario import App, Context, Route, Writer
 from stario.http.client import Client, ProtocolError, Request, Transport
 from stario.http.client._models import Response
 from stario.http.headers import Headers
+from stario.testing import TestClient
 from tests.client.net import Raw, connect_proxy, ok, read_request, serve_app, serve_raw
 
 # -- repr --------------------------------------------------------------------
@@ -183,3 +184,43 @@ async def test_a_broken_redirect_hop_body_does_not_fail_the_call(hop: str) -> No
         assert response.history[0].content == b""
     # The broken hop's connection was not used again.
     assert raw.connections == 2
+
+
+# -- TestClient: a redirect chain that fails is still recorded -------------------
+
+
+def _loop_app() -> App:
+    app = App()
+
+    async def loop(c: Context, w: Writer) -> None:
+        w.redirect("/loop", 302)
+
+    async def to_slow(c: Context, w: Writer) -> None:
+        w.redirect("/slow", 307)
+
+    async def slow(c: Context, w: Writer) -> None:
+        await asyncio.sleep(60)
+        w.text("late")
+
+    app.add(Route("GET /loop"), loop)
+    app.add(Route("GET /to-slow"), to_slow)
+    app.add(Route("GET /slow"), slow)
+    return app
+
+
+async def test_too_many_redirects_records_every_hop_as_59_did() -> None:
+    async with TestClient(_loop_app(), max_redirects=3) as client:
+        with pytest.raises(RuntimeError, match="Too many redirects"):
+            await client.get("/loop")
+        # 5.9 sent max_redirects + 1 requests and recorded each.
+        assert [e.response.status_code for e in client.exchanges] == [302] * 4
+        assert [len(e.response.history) for e in client.exchanges] == [0, 1, 2, 3]
+        assert client.exchanges[0].request.path == "/loop"
+
+
+async def test_a_timeout_after_a_redirect_records_the_hop_before_it() -> None:
+    async with TestClient(_loop_app()) as client:
+        with pytest.raises(TimeoutError):
+            await client.get("/to-slow", timeout=1)
+        assert [e.request.path for e in client.exchanges] == ["/to-slow"]
+        assert client.exchanges[0].response.status_code == 307
