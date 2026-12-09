@@ -67,8 +67,11 @@ Documentation:
   stops when the response ends or a final head of 300 or more arrives (Go's
   rule; a 1xx or 2xx head lets the upload go on), and the response is
   returned: a server that answers 413 and stops reading no longer makes the
-  call time out. The HTTP/1.1 connection then closes after the response;
-  the HTTP/2 stream ends with `RST_STREAM` `NO_ERROR` (RFC 9113 8.1).
+  call time out. The client looks for that answer between pieces and while
+  it waits for the socket or the window, not while the body's own iterator
+  waits for data (Go reads the response at the same time). The HTTP/1.1
+  connection then closes after the response; the HTTP/2 stream ends with
+  `RST_STREAM` `NO_ERROR` (RFC 9113 8.1).
 - **Transport:** one retry, only where nothing can happen twice, never on a
   status code. HTTP/2 pings (15 s), bounds its receive window and refuses
   server push. HTTP/1.1 has no pipelining. Addresses are tried as RFC 8305
@@ -111,8 +114,8 @@ buffer.
   than in the count (each field is charged 32 bytes), so they are not
   affected.
 
-The rules hold whatever a redirect function says. Each rule has a test. The
-full rules are at https://stario.dev/reference/client.
+The client's rules hold whatever a redirect function says. Each rule has a
+test. The full rules are at https://stario.dev/reference/client.
 
 - Decompression is bounded: `max_response_bytes` counts decoded bytes, and
   a bomb raises `ResponseTooLarge`. A zstd response may use a window of at
