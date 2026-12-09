@@ -65,6 +65,12 @@ buffer.
 
 ### Security
 
+- **The server bounds chunk extensions** (CVE-2024-22019 class). The
+  extensions of one chunk-size line may take 16 KiB; past that, the
+  request ends with 400 and the connection closes. 5.9 read them without a
+  limit: one line of `1;` and 1 GiB of extension bytes was parsed in full
+  for a 1-byte body, outside `max_body_bytes` and the body timeout.
+
 The rules hold whatever a redirect function says. Each rule has a test. The
 full rules are at https://stario.dev/reference/client.
 
