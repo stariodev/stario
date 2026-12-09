@@ -3134,10 +3134,10 @@ cdef class CHttpProtocol(HttpConnection):
         # handler's ClientDisconnected apart from a client that left.
         if exchange is not None:
             exchange._server_closed = True
-        if self.active_exchange is not None:
-            self.active_exchange._server_closed = True
         try:
             if transport is None or transport.is_closing():
+                if self.active_exchange is not None:
+                    self.active_exchange._server_closed = True
                 self._abort_reading_and_pending()
                 return
 
@@ -3157,6 +3157,11 @@ cdef class CHttpProtocol(HttpConnection):
                 self._finish_protocol_span(status, span, method, path)
                 self._set_pause_reason(PAUSE_REJECTED, True)
                 return
+            # Not deferred: the connection closes now, under the active
+            # handler too. (A deferred error leaves the earlier responses
+            # to go out normally, so their handlers are not marked.)
+            if self.active_exchange is not None:
+                self.active_exchange._server_closed = True
 
             if exchange is not None and (
                 exchange._status_code >= 0 or exchange._completed
