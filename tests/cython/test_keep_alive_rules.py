@@ -701,6 +701,104 @@ async def test_trailer_flood_is_bounded_and_split_independent(split: str) -> Non
         await _finish(app, transport)
 
 
+HEAD_WIRE_ALLOWANCE = 16 * KIB  # protocol.pyx
+OWS_LINE = b"a:" + b" " * 15000 + b"x\r\n"
+
+
+def _feed_until_closed(proto, transport, pieces) -> int:
+    fed = 0
+    for piece in pieces:
+        if transport.is_closing() or transport.eof:
+            break
+        proto.data_received(piece)
+        fed += len(piece)
+    return fed
+
+
+@pytest.mark.parametrize("split", ["whole", "lines", "parts"])
+@pytest.mark.parametrize("where", ["head", "trailers"])
+async def test_whitespace_before_values_counts_against_the_budget(
+    split: str, where: str
+) -> None:
+    """Fields of ``a:``, 15 KB of spaces and ``x``: the spans are 2 bytes
+    each, the wire 15 KB. The budget counts the wire: 431 and close once
+    the head (or the trailers) pass ``max_header_bytes`` by 16 KiB."""
+    app = await _upload_app()
+
+    async def page(_c, w) -> None:
+        w.text("ran")
+
+    app.add(Route("GET /"), page)
+    proto, transport = _attach(app)
+    if where == "head":
+        start = b"GET / HTTP/1.1\r\nHost: t\r\n"
+    else:
+        start = (
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"3\r\nabc\r\n0\r\n"
+        )
+    flood = OWS_LINE * 100 + b"\r\n"
+    if split == "whole":
+        pieces = [start + flood]
+    elif split == "lines":
+        pieces = [start] + [OWS_LINE] * 100 + [b"\r\n"]
+    else:
+        pieces = [start] + [flood[i : i + 1000] for i in range(0, len(flood), 1000)]
+    try:
+        fed = _feed_until_closed(proto, transport, pieces)
+        await _settle(app)
+        assert response_statuses(transport.writes) == [431]
+        assert transport.is_closing()
+        if split != "whole":
+            assert fed <= 64 * KIB + HEAD_WIRE_ALLOWANCE + len(start) + len(OWS_LINE)
+    finally:
+        await _finish(app, transport)
+
+
+@pytest.mark.parametrize("where", ["head", "trailers"])
+async def test_one_endless_line_of_whitespace_is_bounded(where: str) -> None:
+    """``a:`` and spaces with no value and no line end: no span callback
+    comes, so the check after each read ends it."""
+    app = await _upload_app()
+    proto, transport = _attach(app)
+    if where == "head":
+        start = b"GET / HTTP/1.1\r\nHost: t\r\na:"
+    else:
+        start = (
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"3\r\nabc\r\n0\r\na:"
+        )
+    try:
+        fed = _feed_until_closed(proto, transport, [start] + [b" " * 1000] * 1000)
+        await _settle(app)
+        assert transport.is_closing()
+        assert fed <= 64 * KIB + HEAD_WIRE_ALLOWANCE + 2000
+    finally:
+        await _finish(app, transport)
+
+
+async def test_a_head_with_ordinary_whitespace_still_passes() -> None:
+    """Padding inside the budget is fine: 40 fields with 200 spaces each,
+    and a head whose spans fill most of the budget."""
+    app = App()
+
+    async def page(_c, w) -> None:
+        w.text("ok")
+
+    app.add(Route("GET /"), page)
+    proto, transport = _attach(app, max_header_bytes=16 * KIB)
+    try:
+        padded = b"".join(b"x-%d:" % i + b" " * 200 + b"v\r\n" for i in range(40))
+        proto.data_received(b"GET / HTTP/1.1\r\nHost: t\r\n" + padded + b"\r\n")
+        full = b"".join(b"x-%d: " % i + b"v" * 200 + b"\r\n" for i in range(60))
+        proto.data_received(b"GET / HTTP/1.1\r\nHost: t\r\n" + full + b"\r\n")
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200, 200]
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
 # --- 4. HTTP/1.0 keep-alive ---------------------------------------------------
 
 
