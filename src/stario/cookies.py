@@ -10,7 +10,6 @@ import hashlib
 import hmac
 import http.cookies
 import re
-import string
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -18,7 +17,8 @@ from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Any, Literal
 
-from stario._cookie_lines import morsels_from_lines as morsels_from_lines
+from stario._cookie_wire import cookie_pair
+from stario._cookie_wire import morsels_from_lines as morsels_from_lines
 from stario.exceptions import StarioError
 from stario.http.request import Request
 from stario.http.writer import Writer
@@ -27,32 +27,7 @@ from stario_cython.exchange import ParsedCookies
 
 _SAMESITE = frozenset(("lax", "strict", "none"))
 
-# The `Set-Cookie` line `http.cookies.SimpleCookie` writes, without building
-# a SimpleCookie and Morsel per call (most of set_cookie's cost): the same
-# legal-name set, value quoting, control-character check, and attribute order.
-_LEGAL_CHARS = string.ascii_letters + string.digits + "!#$%&'*+-.^_`|~:"
-_is_legal = re.compile(f"[{re.escape(_LEGAL_CHARS)}]+").fullmatch
-_QUOTE = {
-    n: f"\\{n:03o}"
-    for n in set(range(256)) - set(map(ord, _LEGAL_CHARS + " ()/<=>?@[]{}"))
-}
-_QUOTE.update({ord('"'): '\\"', ord("\\"): "\\\\"})
 _has_control = re.compile(r"[\x00-\x1F\x7F]").search
-# Morsel's reserved attribute names: a cookie may not be named one of them.
-_RESERVED = frozenset(
-    (
-        "expires",
-        "path",
-        "comment",
-        "domain",
-        "max-age",
-        "secure",
-        "httponly",
-        "version",
-        "samesite",
-        "partitioned",
-    )
-)
 
 
 def _cookie_line(
@@ -67,11 +42,8 @@ def _cookie_line(
     secure: bool,
 ) -> str:
     """`SimpleCookie` output for one cookie; `CookieError` where it raises one."""
-    if name.lower() in _RESERVED or not _is_legal(name):
-        raise http.cookies.CookieError(f"Illegal key {name!r}")
     text = str(value)
-    coded = text if _is_legal(text) else '"' + text.translate(_QUOTE) + '"'
-    parts = [f"{name}={coded}"]
+    parts = [cookie_pair(name, text)]
     # Morsel writes its attributes sorted by key and skips empty ones.
     if domain:
         parts.append(f"Domain={domain}")

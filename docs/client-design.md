@@ -737,7 +737,7 @@ Stage 5 (9 December) untangled the imports:
   is made, once, under a lock, and publish them with a release store, as
   the router's names now are too. So the client imports both extensions
   without the server.
-- The client reads `Set-Cookie` lines through `stario._cookie_lines`, not
+- The client reads `Set-Cookie` lines through `stario._cookie_wire`, not
   `stario.cookies` (`hashlib`, `hmac`). `stario.json` reads the GIL state
   without `sysconfig`. `pathlib` is imported only by `env_path`.
 

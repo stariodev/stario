@@ -31,7 +31,13 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Protocol
 
-from stario._cookie_lines import morsels_from_lines
+from stario._cookie_wire import (
+    LEGAL_CHARS,
+    RESERVED,
+    CookieError,
+    cookie_pair,
+    morsels_from_lines,
+)
 from stario.exceptions import StarioError
 
 # RFC 6265 section 6.1: at least 4096 bytes per cookie, 50 cookies per
@@ -45,14 +51,10 @@ MAX_ATTRIBUTE_BYTES = 1024
 
 # A cookie name this client stores and sends: a token (RFC 6265 section
 # 4.1.1), as `http.cookies` accepts one.
-_NAME = frozenset(
-    "!#$%&'*+-.^_`|~:0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-)
+_NAME = frozenset(LEGAL_CHARS)
 # Control characters other than HTAB (RFC 6265bis section 5.6): a cookie
 # whose value holds one is ignored; it could never go back on a request.
 _CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f]")
-# Attribute names `http.cookies` reserves: a cookie may not be called so.
-_RESERVED = frozenset(http.cookies.Morsel._reserved)  # type: ignore[attr-defined]
 
 
 class WireValue(str):
@@ -78,7 +80,7 @@ def parse_set_cookie(line: str) -> tuple[str, str, dict[str, str]] | None:
     pair, _, rest = line.partition(";")
     name, eq, value = pair.partition("=")
     name = name.strip(" \t")
-    if not eq or not name or not _NAME.issuperset(name) or name.lower() in _RESERVED:
+    if not eq or not name or not _NAME.issuperset(name) or name.lower() in RESERVED:
         return None
     if _CONTROL.search(value):  # RFC 6265bis 5.6: a control byte voids the line
         return None
@@ -96,16 +98,14 @@ def parse_set_cookie(line: str) -> tuple[str, str, dict[str, str]] | None:
 def _pair(name: str, value: str) -> str:
     if type(value) is WireValue:
         return f"{name}={value}"
-    jar = http.cookies.SimpleCookie()
     try:
-        jar[name] = value
-    except http.cookies.CookieError as exc:
+        return cookie_pair(name, value)
+    except CookieError as exc:
         raise StarioError(
             "Invalid cookie name or value",
             context={"name": name},
             help_text="Cookie names and values must follow RFC 6265 rules.",
         ) from exc
-    return jar[name].OutputString()
 
 
 def parse_set_cookie_headers(set_cookie_values: Iterable[str]) -> dict[str, str]:

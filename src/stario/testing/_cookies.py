@@ -3,7 +3,7 @@
 The code behind `stario.testing.cookies`, deprecated and gone in 6.0.
 """
 
-from stario._cookie_lines import morsels_from_lines
+from stario._cookie_wire import morsels_from_lines
 from stario.http.client._cookies import (
     parse_set_cookie_headers,
     serialize_cookie_header,
