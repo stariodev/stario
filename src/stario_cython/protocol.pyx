@@ -166,6 +166,7 @@ from stario_cython.nghttp2 cimport (
     NGHTTP2_INTERNAL_ERROR,
     NGHTTP2_PROTOCOL_ERROR,
     NGHTTP2_CANCEL,
+    NGHTTP2_REFUSED_STREAM,
     NGHTTP2_ENHANCE_YOUR_CALM,
     NGHTTP2_NO_ERROR,
     NGHTTP2_NV_FLAG_NONE,
@@ -262,6 +263,13 @@ cdef enum:
     H2_DEFERRED_MAX = 1024 * 1024
 
 cdef bytes H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+# A handler whose client left (HTTP/2 stream closed, or the connection lost)
+# runs on and its writes go nowhere. A ``w.write()`` that comes later than
+# this after the client left cancels the handler: it writes on without
+# checking ``c.disconnected``, and would otherwise run (and hold an HTTP/2
+# stream slot) for ever. The default graceful shutdown timeout. A handler
+# that only works, or ends with ``respond()`` / ``end()``, is never cut.
+cdef double GONE_WRITE_GRACE = 5.0
 cdef object _settings_lock = Lock()
 cdef object _asyncio_Task = asyncio.Task
 cdef object _task_done = asyncio.Task.done
@@ -289,12 +297,6 @@ cdef inline bint _task_clean(object task):
     except BaseException:
         return False
     return True
-
-
-def _cancel_unless_cancelling(task):
-    """Cancel ``task`` unless an ``alive()`` cancel is already in flight."""
-    if not task.done() and task.cancelling() == 0:
-        task.cancel()
 
 
 cdef Py_ssize_t _h2_unsent(RequestExchange ex) noexcept:
@@ -599,7 +601,7 @@ cdef int _h2_on_header(
             # without validating it. No client sends such a block by
             # accident, and each one still cost a decode up to the cutoff:
             # they draw from the reset budget too.
-            proto._h2_count_cancelled_handler()
+            proto._h2_count_abandoned_stream()
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
     except Exception:
         _log.exception("HTTP/2 stream callback failed; resetting the stream")
@@ -1062,6 +1064,10 @@ cdef class CHttpProtocol(HttpConnection):
     # 0.0 = arm on the next tick; the final GOAWAY goes out at the deadline.
     cdef double h2_goaway_deadline
     cdef double h2_cancel_tokens
+    # Handler tasks of this connection that still run, whether or not their
+    # stream is still open (Go's rule, CVE-2023-39325). A new stream that
+    # would take it past H2_MAX_CONCURRENT is refused (REFUSED_STREAM).
+    cdef readonly Py_ssize_t h2_running
     # Body bytes held by streams whose handler has not been dispatched yet.
     cdef Py_ssize_t h2_deferred_bytes
     cdef double h2_cancel_ts
@@ -1118,6 +1124,7 @@ cdef class CHttpProtocol(HttpConnection):
         self.h2_in_send = False
         self.h2_cancel_tokens = H2_RST_BURST
         self.h2_cancel_ts = 0.0
+        self.h2_running = 0
         self.h2_deferred_bytes = 0
         self.h2_goaway_sent = False
         self.h2_goaway_pending = False
@@ -1288,12 +1295,13 @@ cdef class CHttpProtocol(HttpConnection):
         # loss (both route through RequestExchange.c_abort).
         if ex._stream_disc is None:
             ex._stream_disc = self.loop.create_future()
-            if self.closed and not ex._stream_disc.done():
+            if (self.closed or ex._client_gone) and not ex._stream_disc.done():
                 ex._stream_disc.set_result(None)
         return ex._stream_disc
 
     def connection_lost(self, exc):
         cdef RequestExchange exchange
+        cdef double now = self.loop.time()
         self.closed = True
         self._cancel_timeout()
         self.h2_goaway_pending = False
@@ -1311,7 +1319,7 @@ cdef class CHttpProtocol(HttpConnection):
             # still be in flight: the exchange may recycle once its handler
             # and response are done.
             exchange._h2_outbound = False
-            exchange.c_abort()
+            exchange.c_client_gone(now)
             if not exchange.handler_started:
                 exchange.cancel_before_start()
         self.h2_streams.clear()
@@ -1320,7 +1328,7 @@ cdef class CHttpProtocol(HttpConnection):
             self.idle_exchange.recycle()
             self.idle_exchange = None
         if self.reading_exchange is not None:
-            self.reading_exchange.c_abort()
+            self.reading_exchange.c_client_gone(now)
         for exchange in self.pending_exchanges:
             exchange.cancel_before_start()
         self.pending_exchanges.clear()
@@ -1330,7 +1338,7 @@ cdef class CHttpProtocol(HttpConnection):
         ):
             self.reading_exchange.cancel_before_start()
         if self.active_exchange is not None:
-            self.active_exchange.c_abort()
+            self.active_exchange.c_client_gone(now)
 
         if self.disconnect is not None and not self.disconnect.done():
             self.disconnect.set_result(None)
@@ -1978,7 +1986,12 @@ cdef class CHttpProtocol(HttpConnection):
         """A future to await before writing more, or None to go ahead."""
         cdef object fut
         cdef object transport = self.transport
-        if self.closed or transport is None or transport.is_closing():
+        if (
+            self.closed
+            or exchange._client_gone
+            or transport is None
+            or transport.is_closing()
+        ):
             return None
         if self.pause_reasons & PAUSE_WRITE:
             fut = self.loop.create_future()
@@ -3184,6 +3197,20 @@ cdef class CHttpProtocol(HttpConnection):
             return
         if self.transport is None or self.transport.is_closing():
             return
+        if self.h2_running >= H2_MAX_CONCURRENT:
+            # Go's rule (CVE-2023-39325): handlers that still run count
+            # against SETTINGS_MAX_CONCURRENT_STREAMS, also after their stream
+            # closed. Go queues the stream; this refuses it, which a client
+            # may retry (RFC 9113 8.7). Refusing keeps memory bounded with no
+            # queue to bound: the stream holds no handler, its exchange
+            # recycles at the close, and nghttp2 already caps open streams.
+            # So one connection holds at most H2_MAX_CONCURRENT open streams
+            # plus H2_MAX_CONCURRENT handlers. Only resets fill the count
+            # past the open streams, so the refusal draws from their budget.
+            self._h2_reject_stream(ex._h2_stream_id, NGHTTP2_REFUSED_STREAM)
+            self._h2_count_abandoned_stream()
+            self._h2_send()
+            return
         self._h2_settle(ex)
         try:
             self._bind_request(ex)
@@ -3191,6 +3218,31 @@ cdef class CHttpProtocol(HttpConnection):
         except Exception:
             _log.exception("Failed to dispatch request")
             self._h2_fail_stream(ex._h2_stream_id)
+            return
+        if ex._handler_task is not None and not ex.handler_done:
+            # An eager handler that already returned is not counted;
+            # handler_finished() takes the count back.
+            ex._h2_running = True
+            self.h2_running += 1
+
+    cdef void h2_handler_ended(self, RequestExchange ex):
+        self.h2_running -= 1
+
+    cdef void gone_write(self, RequestExchange ex):
+        """``w.write()`` after the client left (both protocols).
+
+        One clock read on this path only: no timer per stream, and it works
+        when no tick runs (the connection is gone from ``Connections``, or
+        ``timeout_cleanup="off"``).
+        """
+        cdef object task = ex._handler_task
+        if task is None or _task_done(task):
+            return
+        if self.loop.time() - ex._gone_at <= GONE_WRITE_GRACE:
+            return
+        # Not over a cancel in flight (alive(), drain): one is enough.
+        if task.cancelling() == 0:
+            task.cancel()
 
     cdef void _h2_begin_stream(self, int32_t stream_id):
         cdef RequestExchange ex
@@ -3497,21 +3549,21 @@ cdef class CHttpProtocol(HttpConnection):
 
         if not ex._completed:
             task = ex._handler_task
-            ex.c_abort()
             if task is not None and not task.done():
-                # alive() already cancelled through the stream disconnect
-                # future; a second bare cancel here would escape __aexit__
-                # as a foreign CancelledError, so defer it one tick.
-                if ex._stream_disc is not None:
-                    self.loop.call_soon(_cancel_unless_cancelling, task)
-                else:
-                    # Recycle from on_handler_done after CancelledError so
-                    # the handler cannot touch a pooled exchange.
-                    task.cancel()
-                self._h2_count_cancelled_handler()
+                # Go's model: the client leaving is a signal, not a cancel.
+                # c.disconnected turns True and every disconnect wait wakes
+                # (an alive() block cancels itself, as on HTTP/1.1); writes
+                # go nowhere and the handler runs on until it returns. The
+                # exchange is not recycled before that: _maybe_recycle waits
+                # for handler_done, set by on_handler_done. The handler still
+                # counts in h2_running, so it holds its stream slot.
+                ex.c_client_gone(self.loop.time())
+                self._h2_count_abandoned_stream()
             elif not ex.handler_started:
+                ex.c_abort()
                 ex.cancel_before_start()
             else:
+                ex.c_abort()
                 ex._completed = True
                 # A finished task whose done-callback is still queued
                 # recycles from that callback, not here.
@@ -3523,17 +3575,18 @@ cdef class CHttpProtocol(HttpConnection):
         if not self.h2_streams and not self.rejected:
             self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
 
-    cdef void _h2_count_cancelled_handler(self):
+    cdef void _h2_count_abandoned_stream(self):
         """Rate-limit streams the server had to give up on.
 
-        Called for a stream that closes while its handler is running, and
-        for a header block rejected or cut off mid-way.
+        Called for a stream that closes while its handler is running, for a
+        stream refused because too many handlers still run, and for a header
+        block rejected or cut off mid-way.
 
         nghttp2's reset limit counts RST_STREAM frames the client sends. A
         client can also make the server reset a stream it already dispatched
         (MadeYouReset, CVE-2025-8671: a DATA frame past content-length,
-        malformed trailers, a window overflow), which starts and cancels a
-        handler per stream under any concurrency limit. Both kinds draw
+        malformed trailers, a window overflow), which starts a handler per
+        stream and frees its stream slot at once. Both kinds draw
         from this bucket; an empty one ends the connection.
         """
         cdef double now

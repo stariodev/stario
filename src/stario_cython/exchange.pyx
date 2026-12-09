@@ -229,6 +229,12 @@ cdef class HttpConnection:
     cdef void h2_handler_finished(self, RequestExchange ex):
         pass
 
+    cdef void h2_handler_ended(self, RequestExchange ex):
+        pass
+
+    cdef void gone_write(self, RequestExchange ex):
+        pass
+
 
 cdef class Ticked:
     """Something with deadlines that a loop's ``Connections`` tick compares.
@@ -982,6 +988,9 @@ cdef class RequestExchange:
         self._h2_send_deadline = 0.0
         self._h2_body_mark = -1
         self._stream_disc = None
+        self._client_gone = False
+        self._gone_at = 0.0
+        self._h2_running = False
         self._h2_date_line = None
         self._h2_date_bare = None
         self._req_content_length = -1
@@ -1622,6 +1631,8 @@ cdef class RequestExchange:
         self._discard_body = False
         self.handler_done = False
         self.handler_started = False
+        self._client_gone = False
+        self._h2_running = False
         # A connection is H1 or H2 for life. Skip the H2 block on H1 reuse.
         # An H2 exchange recycled onto this thread still has _http2 set.
         if self._http2:
@@ -1927,6 +1938,10 @@ cdef class RequestExchange:
 
     cdef void handler_finished(self):
         self.handler_done = True
+        if self._h2_running:
+            # Before recycle: the connection stops counting this handler.
+            self._h2_running = False
+            self._connection.h2_handler_ended(self)
         if self._body_active and not self._body_complete:
             self._discard_body = True
             self._cached = None
@@ -2319,7 +2334,7 @@ cdef class RequestExchange:
         cdef object part
         cdef const unsigned char* native_out = NULL
         cdef size_t native_len = 0
-        if self._t_is_closing():
+        if self._client_gone or self._t_is_closing():
             if not self._completed:
                 self._completed = True
                 self._done()
@@ -2571,7 +2586,7 @@ cdef class RequestExchange:
         cdef Headers headers = self.headers
         cdef object raw_length
         cdef list nva
-        if self._t_is_closing():
+        if self._client_gone or self._t_is_closing():
             return self
         if self._status_code >= 0:
             raise StarioRuntime(
@@ -2676,8 +2691,12 @@ cdef class RequestExchange:
         cdef object part
         cdef const unsigned char* native_out = NULL
         cdef size_t native_len = 0
-        if self._t_is_closing():
+        if self._client_gone or self._t_is_closing():
             self._free_compressors()
+            if self._client_gone:
+                # Writing on to a client that left: past the grace, the
+                # handler is cancelled (it does not check c.disconnected).
+                self._connection.gone_write(self)
             return self
         if self._completed:
             if self._head_request:
@@ -2807,7 +2826,7 @@ cdef class RequestExchange:
         cdef size_t native_len = 0
         if self._completed:
             return
-        if self._t_is_closing():
+        if self._client_gone or self._t_is_closing():
             self._free_compressors()
             self._completed = True
             self._done()
@@ -3292,6 +3311,21 @@ cdef class RequestExchange:
         self._wake()
         self._maybe_recycle()
         return 0
+
+    cdef void c_client_gone(self, double now):
+        """The client left while this request is open: a signal, not a cancel.
+
+        ``c.disconnected`` turns True, every disconnect wait wakes (``alive()``
+        cancels its own block), writes go nowhere, and body reads fail as on
+        an HTTP/1.1 disconnect. The handler runs on until it returns. The
+        exchange recycles only after that (``handler_done``).
+        """
+        if not self._client_gone:
+            self._client_gone = True
+            self._gone_at = now
+        self._h2_pending = b""
+        self._h2_pending_off = 0
+        self.c_abort()
 
     cdef void c_abort(self):
         wake_waiters(self._drain_waiters)
@@ -3954,7 +3988,7 @@ cdef class RequestHandle:
         cdef RequestExchange ex = self._ex
         cdef object fut
         if ex is not None and (ex._http2 or ex._head_request):
-            if ex._head_request and ex._completed:
+            if ex._client_gone or (ex._head_request and ex._completed):
                 return True
             fut = ex._stream_disc
             if fut is not None and fut.done():
@@ -3978,7 +4012,7 @@ cdef class RequestHandle:
         if ex is None:
             return True
         # A reset stream sets this before the connection itself closes.
-        if ex._abort_reason == ABORT_DISCONNECTED:
+        if ex._client_gone or ex._abort_reason == ABORT_DISCONNECTED:
             return True
         # close() flips is_closing before connection_lost runs.
         transport = ex._transport

@@ -176,6 +176,8 @@ cdef class HttpConnection:
     cdef void h2_end(self, RequestExchange ex)
     cdef void h2_abort(self, RequestExchange ex)
     cdef void h2_handler_finished(self, RequestExchange ex)
+    cdef void h2_handler_ended(self, RequestExchange ex)
+    cdef void gone_write(self, RequestExchange ex)
 
 cdef class Ticked:
     """Something with deadlines that a loop's ``Connections`` tick checks (client side)."""
@@ -381,6 +383,14 @@ cdef class RequestExchange:
     cdef Py_ssize_t _h2_body_mark
     # Stream-scoped disconnect future, resolved when this stream dies (HTTP/2).
     cdef object _stream_disc
+    # The client left while the handler runs (an HTTP/2 stream closed, or
+    # the connection was lost): writes go nowhere, ``c.disconnected`` is True.
+    cdef bint _client_gone
+    # ``loop.time()`` when the client left; a ``write()`` past
+    # ``GONE_WRITE_GRACE`` after it cancels the handler.
+    cdef double _gone_at
+    # Counted in the connection's ``h2_running`` until the handler task ends.
+    cdef bint _h2_running
     cdef object _h2_date_line
     cdef object _h2_date_bare
     cdef object _handler_task
@@ -460,6 +470,7 @@ cdef class RequestExchange:
     cdef int c_feed(self, const char* at, size_t length) noexcept
     cdef int c_complete(self) noexcept
     cdef void c_abort(self)
+    cdef void c_client_gone(self, double now)
     cdef void _clear_body_storage(self) noexcept
     cdef char* _body_ptr(self) noexcept
     cdef int _body_reserve(self, Py_ssize_t need) noexcept

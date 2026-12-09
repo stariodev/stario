@@ -399,14 +399,13 @@ async def test_h2_no_rst_stream_after_client_reset() -> None:
     started = asyncio.Event()
     aborted = asyncio.Event()
 
-    async def page(_c, w) -> None:
+    async def page(c, w) -> None:
         started.set()
-        try:
-            await asyncio.sleep(5)
-        except asyncio.CancelledError:
-            w.abort()
-            aborted.set()
-            raise
+        # The reset does not cancel the handler; it sees the client leave.
+        while not c.disconnected:
+            await asyncio.sleep(0.01)
+        w.abort()
+        aborted.set()
 
     app.add(Route("GET /"), page)
     async with running_server(app) as port:
