@@ -95,7 +95,8 @@ def start_request(
     """
     target, authority = wire_target(request.url)
     if absolute:
-        target = request.url.encode("ascii")
+        # The fragment is the caller's (RFC 9110 4.2.4): never on the wire.
+        target = request.url.partition("#")[0].encode("ascii")
     content = request.content
     stream: AsyncIterable[bytes] | None = None
     body: bytes | None

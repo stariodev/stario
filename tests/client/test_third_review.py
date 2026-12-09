@@ -5,11 +5,17 @@ Each test failed on the reviewed commit (dce4dba).
 
 from __future__ import annotations
 
+import asyncio
+import socket
+from typing import Any
+
 import pytest
 
-from stario.http.client import ProtocolError, Request
+from stario import App, Context, Route, Writer
+from stario.http.client import Client, ProtocolError, Request, Transport
 from stario.http.client._models import Response
 from stario.http.headers import Headers
+from tests.client.net import connect_proxy, serve_app
 
 # -- repr --------------------------------------------------------------------
 
@@ -101,3 +107,38 @@ async def test_iter_lines_counts_the_line_without_its_cr() -> None:
         await _lines(response, 10)
     response, _ = _streamed(b"0123456789", b"\r", b"\n", b"0123456789\r\n")
     assert await _lines(response, 10) == ["0123456789", "0123456789"]
+
+
+# -- HTTP proxy: absolute form ---------------------------------------------------
+
+
+async def test_a_fragment_never_reaches_an_http_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hand-built `Request` with `#frag`: 5.10.0 sent it in the absolute target."""
+    loop = asyncio.get_running_loop()
+    real = loop.getaddrinfo
+
+    async def lookup(host: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(host, str) and host.endswith(".test"):
+            raise socket.gaierror(socket.EAI_NONAME, "not known")
+        return await real(host, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "getaddrinfo", lookup)
+    app = App()
+
+    async def show(c: Context, w: Writer) -> None:
+        w.text(c.req.path)
+
+    app.add(Route("GET /show"), show)
+    async with serve_app(app) as served, connect_proxy(served.port) as proxy:
+        transport = Transport(proxy=proxy.url)
+        async with Client(transport=transport) as api:
+            response = await api.send(
+                Request("GET", "http://api.example.test:8080/show?q=1#frag")
+            )
+            assert response.status_code == 200
+            await response.aclose()
+        await transport.aclose()
+    head = proxy.heads[0].decode()
+    assert head.startswith("GET http://api.example.test:8080/show?q=1 HTTP/1.1\r\n")
