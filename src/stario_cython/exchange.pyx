@@ -1777,6 +1777,8 @@ cdef class RequestExchange:
         - More than SMALL_BODY of a declared body is still unsent, or a
           chunked body is unfinished and unread: close instead of reading
           it (RFC 9112 9.6; Go's ``maxPostHandlerReadBytes``).
+        - A read of the body failed (over its limit, or stalled): close,
+          as Go's ``requestTooLarge``.
         - HTTP/1.0 asked for keep-alive and the response has a known
           length: say ``keep-alive``, or the client closes after each
           response (RFC 9112 C.2.2). A handler's own field is kept.
@@ -1785,7 +1787,9 @@ cdef class RequestExchange:
         if _app_shutting_down(self._connection, self.app):
             close = True
         elif self._keep_alive and self._body_active and not self._body_complete:
-            if self._expected_size >= 0:
+            if self._abort_reason != ABORT_NONE:
+                close = True
+            elif self._expected_size >= 0:
                 close = self._expected_size - self._total_read > SMALL_BODY
             else:
                 close = self._consumed_as == CONSUMED_NONE
