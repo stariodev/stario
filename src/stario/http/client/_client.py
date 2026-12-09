@@ -117,7 +117,8 @@ class Client(metaclass=Shared):
       included); `None` means none.
     - `idle_timeout`: the longest gap between bytes (default: no limit).
     - `follow_redirects`: off by default; `True`, or a function
-      `(next_request, history) -> bool`. `max_redirects` caps the chain.
+      `(next_request, history) -> bool`. `max_redirects` (10) counts the redirects
+      followed, as httpx does (Go stops after 10 requests, 9 redirects).
     - `cookies`: `True` for a jar in memory, or a `CookieJar`; none by default.
       (Any object with `cookies_for` and `store`, as `CookieJar` has, works.)
     - `max_response_bytes`: the largest whole body, counted decoded;

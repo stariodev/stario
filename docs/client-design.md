@@ -29,7 +29,7 @@ structure comes from Go's `net/http`.
 | Go | `RoundTripper`: request in, response out. It must not interpret the response, follow redirects, or touch cookies. An error means "no response". | The same contract, as a function type. Client middleware wraps it, as server middleware wraps a handler. |
 | Go | `Client.Timeout` covers connect, redirects and the body. Zero means none, the best-known mistake in Go clients. | One `timeout` with that meaning. The default is 30 s, never "none". |
 | Go | The caller must close and drain `Response.Body`. | A response is whole by default. A stream is a context manager, so it cannot leak. |
-| Go | Redirects: followed, at most 10. `Authorization` and `Cookie` are dropped when the redirect leaves the domain. | Off by default (as httpx). When on: at most 10, the same header rule, and a function can decide. |
+| Go | Redirects: followed, stopping after 10 requests (so 9 redirects). `Authorization` and `Cookie` are dropped when the redirect leaves the domain. | Off by default (as httpx). When on: at most 10 redirects followed (`max_redirects`, counted as httpx counts), the same header rule, and a function can decide. |
 | Go | `Jar == nil` means no cookies. | The same. |
 | Go | A request is retried only on a reused connection, when it is idempotent and its body can be sent again. | The same rule, plus HTTP/2 streams the server did not process. |
 | Go | Proxies come from the environment. | The same, with `trust_env=False` to turn it off. |
@@ -95,7 +95,7 @@ one reader, as `max_response_bytes` bounds one whole body.
 | `timeout` | 30 s | One whole exchange. `None` is allowed and has to be written. |
 | `idle_timeout` | none | The longest gap between bytes, for long streams that must not stall. |
 | `follow_redirects` | `False` | `True`, or a function `(next_request, history) -> bool`. |
-| `max_redirects` | 10 | Go's number. |
+| `max_redirects` | 10 | Redirects followed, as in httpx. Go stops after 10 requests, which is 9 redirects: ours is one more. |
 | `cookies` | none | `True` for a jar in memory, or a `CookieJar`. Every loop shares the jar. |
 | `max_response_bytes` | 10 MiB | For whole responses. Streams are not limited. |
 | `middleware` | none | See below. |
@@ -112,14 +112,23 @@ Redirects, when on, follow these rules whatever the function says:
   `Proxy-Authorization` are dropped. Other headers follow: this is stated in
   the changelog as a rule an app must act on.
 - A redirect from `https` to `http` is not followed.
-- 303 becomes a GET. 301 and 302 turn a POST into a GET. 307 and 308 repeat
-  the body only if it can be sent again.
+- 301, 302 and 303 drop the body. 303 turns any method but HEAD into a GET.
+  301 and 302 turn any method but GET and HEAD into a GET (RFC 9110 sections
+  15.4.2 and 15.4.3, Go's rule), so a `PUT` body never follows a 302 to
+  another origin. 307 and 308 repeat the body only if it can be sent again.
+- A hop's body is read up to 2 KiB (Go's maxBodySlurpSize). If it ends
+  within that, it is the hop's `content` in `history`. If not, the HTTP/1.1
+  connection closes or the HTTP/2 stream resets, and the hop's `content` is
+  empty.
 - A 3xx with an empty `Location`, or a scheme other than `http` or `https`,
   is not followed.
 
 The jar never lets a response over `http` replace, remove or evict a cookie
-set with `Secure`. The jar has no public-suffix list: it refuses a
-single-label `Domain` unless it is the host, and goes no further.
+set with `Secure`. The jar ships no public-suffix list (import memory is
+budgeted): it refuses a single-label `Domain` unless it is the host. A
+caller passes `CookieJar(public_suffix=check)`: a `Domain` that is a public
+suffix is then ignored, or host-only when it is the request host (RFC 6265
+section 5.3 step 5).
 
 ### Transport: connections
 
@@ -132,6 +141,7 @@ single-label `Domain` unless it is the host, and goes no further.
 | `idle_connection_timeout` | 90 s | Go's number. |
 | `ping_after`, `ping_timeout` | 15 s, 15 s | HTTP/2: a connection with open streams that hears nothing gets a ping. No answer closes it. |
 | `max_connections_per_host` | none | As in Go. Counted per loop. A request over the limit waits. |
+| `max_idle_connections_per_host` | 100 | Go's MaxIdleConnsPerHost and MaxIdleConns. Counted per loop and origin; a finished HTTP/1.1 connection over it closes. `None` keeps all. HTTP/2 is not affected. |
 | `proxy` | environment | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, read once. HTTP proxies with `CONNECT`, no SOCKS. |
 | `max_header_bytes` | 64 KiB | A larger response head fails. |
 
@@ -159,7 +169,10 @@ Five errors: `TimeoutError` (the builtin), `ConnectError`, `ProtocolError`,
 `ClientError`, a `RuntimeError`, so existing `except RuntimeError` tests hold.
 
 The transport retries once, silently, only where nothing can happen twice
-(Go's rule, plus HTTP/2 streams the server did not process). It never
+(Go's rule, plus HTTP/2 streams the server did not process): a reused
+connection that failed before any response byte, for an idempotent method or
+a request with an `Idempotency-Key` or `X-Idempotency-Key` header; any
+method when nothing was written. A stream body is never sent twice. It never
 retries on a status code: whether a 429 is safe to repeat is the caller's
 knowledge, and a five-line middleware. With `span=c.span` a request is a
 `client.request` step. The query and the headers are not recorded: they
@@ -178,7 +191,10 @@ else, with no setting.
   no pool to size.
 - **HTTP/1.1: a pool, one request per connection,** and no pipelining. A
   finished connection returns to the pool and closes after
-  `idle_connection_timeout`.
+  `idle_connection_timeout`, or at once when the origin already holds
+  `max_idle_connections_per_host`.
+- **TCP keepalive** is on for every client socket: probes after 30 s idle, as
+  in Go's DefaultTransport dialer.
 - **Memory has a bound.** Body bytes are acknowledged to the server only as
   the caller reads them. An unread stream holds at most its 1 MiB window.
   One connection holds at most 16 MiB unread.
@@ -614,7 +630,11 @@ and a closed connection.
   character are refused. So are a method, header name, header value or
   multipart name with a CR, an LF or a control character.
 - `Host` and `:authority` come from the URL. A caller cannot set
-  `Content-Length` or `Transfer-Encoding`. `Accept-Encoding` is added unless
+  `Content-Length` or `Transfer-Encoding`, except that a streamed body (an
+  async iterable) may declare its length with one `content-length` of plain
+  digits. The body then goes with that length and no chunked framing, and a
+  stream that yields fewer or more bytes fails (`ProtocolError`, connection
+  closed or stream reset) before any byte past the length is sent. `Accept-Encoding` is added unless
   set, and `User-Agent` is `stario/<version>` unless set.
 
 ### Responses
@@ -632,8 +652,9 @@ and a closed connection.
 - A body shorter than its `Content-Length`, or a connection closed
   mid-chunk, fails. A body with no framing is whole only after a verified
   close (TLS `close_notify`, or a clean TCP close).
-- Decoding covers zstd, Brotli, gzip and deflate. An unknown
-  `Content-Encoding` is returned as it is. Trailers are read and dropped.
+- Decoding covers zstd, Brotli, gzip and deflate; the response then has no
+  `Content-Encoding` and no `Content-Length` (as Go), and `decoded_from` names
+  the encoding. An unknown `Content-Encoding` is returned as it is. Trailers are read and dropped.
 
 ### HTTP/2
 

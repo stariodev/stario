@@ -82,7 +82,8 @@ full rules are at https://stario.dev/reference/client.
   any second `Content-Length` field (even an equal one) and a list value.
 - The client refuses a URL with a user name, a CR or LF in a header, an
   odd host name, and a `Host`, `Content-Length` or `Transfer-Encoding`
-  header from the caller: the client writes those three itself.
+  header from the caller: the client writes those three itself (only a
+  streamed body may declare its own `Content-Length`).
 - Cookies follow RFC 6265, and the jar has size limits.
 - Bytes nobody asked for close the connection.
 - Error messages show a URL without its query string and credentials.
@@ -99,8 +100,9 @@ What the client does not do, so an app has to:
   `127.0.0.1`, `10.0.0.0/8` and `169.254.169.254` like any address. A check
   of the URL text is not enough: the resolver reads `http://127.1/` as
   `127.0.0.1`, and a name can resolve to a private address.
-- **No public-suffix list.** The jar cannot know that `co.uk` is a public
-  suffix. A client with `cookies=True` should talk to sites the app trusts.
+- **No public-suffix list by default.** The jar cannot know that `co.uk` is a
+  public suffix unless the app passes `CookieJar(public_suffix=...)`. A client
+  with `cookies=True` should talk to sites the app trusts.
 - **Only three headers are dropped on a redirect to another origin.**
   `authorization`, `cookie` and `proxy-authorization` do not follow. Any
   other header of the call, such as `x-api-key`, does. Put a key in the
@@ -274,6 +276,70 @@ and is removed in 6.0. `TestClient` used the normal way does not warn.
     `HeaderMap`, `QueryParamInput`, `QueryScalar`, `QueryValue`: annotate
     with `Mapping[str, str]` and the like;
   - `types.Headers`: import it from `stario.http.headers`.
+
+### Client, aligned with Go's net/http
+
+Nine changes to the client before 5.10 is tagged. Each has a test in
+`tests/client/test_go_alignment.py`. `TestClient` keeps its 5.9 behaviour
+for the redirect hop body, the redirect methods and the decoded headers.
+
+Added:
+
+- **`Transport(max_idle_connections_per_host=100)`** (Go's MaxIdleConnsPerHost
+  and MaxIdleConns). A finished HTTP/1.1 connection released over the cap is
+  closed, so a burst of N parallel calls no longer leaves N connections open
+  for 90 s. Counted per event loop and per origin. `None` keeps all, `0`
+  keeps none. HTTP/2 is one connection per origin and is not affected.
+- **A streamed upload with a known length.** With `content=` an async
+  iterable and a `content-length` header (one value, plain digits), the
+  body goes out with that length and no chunked framing, on HTTP/1.1 and
+  HTTP/2. A stream that yields fewer or more bytes raises `ProtocolError`
+  and closes the connection or resets the stream; no byte past the declared
+  length is sent. `content-length` stays refused with a bytes body, with
+  no body, and in `TestClient` the same way; `transfer-encoding` and `host`
+  stay refused.
+- **`CookieJar(public_suffix=...)`:** a function `(domain) -> bool`. A
+  `Set-Cookie` whose `Domain` is a public suffix is ignored, or host-only
+  when it is the request host (RFC 6265 section 5.3, step 5). Stario ships no
+  list: build the function from the `publicsuffixlist` package (see the
+  class docstring). With no function, nothing changes.
+- **`Response.decoded_from`:** the encoding the client decoded the body from
+  (`"gzip"`, `"br"`, `"zstd"`, `"deflate"`), else `None`.
+
+Changed:
+
+- **A redirect hop's body is read up to 2 KiB** (Go's maxBodySlurpSize). A
+  body that ends within it is kept as the hop's `content` in `history`. A
+  longer one closes the HTTP/1.1 connection or resets the HTTP/2 stream, and
+  the hop's `content` is empty. Before, a hop was read whole, up to
+  `max_response_bytes`, and a large one raised `ResponseTooLarge`.
+- **A decoded response has no `Content-Encoding` and no `Content-Length`**
+  in `response.headers` (Go does the same), so that forwarded headers match
+  the body in hand. This happens when the first body byte arrives, as the
+  decoder is chosen. An app that reads these headers after a call reads
+  `response.decoded_from` instead.
+- **Retries:** `X-Idempotency-Key` counts as `Idempotency-Key`. A request
+  that failed on a reused connection before any byte was written is retried
+  once for any method, when its body is empty or bytes. A stream body is
+  never retried. The rule for a request that was sent is unchanged.
+- **TCP keepalive:** every client socket sets SO_KEEPALIVE, with probes
+  after 30 s idle and every 30 s where the platform names the option
+  (Go's DefaultTransport dialer).
+- **A redirect drops the body on 301, 302 and 303 for every method,** as
+  Go does (a GET or HEAD body included). `max_redirects` counts redirects
+  followed (10 by default, as httpx does); Go stops after 10 requests, which
+  is 9 redirects.
+
+Security:
+
+- **301 and 302 turn any method but GET and HEAD into a GET with no body**
+  (RFC 9110 sections 15.4.2 and 15.4.3, Go's rule). Before, only POST did, so
+  a `PUT` or `DELETE` body went along with a 302 to another origin. 303
+  turns any method but HEAD into a GET; 307 and 308 keep the method and
+  resend only a body that can be sent again. `content-type` and
+  `content-length` go with the body.
+- **Never a byte past a declared stream length** (request smuggling): the
+  writer stops and fails first.
 
 ## 5.9.0 - 2026-11-24
 
