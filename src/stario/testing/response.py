@@ -8,11 +8,11 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Literal, Self
 from uuid import UUID
 
+from stario._deprecate import warn_deprecated
 from stario.http.client._cookies import parse_set_cookie_headers
 from stario.http.client._errors import ClientError
 from stario.http.client._models import MAX_EVENT_BYTES, Response, StatusError
 from stario.http.headers import Headers
-from stario.testing._deprecated import warn_deprecated
 from stario.testing._events59 import CompatEvents
 from stario.testing.models import ClientRequest
 

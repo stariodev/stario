@@ -9,7 +9,7 @@ in `stario.testing._wire` until 6.0.
 
 from typing import TYPE_CHECKING, Any
 
-from stario.testing._deprecated import warn_deprecated
+from stario._deprecate import warn_deprecated
 
 if TYPE_CHECKING:
     from stario.testing._wire import (
