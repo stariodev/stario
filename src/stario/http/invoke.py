@@ -5,7 +5,8 @@ HTTP when nothing was sent; everything else is recorded and becomes a 500.
 A write-then-raise keeps the bytes already on the wire. Cancellation still aborts.
 A handler that returns with no bytes is a span error while the client is still
 connected. A client that already left is not: abort, mark the span with
-`request.client_left`, and do not fail or log.
+`request.client_left`, and do not fail or log. The same holds for a handler
+that ends with `ClientDisconnected` because its client left.
 Without a recording span the failure falls back to the `stario.http` logger —
 otherwise the crash would leave no trace at all.
 """
@@ -16,7 +17,12 @@ import asyncio
 import logging
 from typing import Any
 
-from stario.exceptions import RedirectException, RequestBodyError, StarioError
+from stario.exceptions import (
+    ClientDisconnected,
+    RedirectException,
+    RequestBodyError,
+    StarioError,
+)
 from stario.http.context import Context
 from stario.http.writer import Writer
 from stario.telemetry.core import Span
@@ -113,7 +119,14 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
             w.abort()
     else:
         exc = task.exception()
-        if exc is not None:
+        if isinstance(exc, ClientDisconnected) and _client_left(c, w):
+            # A body read, or a write or drain past the grace, found the
+            # client gone: a quiet end, as a cancel by alive() is.
+            if record:
+                span.attr("request.client_left", True)
+            if not w.completed:
+                w.abort()
+        elif exc is not None:
             if not w.started:
                 exc = _answer_framework_exception(w, exc)
             if exc is not None:

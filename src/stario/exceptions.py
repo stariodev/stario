@@ -145,11 +145,14 @@ class RedirectException(Exception):
 
 class ClientDisconnected(Exception):
     """
-    The peer closed the connection while the request body was still being read.
+    The client left: raised by a request body read that cannot finish, and
+    by `w.write()` or `w.drain()` more than 5 s after the client left (an
+    HTTP/2 reset or a lost connection).
 
-    If the handler does not finish a response, the protocol logs the failure
-    and aborts. For long-lived responses (SSE, chunked), prefer polling
-    `c.disconnected` or using `c.alive()` instead of relying on this exception.
+    A handler that ends with it is a quiet end: the server aborts the
+    response and marks the span `request.client_left`, with no error. For
+    long-lived responses (SSE, chunked), check `c.disconnected` or use
+    `c.alive()` instead of relying on this exception.
     """
 
     def __init__(
