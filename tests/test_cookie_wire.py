@@ -9,6 +9,7 @@ environment), so a change of output shows here.
 
 import http.cookies
 import string
+import sys
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,6 +27,9 @@ from stario._cookie_wire import (
 )
 from stario.exceptions import StarioError
 from stario.http.client._cookies import _pair, serialize_cookie_header
+
+# What this Python's Morsel reserves; 3.12 and 3.13 lack `partitioned`.
+MORSEL_RESERVED = frozenset(http.cookies.Morsel._reserved)  # type: ignore[attr-defined]
 
 TRICKY = ";, \"\\'\t\n\r\x00\x1f\x7f\x80\xe9\xff\u0100\u20ac\U0001f600=()/<>?@[]{}ab1~:"
 NAMES = st.one_of(
@@ -45,10 +49,14 @@ def simple_cookie(name: str, value: object, **attributes: Any) -> str:
 
     A control character in the value raises, as on Python 3.14.6 (3.14.0's
     SimpleCookie quotes it as octal): the client refuses it on every
-    version, so the oracle does too.
+    version, so the oracle does too. The same for a cookie named
+    `Partitioned`: a Morsel attribute from Python 3.14, reserved by stario
+    (as in 5.9) on every version.
     """
     if has_control(str(value)):
         raise CookieError("Control characters are not allowed in cookies")
+    if name.lower() in RESERVED - MORSEL_RESERVED:
+        raise CookieError(f"Attempt to set a reserved key {name!r}")
     jar = http.cookies.SimpleCookie()
     jar[name] = value  # type: ignore[assignment]
     for key, attribute in attributes.items():
@@ -64,7 +72,10 @@ def outcome(call: Any) -> str:
 
 
 def test_the_reserved_names_are_morsels() -> None:
-    assert frozenset(http.cookies.Morsel._reserved) == RESERVED  # type: ignore[attr-defined]
+    if sys.version_info >= (3, 14):
+        assert MORSEL_RESERVED == RESERVED
+    else:  # `partitioned` became a Morsel attribute in 3.14
+        assert RESERVED - {"partitioned"} == MORSEL_RESERVED
     legal = string.ascii_letters + string.digits + "!#$%&'*+-.^_`|~:"
     assert set(LEGAL_CHARS) == set(legal)
 
