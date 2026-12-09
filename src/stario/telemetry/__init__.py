@@ -8,8 +8,10 @@ when wiring a process:
 from stario.telemetry.json import JsonTracer
 from stario.telemetry.tty import TTYTracer
 from stario.telemetry.noop import NoOpTracer
-from stario.telemetry.sqlite import SqliteTracer
 ```
+
+`SqliteTracer` (`stario.telemetry.sqlite`) is deprecated since 5.3 and goes
+in 6.0: constructing it warns. Use `JsonTracer` and query its NDJSON file.
 
 `stario.serve` reads `STARIO_TRACER` via `tracer_from_env()` when no
 tracer is passed.

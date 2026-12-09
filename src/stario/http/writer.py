@@ -1,8 +1,8 @@
 """Writer protocol: status, headers, and body for one response.
 
 The Cython ``RequestHandle`` implements this (one per handler call; it raises
-once the handler has returned). TestClient has its own writer.
-There is no Python production writer.
+once the handler has returned). `TestClient` runs the production protocol,
+so it uses the same writer. There is no Python production writer.
 """
 
 from __future__ import annotations

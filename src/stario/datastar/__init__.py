@@ -41,7 +41,14 @@ if TYPE_CHECKING:
     from .actions import DatastarActions, at
     from .attributes import DatastarAttributes, data
     from .debug import debug_inspector
-    from .format import Debounce, Duration, Throttle, literal
+    from .format import (
+        Debounce,
+        Duration,
+        SignalValue,
+        Throttle,
+        literal,
+        string_literal,
+    )
     from .signals import FileSignal, is_datastar, read_signals
     from .sse import SSE
     from .tags import DATASTAR_CDN_URL, ModuleScript
@@ -61,6 +68,8 @@ install(
         "Duration": "stario.datastar.format",
         "Throttle": "stario.datastar.format",
         "literal": "stario.datastar.format",
+        "SignalValue": "stario.datastar.format",
+        "string_literal": "stario.datastar.format",
         "FileSignal": "stario.datastar.signals",
         "is_datastar": "stario.datastar.signals",
         "read_signals": "stario.datastar.signals",
@@ -80,6 +89,7 @@ __all__ = [
     "Duration",
     "FileSignal",
     "ModuleScript",
+    "SignalValue",
     "Throttle",
     "at",
     "data",
@@ -87,4 +97,5 @@ __all__ = [
     "is_datastar",
     "literal",
     "read_signals",
+    "string_literal",
 ]

@@ -1,4 +1,4 @@
-"""The 5.9 request builder: URL, headers, cookies and encoded body of a call.
+"""The 5.9 request builder of `TestClient`: URL, headers, cookies and encoded body.
 
 The code behind `stario.testing.request`, which is deprecated and goes in
 6.0. `TestClient` builds requests with `stario.Client` and does not use

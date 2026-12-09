@@ -1,7 +1,8 @@
 """Low-level helpers for JS literals, object expressions, and modifier strings.
 
-Used by attribute and action builders. `literal()`, `Debounce` and
-`Throttle` are re-exported from `stario.datastar`; import them from there.
+Used by attribute and action builders. `literal()`, `string_literal()`,
+`SignalValue`, `Debounce` and `Throttle` are re-exported from
+`stario.datastar`; import them from there.
 """
 
 import math
@@ -260,11 +261,15 @@ def throttle_to_string(throttle: Duration | Throttle) -> str:
 def string_literal(value: str) -> str:
     """Single-quoted JS string literal for Datastar action/object expressions.
 
+    `literal()` is the general function for any value; `string_literal()` is
+    the fast path for a `str`.
+
     `<` is escaped as `\\x3c`, so the result is safe inside a `<script>`
     element and an HTML attribute — user text cannot close either early.
 
     ```python
-    from stario.datastar.format import js_object, string_literal
+    from stario.datastar import string_literal
+    from stario.datastar.format import js_object
 
     js_object(filterSignals={"include": string_literal(r"foo.*")})
     # → "{'filterSignals':{'include':'foo.*'}}"  (JS object literal string for options)
@@ -423,7 +428,8 @@ def literal(value: SignalValue) -> str:
     Every Python value that goes into a Datastar expression goes through
     here: a `str` argument to a helper is JavaScript, so text has to be
     quoted first. `<` is escaped, so the result is safe inside an HTML
-    attribute and a `<script>` element.
+    attribute and a `<script>` element. `literal()` is the general function
+    for any value; `string_literal()` is the fast path for a `str`.
 
     ```python
     data.on("click", f"$tags = $tags.filter(t => t !== {literal(tag)})")
