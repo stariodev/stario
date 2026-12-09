@@ -421,6 +421,9 @@ cdef class RequestExchange:
     # ``_total_read`` past which a discarded HTTP/1 body closes the
     # connection: SMALL_BODY more than had arrived when the handler ended.
     cdef Py_ssize_t _discard_limit
+    # Chunked framing bytes of this body (size lines, extensions, CRLFs),
+    # added by the protocol: the drain cap counts wire bytes, not data.
+    cdef Py_ssize_t _wire_extra
     cdef object _body_buf
     cdef Py_ssize_t _body_used
     cdef Py_ssize_t _body_cap

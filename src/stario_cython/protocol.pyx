@@ -392,6 +392,12 @@ cdef int HEADER_FIELD_OVERHEAD = 32
 # line of `1;` plus 1 GiB is read in full for a 1-byte body
 # (CVE-2024-22019 class). Past it: 400 and close.
 cdef Py_ssize_t MAX_CHUNK_EXTENSIONS = 16 * 1024
+# Go's rule against chunked bodies that are mostly framing (CVE-2023-39326,
+# net/http/internal/chunked.go): each chunk may carry 16 bytes of overhead
+# plus twice its data; the excess beyond that, never below 0, may not pass
+# 16 KiB. Overhead is every wire byte of the body that is not data: size
+# lines with their leading zeros and extensions, and the CRLF after data.
+cdef long long CHUNK_EXCESS_MAX = 16 * 1024
 # Wait for the shutdown-notice PING ACK before the final GOAWAY (one RTT).
 cdef double H2_GOAWAY_GRACE = 1.0
 # HTTP/1 lingering close: read and drop input this long after the FIN.
@@ -585,10 +591,19 @@ cdef int _cb_message_complete(llhttp_t* parser) noexcept:
 
 
 cdef int _cb_chunk_header(llhttp_t* parser) noexcept:
-    # The chunk-size line ended: the next line counts its extensions afresh.
+    # The chunk-size line ended: the next line counts its extensions afresh,
+    # and this chunk earns its overhead credit (llhttp holds its size here).
     cdef CHttpProtocol proto = <CHttpProtocol>stario_parser_get_data(parser)
     proto.h1_chunk_ext = 0
-    return -1 if proto.rejected else 0
+    if proto.rejected:
+        return -1
+    if not proto.h1_chunked:
+        return 0
+    proto.h1_credit = 16 + 2 * <long long>stario_parser_content_length(parser)
+    # Stop llhttp here: ``_h1_exec`` reads where the size line ended and
+    # counts the framing before it (one extra execute per chunk).
+    proto.h1_chunk_paused = True
+    return HPE_PAUSED
 
 
 cdef int _cb_chunk_extension(llhttp_t* parser, const char* at, size_t length) noexcept:
@@ -1144,6 +1159,19 @@ cdef class CHttpProtocol(HttpConnection):
     cdef bint h1_in_trailers
     # Chunk-extension bytes on the current chunk-size line.
     cdef Py_ssize_t h1_chunk_ext
+    # Wire position of HTTP/1 input: bytes executed before the current
+    # ``llhttp_execute`` call, and that call's start, so a callback's
+    # ``at`` maps to ``h1_wire + (at - h1_exec_ptr)``.
+    cdef long long h1_wire
+    cdef const char* h1_exec_ptr
+    # Chunked body framing (Go's excess rule): end of the last data, header
+    # or trailer span; the excess; the credit of the chunk whose size line
+    # just ended (16 + 2 * size, taken at its first data).
+    cdef bint h1_chunked
+    cdef bint h1_chunk_paused
+    cdef long long h1_mark
+    cdef long long h1_excess
+    cdef long long h1_credit
     cdef int deferred_status
     cdef list _write_waiters
     # Bound once per connection: skips a method lookup on every request.
@@ -2194,6 +2222,7 @@ cdef class CHttpProtocol(HttpConnection):
         self.h1_headers_too_large = False
         self.h1_in_trailers = False
         self.h1_chunk_ext = 0
+        self.h1_chunked = False
 
     cdef void _on_url(self, const char* at, size_t length) noexcept:
         if self.rejected or self.reading_exchange is None:
@@ -2202,6 +2231,36 @@ cdef class CHttpProtocol(HttpConnection):
             return
         if self.reading_exchange.append_request_url(at, length) != 0:
             self.h1_headers_too_large = True
+
+    cdef inline long long _wire_at(self, const char* at) noexcept:
+        return self.h1_wire + <long long>(at - self.h1_exec_ptr)
+
+    cdef void _chunk_overhead(self, long long gap) noexcept:
+        """Go's excess rule for one chunk: add its framing, take its credit."""
+        cdef RequestExchange exchange = self.reading_exchange
+        self.h1_excess += gap - self.h1_credit
+        self.h1_credit = 0
+        if self.h1_excess < 0:
+            self.h1_excess = 0
+        if exchange is not None:
+            # Wire bytes, not data alone, count toward the drain cap.
+            exchange._wire_extra += <Py_ssize_t>gap
+        if self.h1_excess > CHUNK_EXCESS_MAX:
+            self._protocol_error(400, "Invalid HTTP request")
+
+    cdef void _check_chunk_pending(self) noexcept:
+        """After a read: a chunk-size line still open counts as framing too.
+
+        Leading zeros and extensions without end give no callback; this
+        bounds them as Go's line limit and excess rule do.
+        """
+        if self.rejected or self.reading_exchange is None:
+            return
+        if (
+            self.h1_excess + (self.h1_wire - self.h1_mark) - self.h1_credit
+            > CHUNK_EXCESS_MAX
+        ):
+            self._protocol_error(400, "Invalid HTTP request")
 
     cdef void _trailer_bytes(self, size_t length) noexcept:
         """Count chunked trailer bytes against ``max_header_bytes``.
@@ -2219,6 +2278,8 @@ cdef class CHttpProtocol(HttpConnection):
     cdef void _on_header_field(self, const char* at, size_t length) noexcept:
         if self.rejected or self.reading_exchange is None:
             return
+        # The end of the head (or of a trailer): framing counts from here.
+        self.h1_mark = self._wire_at(at + length)
         if self.h1_in_trailers:
             self._trailer_bytes(length)
             return
@@ -2230,6 +2291,7 @@ cdef class CHttpProtocol(HttpConnection):
     cdef void _on_header_value(self, const char* at, size_t length) noexcept:
         if self.rejected or self.reading_exchange is None:
             return
+        self.h1_mark = self._wire_at(at + length)
         if self.h1_in_trailers:
             self._trailer_bytes(length)
             return
@@ -2266,6 +2328,10 @@ cdef class CHttpProtocol(HttpConnection):
             return
         exchange = self.reading_exchange
         self.h1_in_trailers = True
+        if stario_parser_flags(self.parser) & F_CHUNKED:
+            self.h1_chunked = True
+            self.h1_excess = 0
+            self.h1_credit = 0
 
         flags = stario_parser_flags(self.parser)
         content_length = stario_parser_content_length(self.parser)
@@ -2379,6 +2445,9 @@ cdef class CHttpProtocol(HttpConnection):
         if self.timeout_kind == TIMEOUT_BODY:
             # Deferred-body progress: re-arm on the next sweep, no loop.time().
             self.timeout_deadline = 0.0
+        if self.h1_chunked:
+            # Framing counts again from the end of this data.
+            self.h1_mark = self._wire_at(at + length)
         if self.reading_exchange.c_feed(at, length) != 0:
             self._protocol_error(400, "Invalid HTTP request")
 
@@ -2399,8 +2468,12 @@ cdef class CHttpProtocol(HttpConnection):
         cdef RequestExchange exchange
         cdef object transport
         cdef bint keep_alive
+        self.h1_chunked = False
         if self.rejected:
             return
+        if self.timeout_kind == TIMEOUT_DRAIN:
+            # The drained body is in; the connection is idle again.
+            self._cancel_timeout()
 
         exchange = self.reading_exchange
         if self.h1_headers_too_large:
@@ -4343,6 +4416,30 @@ cdef class CHttpProtocol(HttpConnection):
                 return
         self._h1_execute_ptr(ptr, n)
 
+    cdef int _h1_exec(self, const char* ptr, Py_ssize_t n) noexcept:
+        """``llhttp_execute`` that keeps the wire position and resumes the
+        pause at each chunk-size line, after counting its framing."""
+        cdef int err
+        cdef const char* stop
+        while True:
+            self.h1_exec_ptr = ptr
+            err = llhttp_execute(self.parser, ptr, <size_t>n)
+            if err != HPE_PAUSED or not self.h1_chunk_paused:
+                self.h1_wire += n
+                return err
+            self.h1_chunk_paused = False
+            stop = llhttp_get_error_pos(self.parser)
+            self.h1_wire += <long long>(stop - ptr)
+            n -= stop - ptr
+            ptr = stop
+            self._chunk_overhead(self.h1_wire - self.h1_mark)
+            self.h1_mark = self.h1_wire
+            if self.rejected:
+                return HPE_OK
+            llhttp_resume(self.parser)
+            if n <= 0:
+                return HPE_OK
+
     cdef void _h1_execute_ptr(self, const char* ptr, Py_ssize_t n) noexcept:
         cdef Py_ssize_t offset = 0
         cdef Py_ssize_t end
@@ -4350,9 +4447,13 @@ cdef class CHttpProtocol(HttpConnection):
         if self.parser == NULL or n <= 0:
             return
         if n <= PARSER_QUANTUM:
-            err = llhttp_execute(self.parser, ptr, <size_t>n)
+            err = self._h1_exec(ptr, n)
+            if self.rejected:
+                return
             if err != HPE_OK:
                 self._protocol_error(400, "Invalid HTTP request")
+            elif self.h1_chunked:
+                self._check_chunk_pending()
             return
         # Bound each execute so a pause flag set by a callback can stop the
         # rest of a large read; the remainder is held, not lost.
@@ -4360,10 +4461,16 @@ cdef class CHttpProtocol(HttpConnection):
             end = offset + PARSER_QUANTUM
             if end > n:
                 end = n
-            err = llhttp_execute(self.parser, ptr + offset, <size_t>(end - offset))
+            err = self._h1_exec(ptr + offset, end - offset)
+            if self.rejected:
+                return
             if err != HPE_OK:
                 self._protocol_error(400, "Invalid HTTP request")
                 return
+            if self.h1_chunked:
+                self._check_chunk_pending()
+                if self.rejected:
+                    return
             offset = end
             if self.pause_reasons:
                 if offset < n:

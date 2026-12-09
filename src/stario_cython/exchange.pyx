@@ -1999,7 +1999,7 @@ cdef class RequestExchange:
         if self._body_active and not self._body_complete:
             self._discard_body = True
             # Drain at most SMALL_BODY more (Go's maxPostHandlerReadBytes).
-            self._discard_limit = self._total_read + SMALL_BODY
+            self._discard_limit = self._total_read + self._wire_extra + SMALL_BODY
             self._cached = None
             self._clear_body_storage()
             self._cancel_stall_timer()
@@ -2981,6 +2981,7 @@ cdef class RequestExchange:
         self._body_complete = False
         self._waiting = False
         self._discard_body = False
+        self._wire_extra = 0
         self._expected_size = expected_size
         self._stream_max_chunk = DEFAULT_STREAM_CHUNK
 
@@ -2999,6 +3000,7 @@ cdef class RequestExchange:
         self._body_complete = True
         self._waiting = False
         self._discard_body = False
+        self._wire_extra = 0
         self._expected_size = 0
 
     cdef void _clear_body_storage(self) noexcept:
@@ -3302,7 +3304,7 @@ cdef class RequestExchange:
         # maxPostHandlerReadBytes), then the connection closes lingering.
         # A head that saw more than that unsent already said close.
         if self._discard_body:
-            if not self._http2 and new_total > self._discard_limit:
+            if not self._http2 and new_total + self._wire_extra > self._discard_limit:
                 self._abort_reason = ABORT_TOO_LARGE
                 self._cancel_stall_timer()
                 self._clear_body_storage()
