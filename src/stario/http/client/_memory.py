@@ -22,7 +22,7 @@ stream dispatch, flow control) runs.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import AsyncIterable, Iterable
 from typing import Any
 
 from stario.http.client._errors import ClientError
@@ -268,6 +268,12 @@ class AppTransport:
     def _after_send(self, body: AppBody) -> None:
         """Hook: runs right after the head (and a bytes body) reached the app."""
 
+    def _start_h1(
+        self, client: ClientProtocol, request: Request
+    ) -> AsyncIterable[bytes] | None:
+        """Hook: write the HTTP/1.1 head (and a bytes body) of `request`."""
+        return start_request(client, request, host=self._host(request))
+
     def _server(self, loop: asyncio.AbstractEventLoop) -> HttpProtocol:
         return HttpProtocol(
             loop,
@@ -294,7 +300,7 @@ class AppTransport:
             self._before_send()
             # The app parses synchronously: the request span and the handler
             # task exist (or have already finished) when this returns.
-            stream = start_request(client, request, host=self._host(request))
+            stream = self._start_h1(client, request)
             body.task = server.last_task
             self._after_send(body)
             if stream is not None:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 from uuid import UUID
 
 from stario._cookie_wire import morsels_from_lines
+from stario._deprecate import warn_deprecated
 from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
 from stario.http.client._client import Client, _merge_headers
@@ -27,6 +28,7 @@ from stario.http.client._encode import (
     expand_pairs,
 )
 from stario.http.client._errors import ClientError
+from stario.http.client._h1 import start_request
 from stario.http.client._memory import AppBody, AppTransport
 from stario.http.client._models import Request, Response
 from stario.http.client._url import absolute_url
@@ -39,6 +41,7 @@ from stario.testing.load import aload_run
 from stario.testing.models import ClientRequest
 from stario.testing.response import TestResponse, TestStreamResponse
 from stario.testing.tracer import TestTracer
+from stario_cython.client import ClientProtocol
 from stario_cython.protocol import Connections
 
 
@@ -98,6 +101,53 @@ class _TestTransport(AppTransport):
         # None for a streamed body with a declared length: `__call__` takes
         # the span once the response head arrives.
         body.span_id = self._test_tracer.last_created
+
+    def _start_h1(
+        self, client: ClientProtocol, request: Request
+    ) -> AsyncIterable[bytes] | None:
+        """A test's own `transfer-encoding` goes on the wire, as in 5.9.
+
+        `stario.Client` refuses that header. 5.9's `TestClient` sent it next
+        to the `content-length` it wrote, so the app answered 400; this keeps
+        that outcome (and warns, in `TestClient._prepare`). The head is
+        written by the client without the header, then the header is put in.
+        """
+        values = request.headers.getlist("transfer-encoding")
+        if not values:
+            return super()._start_h1(client, request)
+        own = request.headers
+        clean = Headers()
+        for name, value in own.unsafe_items():
+            if name != b"transfer-encoding":
+                clean.unsafe_add(name, value)
+        wire = client.transport
+        capture = _Capture()
+        request.headers = clean
+        client.connection_made(capture)
+        try:
+            stream = start_request(client, request, host=self._host(request))
+        finally:
+            client.connection_made(wire)
+            request.headers = own
+        head, _, rest = bytes(capture.data).partition(b"\r\n\r\n")
+        for value in values:
+            head += b"\r\ntransfer-encoding: " + value.encode("latin-1")
+        wire.write(head + b"\r\n\r\n" + rest)
+        return stream
+
+
+class _Capture(asyncio.Transport):
+    """Collects what the client writes (the head with a test's own framing)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.data = bytearray()
+
+    def write(self, data: Any) -> None:
+        self.data += data
+
+    def is_closing(self) -> bool:
+        return False
 
 
 class _TestCookies:
@@ -586,7 +636,7 @@ class TestClient:
     # --- requests ------------------------------------------------------
 
     def _prepare(
-        self, url: str, headers: HeaderMap | None
+        self, url: str, headers: HeaderMap | None, content: Any = None
     ) -> tuple[Client, str, Headers]:
         """The client, the URL, and the defaults merged with this call's headers."""
         client = self._client
@@ -602,6 +652,25 @@ class TestClient:
         merged = Headers()
         _merge_headers(merged, self.default_headers)
         _merge_headers(merged, headers)
+        streamed = content is not None and not isinstance(content, (bytes, str))
+        if "content-length" in merged and not streamed:
+            # 5.9 replaced it with the body's length (or removed it). A
+            # streamed body may declare its length, as on stario.Client.
+            merged.remove("content-length")
+            warn_deprecated(
+                "A 'content-length' header on a TestClient request",
+                "leave it out, the client writes it from the body (in 6.0 it "
+                "raises ValueError, as on stario.Client)",
+            )
+        if "transfer-encoding" in merged and not self.http2:
+            # Sent as given, as in 5.9 (`_TestTransport._start_h1`). Over
+            # HTTP/2, which 5.9 did not speak, it raises as on stario.Client.
+            warn_deprecated(
+                "A 'transfer-encoding' header on a TestClient request",
+                "leave it out, the client frames the body itself (5.9 sent it "
+                "and the app answered 400; in 6.0 it raises ValueError, as on "
+                "stario.Client)",
+            )
         return client, url, merged
 
     @asynccontextmanager
@@ -626,7 +695,7 @@ class TestClient:
         `timeout` caps the whole exchange, including body iteration after
         headers. Known `Content-Encoding`s are decoded as the body arrives.
         """
-        client, url, merged = self._prepare(url, headers)
+        client, url, merged = self._prepare(url, headers, content)
         async with client.stream(
             method,
             url,
@@ -665,7 +734,7 @@ class TestClient:
         in the handler is done (`app.create_task` work is not; see
         `drain_tasks`).
         """
-        client, url, merged = self._prepare(url, headers)
+        client, url, merged = self._prepare(url, headers, content)
         hops: list[Response] = []
         token = _HOPS.set(hops)
         try:

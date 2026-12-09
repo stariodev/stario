@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from stario import App, Context, Route, Writer
-from stario.http.client import Client, ProtocolError, Request, Transport
+from stario.http.client import AppTransport, Client, ProtocolError, Request, Transport
 from stario.http.client._models import Response
 from stario.http.headers import Headers
 from stario.testing import TestClient
@@ -278,3 +278,76 @@ def test_the_codec_keeps_libzstd_limit_unless_asked() -> None:
         ZstdDecoder(23).decompress(frame, 65536)
     with pytest.raises(ValueError, match="window_log_max"):
         ZstdDecoder(5)
+
+
+# -- TestClient: a test's own content-length and transfer-encoding ---------------
+
+
+def _echo_app() -> App:
+    app = App()
+
+    async def echo(c: Context, w: Writer) -> None:
+        body = await c.req.body()
+        w.text(f"{c.req.headers.get('content-length')}|{body.decode()}")
+
+    async def stream(c: Context, w: Writer) -> None:
+        w.text(f"{c.req.headers.get('content-length')}")
+
+    app.add(Route("POST /echo"), echo)
+    app.add(Route("POST /stream"), stream)
+    return app
+
+
+async def test_testclient_drops_a_content_length_and_warns_at_the_test() -> None:
+    """5.9 overwrote it with the body's length; 5.10.0 raised ValueError."""
+    async with TestClient(_echo_app()) as client:
+        with pytest.warns(DeprecationWarning, match="'content-length'") as caught:
+            r = await client.post(
+                "/echo", headers={"Content-Length": "999"}, content=b"hello"
+            )
+        assert (r.status_code, r.text) == (200, "5|hello")
+        assert caught[0].filename == __file__
+        with pytest.warns(DeprecationWarning, match="'content-length'") as caught:
+            async with client.stream(
+                "POST", "/stream", headers={"content-length": "1"}, content=b"abc"
+            ) as streamed:
+                assert await streamed.body() == b"3"
+        assert caught[0].filename == __file__
+
+
+async def test_testclient_sends_a_transfer_encoding_and_the_app_answers_400() -> None:
+    """5.9 sent it next to its own content-length; the app answered 400."""
+    async with TestClient(_echo_app()) as client:
+        with pytest.warns(DeprecationWarning, match="'transfer-encoding'") as caught:
+            r = await client.post(
+                "/echo",
+                headers={"transfer-encoding": "chunked"},
+                content=b"5\r\nhello\r\n0\r\n\r\n",
+            )
+        assert r.status_code == 400
+        assert caught[0].filename == __file__
+        assert (
+            client.exchanges[-1].request.headers.get("transfer-encoding") == "chunked"
+        )
+
+
+async def test_testclient_over_http2_drops_content_length_and_refuses_framing() -> None:
+    async with TestClient(_echo_app(), http2=True) as client:
+        with pytest.warns(DeprecationWarning, match="'content-length'"):
+            r = await client.post(
+                "/echo", headers={"content-length": "9"}, content=b"hi"
+            )
+        assert r.text == "2|hi"
+        with pytest.raises(ValueError, match="transfer-encoding"):
+            await client.post(
+                "/echo", headers={"transfer-encoding": "chunked"}, content=b"hi"
+            )
+
+
+async def test_stario_client_still_refuses_both() -> None:
+    async with Client(
+        base_url="http://app", transport=AppTransport(_echo_app())
+    ) as client:
+        for name in ("content-length", "transfer-encoding"):
+            with pytest.raises(ValueError, match=name):
+                await client.post("/echo", headers={name: "5"}, content=b"hello")
