@@ -66,15 +66,20 @@ function or a middleware says.
   and 3000 in all. Past a limit, expired cookies go first, then the oldest
   cookies without `Secure`. A response over `http` cannot replace, remove
   or evict a cookie set with `Secure`: when only `Secure` cookies could
-  make room, its own cookie is dropped. `Expires` without a zone is UTC.
+  make room, its own cookie is dropped. A cookie set again keeps its first
+  creation order (RFC 6265 section 5.3), so it keeps its place in the
+  `Cookie` header and in eviction. `a=` and `a=""` store an empty value;
+  only `Max-Age<=0` or an `Expires` in the past deletes. `Expires` without
+  a zone is UTC.
   Storing a response's cookies takes one copy of the jar, so thousands of
   `Set-Cookie` lines cannot hold the loop.
-- **Bytes nobody asked for spend the connection,** wherever they fall: after
-  the end of a response, on an idle connection in the pool (it closes), or
-  before the status line of the next response on a reused connection
-  (that request fails before any response byte, and an idempotent request
-  is retried on a new connection). The same bytes give the same reuse
-  whole or byte by byte.
+- **Bytes nobody asked for spend the connection:** bytes after the end of
+  a response in the same read, and any byte on an idle connection in the
+  pool (it closes). A CR or LF that arrives after the next request was
+  written and before its status line is skipped, as RFC 9112 section 2.2
+  asks of a robust reader, so a server that ends a body with an extra CRLF
+  breaks no request; more than 32 of them fail the response, and any other
+  byte there is a protocol error.
 - **Error messages and contexts carry a URL without its query string,**
   which may hold a key.
 
@@ -136,8 +141,8 @@ What the client does not do, so an app has to:
     status and logging are middleware; there is no `auth=` and no hooks.
   - **Streams:** `async with client.stream(...) as response` returns at
     the headers. `body()`, `iter_bytes()`, `iter_lines()` and
-    `iter_events()` read the rest, each in time linear in the body. Leaving the block, or cancelling the
-    task, ends the exchange.
+    `iter_events()` read the rest, each in time linear in the body.
+    Leaving the block, or cancelling the task, ends the exchange.
   - **Server-sent events:** `iter_events(max_event_bytes=1 MiB)` reads
     `text/event-stream` by the WHATWG rules, in C.
   - **Decoding:** zstd, Brotli, gzip and deflate. A `deflate` body may be
@@ -171,11 +176,12 @@ What the client does not do, so an app has to:
     with the method, path, status, protocol and bytes, and events for DNS,
     connect, TLS, a reused connection and the first byte. The query and
     the headers are not recorded.
-  - **Free threading:** one client serves every worker loop. Each loop
-    gets its own connections. A client opened in bootstrap with
-    `STARIO_THREADS>1` is shared (`shared=None`); on a free-threaded build
-    it is then made immortal, so the loops do not contend for its
-    reference counts. Policy is fixed once a client is open;
+  - **Free threading:** one client is safe to share between worker
+    loops. Each loop gets its own connections. A client opened in
+    bootstrap with `STARIO_THREADS>1` is shared (`shared=None`); on a
+    free-threaded build it is then made immortal, so no loop writes its
+    reference count. How the work scales with the number of loops is not
+    measured yet. Policy is fixed once a client is open;
     `client.derive(...)` makes a client with other policy on the same
     transport. A response is read and closed on its own loop;
     another loop gets `ForeignLoopError`.
@@ -226,8 +232,10 @@ What the client does not do, so an app has to:
     `encode`, `types`, `request` and `wire` read as attributes of
     `stario.testing` again.
 
-  `TestResponse` and `TestStreamResponse` are the client's `Response`
-  plus `span_id`, so they gain `http_version`, `elapsed`, `iter_lines()`
+  `TestResponse` is still the 5.9 dataclass, with the same fields, `==`,
+  `repr`, `dataclasses.replace`, `fields` and `asdict`, and the 5.9
+  constructor. `TestResponse` and `TestStreamResponse` are also the
+  client's `Response` plus `span_id`, so they gain `http_version`, `elapsed`, `iter_lines()`
   and, on a stream, `raise_for_status()`. Three 5.9 behaviours that ended
   in an error are fixed: a stream with `Content-Encoding` is decoded as
   it arrives (5.9 raised `RuntimeError` in `iter_bytes()`), a charset

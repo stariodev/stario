@@ -949,7 +949,8 @@ new, so it has nothing to keep.
    for a stream that mixes the two line endings.
 5. **Other behaviour a 5.9 app could see was checked against 5.9.0** (the
    same scenarios run on the PyPI wheel and on this branch, outputs
-   diffed). Kept: assigning `client.cookies`, the query form, the
+   diffed). Kept: `TestResponse` as the 5.9 dataclass (fields, `==`,
+   `repr`, `replace`, `asdict`), assigning `client.cookies`, the query form, the
    `raise_for_status()` message, the too-many-redirects message, the 5.9
    reading of `Set-Cookie` in `TestClient`, and the submodules as
    attributes of `stario.testing`. Not kept, because 5.9 ended in an
