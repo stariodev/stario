@@ -435,7 +435,8 @@ async def test_leading_zeros_of_a_chunk_size_hold_no_memory() -> None:
     bytes, as a body does, and the client nothing. The deadline ends them."""
     head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
     protocol = parse(head, b"0" * 200_000, b"5\r\nhello\r\n0\r\n\r\n")
-    assert protocol.failure is None and protocol.done
+    assert protocol.failure is None
+    assert protocol.done
     assert protocol.buffered == 5
 
 

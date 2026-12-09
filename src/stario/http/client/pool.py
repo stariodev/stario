@@ -216,12 +216,11 @@ class LoopState:
                     ):
                         conn.no_reuse()
                         raise _no_streams()
-                    if conn.usable and not conn.settings_received:
+                    if conn.usable and not conn.settings_received and pending is None:
                         # Until its first SETTINGS the server's stream limit is
                         # unknown: one stream goes at once, the rest wait for
                         # the real limit rather than open another connection.
-                        if pending is None:
-                            pending, own = self._key_waiter(key), True
+                        pending, own = self._key_waiter(key), True
                 if pending is None:
                     pending = self.dialing.get(key)
                 if pending is not None:

@@ -2917,7 +2917,7 @@ cdef void _freeze_functions(dict namespace) noexcept:
     """
     cdef PyObject* fn
     cdef const char* name
-    for name in (b"plain_url", b"split_plain"):
+    for name in (b"plain_url", b"split_plain", b"check_request"):
         fn = PyDict_GetItemString(namespace, name)
         if fn != NULL:
             stario_immortalize_owned(fn)

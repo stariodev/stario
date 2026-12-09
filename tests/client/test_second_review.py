@@ -51,10 +51,13 @@ async def test_a_finished_response_closed_unread_gives_its_window_back() -> None
     for _ in range(9):  # nghttp2 acknowledges by half windows (8 MiB)
         stream = _get(peer)
         frames = [h2.headers(stream.stream_id, h2.status())]
-        frames += [h2.data(stream.stream_id, b"x" * 16384) for _ in range(size // 16384)]
+        frames += [
+            h2.data(stream.stream_id, b"x" * 16384) for _ in range(size // 16384)
+        ]
         frames.append(h2.data(stream.stream_id, b"x" * (size % 16384), end=True))
         peer.feed(*frames)
-        assert stream.closed and stream.done
+        assert stream.closed
+        assert stream.done
         await H2Body(stream).close(None)
     assert peer.conn.buffered == 0
     assert _credit(peer.take(h2.WINDOW_UPDATE)) >= 8 * 1024 * 1024
@@ -88,7 +91,12 @@ async def test_a_body_that_is_not_bytes_is_refused_before_anything_is_sent() -> 
     peer.take()
     with pytest.raises(TypeError):
         peer.conn.submit(
-            b"POST", b"https", b"example.com", b"/", Headers(), bytearray(b"x")
+            b"POST",
+            b"https",
+            b"example.com",
+            b"/",
+            Headers(),
+            bytearray(b"x"),  # type: ignore[arg-type]
         )
     assert not peer.take(h2.HEADERS)
     assert _get(peer).stream_id == 1  # no stream id was used
@@ -114,12 +122,15 @@ async def test_a_clean_close_still_ends_a_close_delimited_body() -> None:
     protocol.data_received(b"HTTP/1.1 200 OK\r\n\r\nall of it")
     protocol.eof_received()
     protocol.connection_lost(None)
-    assert protocol.done and protocol.failure is None
+    assert protocol.done
+    assert protocol.failure is None
     assert body_of(protocol) == b"all of it"
 
 
 @pytest.mark.parametrize("status", [100, 102, 103, 104, 199])
-async def test_an_interim_response_has_no_body_whatever_it_declares(status: int) -> None:
+async def test_an_interim_response_has_no_body_whatever_it_declares(
+    status: int,
+) -> None:
     """RFC 9110 section 15.2: a 1xx ends at its header section."""
     protocol, _ = connect()
     get(protocol)
@@ -128,14 +139,15 @@ async def test_an_interim_response_has_no_body_whatever_it_declares(status: int)
         b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok" % status
     )
     assert protocol.failure is None
-    assert protocol.status_code == 200 and protocol.done
+    assert protocol.status_code == 200
+    assert protocol.done
     assert body_of(protocol) == b"ok"
 
 
 async def test_a_str_body_is_refused_and_the_connection_stays_usable() -> None:
     protocol, sink = connect()
     with pytest.raises(TypeError):
-        protocol.send_request(b"POST", b"/x", b"example.com", Headers(), "text")
+        protocol.send_request(b"POST", b"/x", b"example.com", Headers(), "text")  # type: ignore[arg-type]
     assert sink.wire == b""
     get(protocol)  # still idle: the next request goes out
     assert sink.wire.startswith(b"GET /x HTTP/1.1\r\n")
@@ -156,8 +168,6 @@ async def test_one_byte_chunks_hold_no_more_than_their_bytes() -> None:
     assert protocol.buffered == 100_000
     assert held < 3 * 100_000
     assert body_of(protocol) == b"a" * 100_000
-
-
 
 
 # -- cookies ----------------------------------------------------------------
@@ -197,9 +207,10 @@ def test_call_cookies_read_one_cookie_per_line() -> None:
 
 def test_a_proxy_password_with_a_slash_is_not_shown() -> None:
     rules = ProxyRules(None, True, {"HTTPS_PROXY": "http://user:pa/ss@proxy:notaport"})
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(ValueError, match="proxy") as caught:
         rules.for_origin("https", "example.com", 443)
-    assert "pa/ss" not in str(caught.value) and "user" not in str(caught.value)
+    assert "pa/ss" not in str(caught.value)
+    assert "user" not in str(caught.value)
 
 
 @pytest.mark.parametrize("name", ["HTTP_PROXY", "http_proxy"])
@@ -218,9 +229,10 @@ def test_no_http_proxy_from_the_environment_under_cgi(name: str) -> None:
     ],
 )
 def test_a_refused_url_is_shown_without_its_secrets(url: str) -> None:
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(ValueError, match="URL") as caught:
         absolute_url(url)
-    assert "hunter2" not in str(caught.value) and "SECRET" not in str(caught.value)
+    assert "hunter2" not in str(caught.value)
+    assert "SECRET" not in str(caught.value)
 
 
 # -- a request that cannot be sent ------------------------------------------
@@ -250,13 +262,13 @@ async def test_a_request_that_cannot_be_sent_takes_no_connection() -> None:
     transport = Transport()
     async with serve_app(app) as served, Client(transport=transport) as api:
         for request in _bad_requests(served.base):
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match=r"Invalid|Do not set"):
                 await api.send(request)
         assert transport.stats()[1] == 0  # nothing was dialled
         assert (await api.get(served.base + "/")).text == "hello"
         assert transport.stats()[1:] == (1, 1)
         for request in _bad_requests(served.base):
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match=r"Invalid|Do not set"):
                 await api.send(request)
         assert transport.stats()[1:] == (1, 1)  # the pooled connection stayed
         await transport.aclose()
@@ -286,7 +298,7 @@ async def test_a_request_that_stops_waiting_leaves_no_waiter_behind() -> None:
     key = ("https", "example.com", 443)
     route = Route("https", "example.com", 443, None, None, ALPN)
     # One connection that waits for its first SETTINGS, with a stream open.
-    state.h2[key] = [
+    state.h2[key] = [  # type: ignore[assignment]
         SimpleNamespace(
             can_take=True, settings_received=False, active=True, usable=True
         )
@@ -320,10 +332,16 @@ async def test_a_request_that_stops_waiting_leaves_no_waiter_behind() -> None:
 
 @pytest.mark.parametrize(
     "path",
-    ["a%2f..%2fadmin", "a%2F%2e%2e%2Fadmin", "..;/admin", "a/..;x=1/admin", "a%5c..%5cb"],
+    [
+        "a%2f..%2fadmin",
+        "a%2F%2e%2e%2Fadmin",
+        "..;/admin",
+        "a/..;x=1/admin",
+        "a%5c..%5cb",
+    ],
 )
 def test_a_dot_segment_behind_an_encoding_is_refused(path: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="not a path under base_url"):
         build_url("https://api.example.com/v1", path)
 
 
@@ -374,11 +392,14 @@ async def test_bearer_does_not_follow_a_redirect_to_another_origin() -> None:
 
         a.add(Route("GET /away"), away)
         a.add(Route("GET /near"), near)
-        async with serve_app(a) as served_a, Client(
-            base_url=served_a.base,
-            follow_redirects=True,
-            middleware=[bearer("SECRET")],
-        ) as api:
+        async with (
+            serve_app(a) as served_a,
+            Client(
+                base_url=served_a.base,
+                follow_redirects=True,
+                middleware=[bearer("SECRET")],
+            ) as api,
+        ):
             response = await api.get("/near")
     assert response.text == "b"
     assert got == ["Bearer SECRET"]  # the same-origin hop carries it

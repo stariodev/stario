@@ -520,9 +520,7 @@ class Transport(metaclass=Shared):
         scheme = parts.scheme
         host = parts.hostname or ""
         if scheme not in _DEFAULT_PORTS or not host:
-            raise ValueError(
-                f"{_shown(request.url)!r} is not an absolute http(s) URL."
-            )
+            raise ValueError(f"{_shown(request.url)!r} is not an absolute http(s) URL.")
         if not _HOST.fullmatch(host) or "@" in parts.netloc:
             # Not a plain host (or credentials): the client's rules decide,
             # also for a Request built by hand and sent with `send()`.
