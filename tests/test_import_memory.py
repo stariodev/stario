@@ -21,8 +21,12 @@ memory ceilings apply only where they were measured, keyed on platform,
 machine, implementation, the full Python version and the build: the numbers
 of 9 December 2026 plus 0.25 MB traced (one more module of about 0.3 MB
 fails) and 0.8 MB RSS (a loaded machine). The standard library's cost moves
-between patch releases and platforms, so anywhere else the ceilings are
-wide, and only catch the server or the client being loaded whole.
+between patch releases and platforms, so anywhere else only the traced
+ceiling applies, and it is wide: it catches the server or the client being
+loaded whole. RSS is not compared there: it also counts how the interpreter
+build's own pages are touched (Python 3.13.18 read 4.4 MB for the server on
+aarch64 Linux and 11.9 MB on x86_64 Linux, both with 2.5 MB traced and the
+same modules).
 `STARIO_PRINT_MEMORY=1` prints what each entry measured.
 """
 
@@ -168,9 +172,9 @@ MEASURED = {
     },
 }
 RSS_MARGIN, TRACED_MARGIN = 0.8, 0.25
-# Below a whole server (7.4 MB RSS, 5.7 traced before stage 5) or a client
-# with the server in it (9.8 and 6.8), with room for any platform.
-WIDE = {"stario": (2.0, 1.5), "server": (9.0, 6.5), "client": (8.0, 5.0)}
+# Traced MB anywhere else: below a whole server (5.7 traced before stage 5)
+# or a client with the server in it (6.8), with room for any platform.
+WIDE = {"stario": 1.5, "server": 6.5, "client": 5.0}
 
 
 def _where() -> tuple[str, str, str, str, bool]:
@@ -185,17 +189,18 @@ def _where() -> tuple[str, str, str, str, bool]:
     )
 
 
-def _ceiling(entry: str) -> tuple[float, float]:
+def _ceiling(entry: str) -> tuple[float | None, float]:
+    """(RSS ceiling, None where not measured; traced ceiling) in MB."""
     measured = MEASURED.get(_where())
     if measured is None:
-        return WIDE[entry]
+        return None, WIDE[entry]
     rss, traced = measured[entry]
     return rss + RSS_MARGIN, traced + TRACED_MARGIN
 
 
 def _check_entry(entry: str, rss: float | None, traced: float) -> None:
     rss_ceiling, traced_ceiling = _ceiling(entry)
-    if rss is not None:
+    if rss is not None and rss_ceiling is not None:
         assert rss <= rss_ceiling, f"{entry}: RSS {rss:.2f} MB > {rss_ceiling:.2f}"
     assert traced <= traced_ceiling, (
         f"{entry}: traced {traced:.2f} MB > {traced_ceiling:.2f}"
