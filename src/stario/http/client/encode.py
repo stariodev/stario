@@ -1,9 +1,9 @@
 """Request bodies: query pairs, JSON, forms and multipart."""
 
 from collections.abc import Mapping, Sequence
+from os import urandom
 from typing import Any
 from urllib.parse import urlencode
-from uuid import uuid4
 
 from stario.http.client.types import FileData, FormData, QueryParamInput
 from stario.json import dumps_bytes as json_dumps_bytes
@@ -51,7 +51,8 @@ def _encode_multipart(
             "Multipart requests accept mapping or sequence form `data` only."
         )
 
-    boundary = f"stario-boundary-{uuid4().hex}"
+    # 128 random bits, as a UUID4 had 122; `uuid` is not loaded for them.
+    boundary = f"stario-boundary-{urandom(16).hex()}"
     parts: list[bytes] = []
 
     if data is not None:

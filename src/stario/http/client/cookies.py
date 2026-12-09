@@ -26,10 +26,9 @@ import ipaddress
 import re
 import threading
 import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC
-from email.utils import parsedate_to_datetime
+from datetime import UTC, datetime
 from typing import Protocol
 
 from stario._cookie_lines import morsels_from_lines
@@ -522,6 +521,20 @@ def _from_line(
 _MAX_LIFETIME = 400 * 24 * 3600
 
 
+# `email.utils` (0.1 MB with what it loads) is needed only for a cookie
+# with `Expires`: loaded at the first one, then read from this global (no
+# import statement runs again).
+_parsedate: Callable[[str], datetime] | None = None
+
+
+def _load_parsedate() -> Callable[[str], datetime]:
+    global _parsedate
+    from email.utils import parsedate_to_datetime
+
+    _parsedate = parsedate_to_datetime
+    return parsedate_to_datetime
+
+
 def _expiry(attributes: Mapping[str, str], now: float) -> float | None:
     """When the cookie expires; a malformed or absurd attribute is ignored."""
     max_age = attributes.get("max-age", "")
@@ -536,7 +549,7 @@ def _expiry(attributes: Mapping[str, str], now: float) -> float | None:
     expires = attributes.get("expires", "")
     if expires:
         try:
-            parsed = parsedate_to_datetime(expires)
+            parsed = (_parsedate or _load_parsedate())(expires)
             if parsed.tzinfo is None:  # a date with no zone is UTC, not local time
                 parsed = parsed.replace(tzinfo=UTC)
             when = parsed.timestamp()

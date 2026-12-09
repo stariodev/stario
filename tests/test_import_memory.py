@@ -149,12 +149,17 @@ MEASURED = {
     ("darwin", "arm64", "cpython", "3.14.0", False): {
         "stario": (0.75, 0.47),
         "server": (4.85, 3.13),
-        "client": (4.19, 2.64),
+        "client": (4.08, 2.54),
     },
     ("darwin", "arm64", "cpython", "3.14.0", True): {
         "stario": (0.55, 0.54),
         "server": (6.25, 4.69),
-        "client": (4.95, 3.20),
+        # On a free-threaded build the interpreter keeps one table of all
+        # code constants, which doubles as it fills: from stage 5 (3.20) to
+        # the audit the client's own code grew by 0.08 MB, crossed a
+        # doubling, and read 4.20. `uuid` and `email.utils` are no longer
+        # loaded with the client, which keeps it below that step.
+        "client": (4.94, 3.08),
     },
     ("darwin", "arm64", "cpython", "3.13.6", False): {
         "stario": (0.05, 0.01),
