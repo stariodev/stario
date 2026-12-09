@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from email.utils import parsedate_to_datetime
 from typing import Protocol
 
-from stario.cookies import morsels_from_lines
+from stario._cookie_lines import morsels_from_lines
 from stario.exceptions import StarioError
 
 

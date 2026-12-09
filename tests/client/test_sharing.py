@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import subprocess
+import sys
 import threading
 from io import StringIO
 from typing import Any
@@ -607,27 +609,87 @@ async def test_a_foreign_read_leaves_the_owners_body_whole(
         await transport.aclose()
 
 
+class _Unowned:
+    """A body that breaks the Body protocol on purpose: no `check_loop()`."""
+
+    def __init__(self) -> None:
+        self.closed: list[bool] = []
+
+    async def next_chunk(self, deadline: Any, idle: Any) -> bytes | None:
+        return None
+
+    async def finish(self, deadline: Any) -> None:
+        return None
+
+    async def close(self, deadline: Any, failed: bool = False) -> None:
+        self.closed.append(failed)
+
+
 async def test_a_body_that_does_not_say_its_loop_is_refused() -> None:
-    """Fail closed: a `Body` without `check_loop()` cannot be read or closed."""
-
-    class Unowned:
-        async def next_chunk(self, deadline: Any, idle: Any) -> bytes | None:
-            return None
-
-        async def finish(self, deadline: Any) -> None:
-            return None
-
-        async def close(self, deadline: Any, failed: bool = False) -> None:
-            return None
-
-    unowned: Any = Unowned()  # breaks the Body protocol on purpose
-    response = Response(
-        200, Headers(), request=Request("GET", "http://h/"), body=unowned
-    )
+    """Fail closed: a `Body` without `check_loop()` cannot be read; the
+    owner's close still closes it, so its connection is not left open."""
+    unowned = _Unowned()
+    body: Any = unowned
+    response = Response(200, Headers(), request=Request("GET", "http://h/"), body=body)
     with pytest.raises(ClientError, match="check_loop"):
         await response.body()
-    with pytest.raises(ClientError, match="check_loop"):
-        await response.aclose()
+    assert unowned.closed == []
+    await response.aclose()
+    assert unowned.closed == [False]
+    await response.aclose()  # once only
+    assert unowned.closed == [False]
+
+
+async def test_a_stream_of_a_body_without_check_loop_is_closed() -> None:
+    """A read is refused, and the block's exit still ends the exchange: the
+    body is closed and the stream's generator finishes (asyncio.run would
+    otherwise report it at shutdown)."""
+    bodies: list[_Unowned] = []
+
+    async def send(request: Request) -> Response:
+        bodies.append(_Unowned())
+        body: Any = bodies[-1]
+        return Response(200, Headers(), request=request, body=body)
+
+    async with Client(transport=send) as client:
+        with pytest.raises(ClientError, match="check_loop"):
+            async with client.stream("GET", "http://h/") as response:
+                await response.body()
+        assert bodies[0].closed == [True]  # an abort: the read failed
+        async with client.stream("GET", "http://h/"):
+            pass
+        assert bodies[1].closed == [False]
+        with pytest.raises(ClientError, match="check_loop"):
+            await client.get("http://h/")
+        assert bodies[2].closed == [True]
+
+
+def test_a_stream_of_a_body_without_check_loop_leaves_nothing_at_shutdown() -> None:
+    code = (
+        "import asyncio\n"
+        "from stario.http.client import Client, Request, Response\n"
+        "from stario.http.headers import Headers\n"
+        "class Unowned:\n"
+        "    async def next_chunk(self, deadline, idle): return None\n"
+        "    async def finish(self, deadline): return None\n"
+        "    async def close(self, deadline, failed=False): return None\n"
+        "async def send(request):\n"
+        "    return Response(200, Headers(), request=request, body=Unowned())\n"
+        "async def main():\n"
+        "    async with Client(transport=send) as client:\n"
+        "        try:\n"
+        "            async with client.stream('GET', 'http://h/') as r:\n"
+        "                await r.body()\n"
+        "        except Exception as exc:\n"
+        "            print(type(exc).__name__)\n"
+        "asyncio.run(main())\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "ClientError"
+    assert done.stderr == ""
 
 
 async def test_a_stream_block_left_from_another_loop_is_refused(

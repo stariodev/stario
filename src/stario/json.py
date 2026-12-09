@@ -10,7 +10,7 @@ functions must be safe to call from any thread.
 """
 
 import json as json_module
-import sysconfig
+import sys
 import warnings
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, cast, overload
@@ -121,9 +121,12 @@ class StdlibJsonCodec:
 _STDLIB_ENCODER = json_module.JSONEncoder(
     allow_nan=False, ensure_ascii=False, separators=(",", ":")
 )
-if sysconfig.get_config_var("Py_GIL_DISABLED"):
-    # Free-threaded build: one shared encoder would have its refcount
-    # written by every thread on every call. An encoder per call scales.
+# The GIL is off (a free-threaded build that kept it off), read without
+# `sysconfig`, which costs a process 0.3 MB. A build that turns the GIL back
+# on never turns it off again, so the shared encoder stays safe there.
+if not getattr(sys, "_is_gil_enabled", lambda: True)():
+    # Free-threaded: one shared encoder would have its refcount written by
+    # every thread on every call. An encoder per call scales.
     def _stdlib_encode(value: Any, /) -> str:
         return json_module.dumps(
             value, allow_nan=False, ensure_ascii=False, separators=(",", ":")

@@ -50,7 +50,7 @@ bodies through every coding.
 | 2 | Real connections | TCP and TLS with ALPN, the HTTP/1.1 pool, every deadline on the loop's tick, proxies (`CONNECT`, environment), decoding, limits. | Client against a Stario server on loopback, with and without TLS. Malformed responses against the parser. An opt-in run against real hosts. Done, 8 December. |
 | 3 | HTTP/2 | nghttp2 client session, multiplexing, flow control, pings, `GOAWAY` and refused streams, `cleartext_http2`, `TestClient(http2=True)`. | The HTTP/2 rows of section 3. The existing suite also passes with `TestClient(http2=True)` wherever a test does not depend on HTTP/1.1 framing. Done, 8 December. |
 | 4 | Free threading | State on the loop, immortal types, both closing paths, the gated test module. | The gated module passes on 3.14t. N loops through one client do close to N times the work of one. A thread-sanitizer run is clean. Done, 9 December, except the scaling bar: not resolved on a busy machine, to be run on idle cores (ideally Linux) before release. The sanitizer is clean for the client; the two server races it found are fixed. |
-| 5 | Imports and memory | Untangle the import graph so the client and the server load separately. | The three budgets of the design's section 8, each as a test. |
+| 5 | Imports and memory | Untangle the import graph so the client and the server load separately. | The three budgets of the design's section 8, each as a test. Done, 9 December: budgets 1 and 3 met; budget 2 measured at 4.2 MB (3.14t 5.0) over `asyncio`, not 3 MB, and set at 5 MB (5.8 MB) with the reason in the design. No package imports its own submodules (no import cycle, so first use from many threads cannot deadlock). An idle TLS connection went from 0.32 to about 0.1 MB. |
 | 6 | Speed | Tuning against the harness; client cases added to the PGO training run. | Faster than `httpx` on every line, at least level with `aiohttp` over HTTP/1.1, and no more memory than `httpx`. |
 | 7 | Release | Documentation, changelog, a security review, a fuzz run of the response parser, the `stario-outside-api` skill in `stario-create`. | Adam. |
 
@@ -119,7 +119,32 @@ cores), Python 3.14.0t:
   closes from another loop that cut short the owner's body or left a
   connection busy (network and in-memory bodies), and middleware state kept
   for good. Left as minor: a custom `Body` without `check_loop` is refused on
-  every path, close included, so it is never closed.
+  every path, close included, so it is never closed. Fixed in stage 5: it is
+  still never read, but `aclose`, an abort and a `stream()` exit close it.
+
+Stage 5 (imports and memory), same M1, CPython 3.14 (3.14t in brackets),
+RSS of a fresh process with its `.pyc` files written. The design's section
+8 has the whole table and where the memory went:
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| `import stario`, over `import asyncio` | +7.3 MB, 271 modules | -4.9 MB, 89 modules (it no longer imports `asyncio`) |
+| A server's imports, over `asyncio` (`tests/test_import_memory.py`) | +7.4 MB (+9.7) | +4.8 MB (+6.2) |
+| The client alone, over `asyncio` (same test) | +9.8 MB (+12.5) | +4.2 MB (+5.0) |
+| An app with a running server | 34.9 MB (40.6) | 31.6 MB (36.5) |
+| `TestClient` imported | 39.4 MB (45.0) | 32.6 MB (37.9) |
+| Idle HTTP/1.1 connection over TLS (`tests/client/test_memory.py`) | 323 KB | 85-114 KB |
+| Idle HTTP/2 connection over TLS | 346 KB | 106-124 KB |
+| Idle HTTP/2 connection, cleartext | 24 KB | 23-28 KB |
+| Open HTTP/2 stream, no compression | 1-4 KB | 2-4 KB |
+| Harness: one idle connection (MB) | 0.29-0.35 | 0.06-0.13 |
+| Harness: 100 open HTTP/1.1 streams (MB) | 35.9 | 12.2 |
+
+Speed did not move beyond the noise: `bench.py --quick` with the two
+Stario lanes, three interleaved runs of each build, best of each, every
+line within -2% to +4% (first byte -15% to +4%); `benchmarks/server/inproc.py`,
+five interleaved runs, every case within -4% to +3% once the two noisy
+cases were run again (`traced_json` -1%, `await_once` -9%).
 
 ## Wire behaviour: the list the tests are written from
 

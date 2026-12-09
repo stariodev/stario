@@ -419,7 +419,7 @@ class Response:
                 return
             self._events += chunk
 
-    def _owned_body(self) -> Body | None:
+    def _owned_body(self, closing: bool) -> Body | None:
         """The body, if this loop may end the exchange; checked before anything changes.
 
         A body that belongs to one event loop (the network transport's) has
@@ -429,22 +429,29 @@ class Response:
         body = self._body
         if self._closed or body is None:
             return None
-        self._check_loop()
+        self._check_loop(closing)
         return body
 
-    def _check_loop(self) -> None:
+    def _check_loop(self, closing: bool = False) -> None:
         """Raise `ForeignLoopError` on another loop than the body's, if it has one.
 
         Every read and close of a body still being read calls this first,
         before any state (decoder, buffers, `_reading`, `_closed`) changes: a
         refused call leaves the owner's body whole. A finished response
         (`content` read) is plain data, and any loop may read it.
+
+        A body without `check_loop()` cannot say which loop owns it, so it is
+        never read (fail closed). It is still closed (`closing`: `aclose`, an
+        abort, the exit of a `stream()` block), or its connection and the
+        stream's generator would be left open.
         """
         body = self._body
         if body is None:
             return
         check = getattr(body, "check_loop", None)
-        if check is None:  # fail closed: every body says which loop owns it
+        if check is None:
+            if closing:
+                return
             raise ClientError(
                 f"The response body {type(body).__name__} has no check_loop(); "
                 "a Body must raise ForeignLoopError when another event loop "
@@ -454,19 +461,19 @@ class Response:
 
     async def _finish(self) -> None:
         """The body was read to the end: release the connection."""
-        if (body := self._owned_body()) is not None:
+        if (body := self._owned_body(False)) is not None:
             self._closed = True
             await body.finish(self._deadline)
 
     async def aclose(self) -> None:
         """Stop reading: the exchange ends here (on HTTP/1.1 the connection closes)."""
-        if (body := self._owned_body()) is not None:
+        if (body := self._owned_body(True)) is not None:
             self._closed = True
             await body.close(self._deadline)
 
     async def _abort(self) -> None:
         """End the exchange because of an error: nothing waits."""
-        if (body := self._owned_body()) is not None:
+        if (body := self._owned_body(True)) is not None:
             self._closed = True
             await body.close(self._deadline, failed=True)
 

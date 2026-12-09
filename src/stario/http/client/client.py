@@ -7,6 +7,7 @@ cookie jar and reads bodies under `max_response_bytes`.
 
 from __future__ import annotations
 
+import sys
 import unicodedata
 from asyncio import get_running_loop
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
@@ -17,8 +18,7 @@ from typing import Any, Self
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from stario import __version__
-from stario.cookies import morsels_from_lines
-from stario.http.client.app import AppTransport
+from stario._cookie_lines import morsels_from_lines
 from stario.http.client.cookies import CookieJar, CookieStore, serialize_cookie_header
 from stario.http.client.encode import encode_request_body, expand_pairs
 from stario.http.client.errors import ClientError
@@ -351,8 +351,13 @@ class Client(metaclass=Shared):
         self.transport: Send = (
             transport if transport is not None else Transport(shared=self._shared)
         )
-        # The in-memory pair never leaves the process: a secure channel.
-        self._memory = isinstance(transport, AppTransport)
+        # The in-memory pair never leaves the process: a secure channel. Its
+        # module is not imported here (it loads the server), and a transport
+        # cannot be an `AppTransport` while that module was never loaded.
+        app_module = sys.modules.get("stario.http.client.app")
+        self._memory = app_module is not None and isinstance(
+            transport, app_module.AppTransport
+        )
         send = self.transport
         for wrap in reversed(self.middleware):
             inner, send = send, wrap(send)
@@ -944,7 +949,7 @@ class _StreamBlock:
         tb: TracebackType | None,
     ) -> bool | None:
         if self._response is not None:
-            self._response._check_loop()
+            self._response._check_loop(True)
         return await self._block.__aexit__(exc_type, exc, tb)
 
 

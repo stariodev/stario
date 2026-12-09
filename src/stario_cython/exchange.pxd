@@ -559,3 +559,10 @@ cdef RequestExchange acquire_exchange(
     int max_body_size,
     double body_timeout,
 )
+
+
+# Names from the server's Python modules, bound when an `App` is made (see
+# exchange.pyx): the client imports this module without them.
+cdef int bind_server_names() except -1
+cdef object server_finish_request_span()
+cdef object server_noop_tracer()

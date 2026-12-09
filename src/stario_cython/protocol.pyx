@@ -37,19 +37,18 @@ from cpython.object cimport PyObject_Call
 from cpython.unicode cimport PyUnicode_DecodeLatin1
 
 from stario._env import env_bool
-from stario.http.config import (
+# Not `stario.http.config`, which loads TLS and file paths, nor the handler
+# and telemetry modules: the client imports this module for `Connections`.
+# The server's names come from `exchange.bind_server_names()`.
+from stario.http.request import (
+    DEFAULT_BODY_TIMEOUT,
     DEFAULT_HEADER_TIMEOUT,
     DEFAULT_KEEP_ALIVE_TIMEOUT,
+    DEFAULT_MAX_BODY_SIZE,
+    DEFAULT_MAX_HEADER_BYTES,
     DEFAULT_MAX_PIPELINED_REQUESTS,
     DEFAULT_WRITE_TIMEOUT,
 )
-from stario.http.invoke import finish_request_span
-from stario.http.request import (
-    DEFAULT_BODY_TIMEOUT,
-    DEFAULT_MAX_BODY_SIZE,
-    DEFAULT_MAX_HEADER_BYTES,
-)
-from stario.telemetry.noop import NoOpTracer
 
 from stario_cython.exchange cimport (
     ABORT_TOO_LARGE,
@@ -67,6 +66,9 @@ from stario_cython.exchange cimport (
     RequestExchange,
     RequestHandle,
     _host_without_port_n,
+    bind_server_names,
+    server_finish_request_span,
+    server_noop_tracer,
     wake_waiters,
     acquire_exchange,
     canonical_path,
@@ -1179,8 +1181,11 @@ cdef class CHttpProtocol(HttpConnection):
         self._task_kw_eager = self.connections._task_kw_eager
         self._task_kw_lazy = self.connections._task_kw_lazy
         self._task_factory = loop.get_task_factory()
+        bind_server_names()  # bound already when an App was made
         self.noop_span = (
-            tracer.create("request") if isinstance(tracer, NoOpTracer) else None
+            tracer.create("request")
+            if isinstance(tracer, server_noop_tracer())
+            else None
         )
         self.compression = compression
         self._app_state = getattr(app, "_app_state", None)
@@ -2637,7 +2642,7 @@ cdef class CHttpProtocol(HttpConnection):
                 span = exchange.span
                 if span is not None:
                     try:
-                        finish_request_span(
+                        server_finish_request_span()(
                             span,
                             method=exchange._method,
                             path=exchange.decode_request_path(),
@@ -2733,7 +2738,9 @@ cdef class CHttpProtocol(HttpConnection):
         try:
             if span is None and self.tracer is not None:
                 span = self.tracer.create("request")
-            finish_request_span(span, status=status, method=method, path=path)
+            server_finish_request_span()(
+                span, status=status, method=method, path=path
+            )
         except Exception:
             _log.exception("Failed to finish the protocol span")
 

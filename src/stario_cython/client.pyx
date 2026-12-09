@@ -29,6 +29,7 @@ from collections import deque
 from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc
 from libc.string cimport memcmp, memcpy, strlen
+from cpython.bytearray cimport PyByteArray_FromStringAndSize
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
 from cpython.object cimport PyObject
 from cpython.tuple cimport PyTuple_GET_ITEM, PyTuple_GET_SIZE
@@ -403,6 +404,20 @@ cdef Py_ssize_t _plain(
             return -1
         i += 1
     return start
+
+
+def untouched_bytearray(Py_ssize_t size):
+    """A bytearray of ``size`` bytes that are not written here.
+
+    ``bytearray(size)`` writes zeros over every byte, so all its pages are
+    resident at once. This one leaves them as malloc gives them (for a large
+    size, pages the system maps on first write), for a buffer that a socket
+    read fills from the start: a read touches only the pages it writes. The
+    content is undefined until written.
+    """
+    if size < 0:
+        raise ValueError("size must not be negative")
+    return PyByteArray_FromStringAndSize(NULL, size)
 
 
 def plain_url(str url not None):

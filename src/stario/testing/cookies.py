@@ -3,7 +3,7 @@
 Kept from 5.9: the helpers now live in `stario.http.client.cookies`.
 """
 
-from stario.cookies import morsels_from_lines
+from stario._cookie_lines import morsels_from_lines
 from stario.http.client.cookies import parse_set_cookie_headers, serialize_cookie_header
 from stario.http.headers import Headers
 

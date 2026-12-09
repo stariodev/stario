@@ -14,12 +14,47 @@ and duplicate ids).
 Tests need an async runner (for example pytest-asyncio).
 """
 
-from stario.testing.client import TestClient
-from stario.testing.load import aload_app
-from stario.testing.pages import HtmlPage, PageProblems, check_page, check_pages
-from stario.testing.response import TestResponse, TestStreamResponse
-from stario.testing.tracer import TestTracer
-from stario.testing.vtime import VirtualTimeLoop
+from typing import TYPE_CHECKING
+
+from stario._lazy import install
+
+if TYPE_CHECKING:
+    from stario.testing.client import TestClient
+    from stario.testing.load import aload_app
+    from stario.testing.pages import HtmlPage, PageProblems, check_page, check_pages
+    from stario.testing.response import TestResponse, TestStreamResponse
+    from stario.testing.tracer import TestTracer
+    from stario.testing.vtime import VirtualTimeLoop
+
+    from . import (  # noqa: F401  (submodules, as attributes)
+        client,
+        load,
+        models,
+        pages,
+        response,
+        tracer,
+        vtime,
+    )
+
+# Every name loads on first use, and the package imports none of its
+# submodules when it loads (see stario._lazy: no import cycle, no deadlock
+# between threads).
+install(
+    globals(),
+    {
+        "TestClient": "stario.testing.client",
+        "aload_app": "stario.testing.load",
+        "HtmlPage": "stario.testing.pages",
+        "PageProblems": "stario.testing.pages",
+        "check_page": "stario.testing.pages",
+        "check_pages": "stario.testing.pages",
+        "TestResponse": "stario.testing.response",
+        "TestStreamResponse": "stario.testing.response",
+        "TestTracer": "stario.testing.tracer",
+        "VirtualTimeLoop": "stario.testing.vtime",
+    },
+    ("client", "load", "models", "pages", "response", "tracer", "vtime"),
+)
 
 __all__ = [
     "HtmlPage",

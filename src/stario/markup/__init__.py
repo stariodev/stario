@@ -40,12 +40,50 @@ Lighter import paths when you do not need the full package:
 - `from stario.markup.render import render` — serialization only
 """
 
-from . import html, svg
-from .attributes import aria, classes, data, styles
-from .baked import baked
-from .render import render, render_bytes
-from .tag import Tag, VoidTag
-from .types import Attrs, Comment, Element, HtmlElement, SafeString
+from typing import TYPE_CHECKING
+
+from stario._lazy import install
+
+if TYPE_CHECKING:
+    from . import (  # noqa: F401  (submodules, as attributes)
+        attributes,
+        escape,
+        html,
+        slots,
+        svg,
+        tag,
+        types,
+    )
+    from .attributes import aria, classes, data, styles
+    from .baked import baked
+    from .render import render, render_bytes
+    from .tag import Tag, VoidTag
+    from .types import Attrs, Comment, Element, HtmlElement, SafeString
+
+# Every name loads on first use, and the package imports none of its
+# submodules when it loads (see stario._lazy: no import cycle, no deadlock
+# between threads).
+install(
+    globals(),
+    {
+        "aria": "stario.markup.attributes",
+        "classes": "stario.markup.attributes",
+        "data": "stario.markup.attributes",
+        "styles": "stario.markup.attributes",
+        "baked": "stario.markup.baked",
+        "render": "stario.markup.render",
+        "render_bytes": "stario.markup.render",
+        "Tag": "stario.markup.tag",
+        "VoidTag": "stario.markup.tag",
+        "Attrs": "stario.markup.types",
+        "Comment": "stario.markup.types",
+        "Element": "stario.markup.types",
+        "HtmlElement": "stario.markup.types",
+        "SafeString": "stario.markup.types",
+    },
+    ("attributes", "escape", "html", "slots", "svg", "tag", "types"),
+    shadowed=("baked", "render"),
+)
 
 __all__ = [
     "Attrs",

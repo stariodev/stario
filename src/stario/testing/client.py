@@ -13,7 +13,7 @@ from typing import Any, Self
 from urllib.parse import urljoin, urlsplit
 from uuid import UUID
 
-from stario.cookies import morsels_from_lines
+from stario._cookie_lines import morsels_from_lines
 from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
 from stario.http.client.app import AppBody, AppTransport

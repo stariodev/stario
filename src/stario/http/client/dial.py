@@ -15,13 +15,22 @@ HTTP/2 server sends its SETTINGS right after the handshake) loses nothing.
 from __future__ import annotations
 
 import asyncio
+import codecs
+import concurrent.futures.thread  # noqa: F401  (see below)
 import socket
 import ssl
+from asyncio.sslproto import SSLProtocol
 from collections.abc import Callable
 from typing import Any
 
 from stario.http.client.errors import ConnectError
 from stario.http.client.proxy import Proxy
+from stario_cython.client import untouched_bytearray
+
+# A first lookup of a host name imports these: asyncio runs `getaddrinfo` in
+# its default executor, and the socket module encodes the name with the
+# `idna` codec. Loaded here (50 KB), so a first request imports nothing.
+codecs.lookup("idna")
 
 # Proxies answer CONNECT with a short head; refuse a longer one.
 _MAX_CONNECT_HEAD = 16 * 1024
@@ -221,6 +230,76 @@ async def _tunnel(
     dial.buffer.clear()
 
 
+class _LeanSSLProtocol(SSLProtocol):
+    """asyncio's TLS layer with a read buffer that is not written up front.
+
+    `SSLProtocol` reads the socket into `bytearray(256 * 1024)`, zero-filled,
+    so every TLS connection kept 256 KiB resident from its first moment:
+    80% of an idle connection's memory. This one gets a buffer of the same
+    size from `untouched_bytearray`: reads keep their sizes and calls, and
+    only the pages a read writes become resident.
+    """
+
+    max_size = 0  # what `SSLProtocol.__init__` allocates; the real size follows
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        size = SSLProtocol.max_size
+        # An instance attribute over the class's 0: `get_buffer` reads it.
+        vars(self)["max_size"] = size
+        self._ssl_buffer = untouched_bytearray(size)
+        self._ssl_buffer_view = memoryview(self._ssl_buffer)
+
+
+_BASE_START_TLS = asyncio.BaseEventLoop.start_tls
+
+
+async def _start_tls(
+    loop: asyncio.AbstractEventLoop,
+    transport: asyncio.Transport,
+    protocol: asyncio.BaseProtocol,
+    context: ssl.SSLContext,
+    server_hostname: str,
+) -> asyncio.Transport | None:
+    """`loop.start_tls` with `_LeanSSLProtocol` on asyncio's own loops.
+
+    The steps of `BaseEventLoop.start_tls` for a client (3.12 to 3.15), on a
+    loop that uses them as they are. A loop with a `start_tls` of its own
+    (uvloop's TLS layer allocates its buffer without writing it) runs that.
+    """
+    if (
+        not isinstance(loop, asyncio.BaseEventLoop)
+        or type(loop).start_tls is not _BASE_START_TLS  # a loop's own TLS
+        or not getattr(transport, "_start_tls_compatible", False)
+    ):
+        return await loop.start_tls(
+            transport, protocol, context, server_hostname=server_hostname
+        )
+    waiter = loop.create_future()
+    tls_protocol = _LeanSSLProtocol(
+        loop,
+        protocol,
+        context,
+        waiter,
+        False,
+        server_hostname,
+        call_connection_made=False,
+    )
+    # Paused first, so the TLS layer gets no data before `connection_made`.
+    transport.pause_reading()
+    transport.set_protocol(tls_protocol)
+    made = loop.call_soon(tls_protocol.connection_made, transport)
+    resumed = loop.call_soon(transport.resume_reading)
+    try:
+        await waiter
+    except BaseException:
+        transport.close()
+        made.cancel()
+        resumed.cancel()
+        raise
+    return tls_protocol._app_transport
+
+
 async def _tls(
     loop: asyncio.AbstractEventLoop,
     transport: asyncio.Transport,
@@ -234,7 +313,7 @@ async def _tls(
         # One trailing dot (a fully qualified name) is not part of the name
         # in the certificate, nor of SNI; the Host header keeps the URL's.
         name = route.host[:-1] if route.host.endswith(".") else route.host
-        tls = await loop.start_tls(transport, early, context, server_hostname=name)
+        tls = await _start_tls(loop, transport, early, context, name)
     except ssl.SSLCertVerificationError as exc:
         raise ConnectError(
             f"The TLS certificate of {route.host} is not valid: "

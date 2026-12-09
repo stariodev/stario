@@ -14,6 +14,7 @@ cimport cython
 import asyncio
 import http
 import os.path as _os_path
+import threading as _threading
 import warnings as _warnings
 from urllib.parse import quote as _url_quote
 
@@ -58,11 +59,7 @@ from stario.http.compression import (
     DEFAULT_ZSTD_LEVEL,
     content_type_is_compressible,
 )
-from stario.http.context import EMPTY_MATCH, _Alive
-from stario.http.invoke import on_handler_done
 import stario.exceptions as _stario_exceptions
-from stario.http.redirect import normalized_location
-from stario.json import dumps_bytes as _json_dumps_bytes
 
 from stario_cython.compression_buf cimport (
     StarioBrotli,
@@ -87,6 +84,59 @@ include "path.pxi"
 include "query.pxi"
 include "cookies.pxi"
 include "router.pxi"
+
+# Names from the server's Python modules, bound by `bind_server_names()` when
+# an `AppState` (an `App`) or a `RequestExchange` is made: at startup, on the
+# thread that builds the app, before any worker loop runs. The client imports
+# this module for `Headers` and `Ticked`, and so does not load the server's
+# handler, telemetry and redirect code. `router.pxi` binds its names the
+# same way.
+cdef object EMPTY_MATCH = None
+cdef object _Alive = None
+cdef object on_handler_done = None
+cdef object normalized_location = None
+cdef object _json_dumps_bytes = None
+cdef object _finish_request_span = None
+cdef object _NoOpTracer = None
+# Set (release store) after every name above is written; read with an
+# acquire load, so a thread that sees it set also sees the names. Binding
+# runs once, under the lock, whichever threads make their first App at once.
+cdef int _server_names_bound = 0
+cdef object _server_names_lock = _threading.Lock()
+
+
+cdef int bind_server_names() except -1:
+    global EMPTY_MATCH, _Alive, on_handler_done, normalized_location
+    global _json_dumps_bytes, _finish_request_span, _NoOpTracer
+    if stario_flag_get(&_server_names_bound):
+        return 0
+    with _server_names_lock:
+        if stario_flag_get(&_server_names_bound):
+            return 0
+        from stario.http.context import EMPTY_MATCH as empty_match, _Alive as alive
+        from stario.http.invoke import finish_request_span, on_handler_done as done
+        from stario.http.redirect import normalized_location as location
+        from stario.json import dumps_bytes
+        from stario.telemetry.noop import NoOpTracer
+
+        EMPTY_MATCH = empty_match
+        _Alive = alive
+        on_handler_done = done
+        normalized_location = location
+        _json_dumps_bytes = dumps_bytes
+        _finish_request_span = finish_request_span
+        _NoOpTracer = NoOpTracer
+        stario_flag_set(&_server_names_bound, 1)
+    return 0
+
+
+cdef object server_finish_request_span():
+    return _finish_request_span
+
+
+cdef object server_noop_tracer():
+    return _NoOpTracer
+
 
 # Lazily bound on first w.html() call — stario.markup is heavier than the
 # imports above, and text/json/redirect/empty do not need it.
@@ -883,6 +933,8 @@ cdef class RequestExchange:
     """Pooled per-request state: parse arena, body, writer, HTTP/2 stream."""
 
     def __cinit__(self):
+        if not stario_flag_get(&_server_names_bound):  # no App made yet (tests)
+            bind_server_names()
         self._req_arena = NULL
         self._req_raw_headers = NULL
         self._req_url_offset = 0

@@ -12,12 +12,13 @@ import http.cookies
 import re
 import string
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Any, Literal
 
+from stario._cookie_lines import morsels_from_lines as morsels_from_lines
 from stario.exceptions import StarioError
 from stario.http.request import Request
 from stario.http.writer import Writer
@@ -90,21 +91,6 @@ def _cookie_line(
     if _has_control(line) or _has_control(text):
         raise http.cookies.CookieError("Control characters are not allowed in cookies")
     return line.strip()
-
-
-def morsels_from_lines(
-    header_values: Iterable[str],
-) -> Iterator[tuple[str, http.cookies.Morsel[str]]]:
-    """Yield `(name, morsel)` from header field-values; skip malformed lines."""
-    for header_value in header_values:
-        if not header_value:
-            continue
-        parsed = http.cookies.SimpleCookie()
-        try:
-            parsed.load(header_value)
-        except http.cookies.CookieError:
-            continue
-        yield from parsed.items()
 
 
 def parse_cookie_headers(cookie_strings: Iterable[str]) -> dict[str, str]:

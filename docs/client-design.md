@@ -365,7 +365,10 @@ unchanged. Virtual time keeps working (section 6).
   the existing `HttpConnection` base, llhttp in response mode, and an nghttp2
   client session with request submission and a data provider for request
   bodies (the callbacks are the ones the server already binds). It is its own
-  extension so a server that never calls out does not load it.
+  extension so a server that never calls out does not load it. The client
+  loads `exchange` (for `Headers` and `Ticked`) and `protocol` (for
+  `Connections`), but not the server's Python modules: those two bind the
+  handler, telemetry and redirect names when an `App` is made (section 8).
 - **Shared, not copied.** `Headers`, cookie parsing, `stario.json`, the
   zstd, Brotli and gzip codecs, and the TLS rules.
 - **Datastar stays out.** `iter_events` reads server-sent events as HTTP
@@ -553,7 +556,9 @@ How stage 4 built the two rules (`vendor/stario_immortal.h`,
   or the response's flags, and so does the exit of a `stream()` block. So
   the owning loop still reads every byte and closes it, and its connection
   goes back to the pool. Every body has `check_loop()`, the in-memory
-  `AppTransport` ones too, and a body without one is refused (fail closed).
+  `AppTransport` ones too. A body without one is never read (fail closed),
+  but `aclose`, an abort and the exit of a `stream()` block still close it,
+  so its connection and the stream's generator are not left open.
   A finished response (`content` read) is plain data that any loop may read.
 - **Constants.** A function from a `.pyc` holds mortal constants: floats,
   tuples, slices, and the keyword names of every call. Each use writes their
@@ -662,23 +667,119 @@ repeats this check.
 
 ## 8. Memory budget
 
-Measured today on one machine: a bare interpreter is 19 MB, `import asyncio`
-brings it to 27 MB, and any Stario import brings it to 37 MB, because every
-Stario module loads the rest (191 modules).
+Measured on 8 December on one machine: a bare interpreter is 19 MB, `import
+asyncio` brings it to 27 MB, and any Stario import brings it to 37 MB,
+because every Stario module loads the rest (191 modules).
 
-Budgets this design commits to, each guarded by a test:
+### What stage 5 changed
 
-1. `import stario` does not import the client, and the server's import
-   memory does not grow. `stario.Client` resolves on first use.
-2. Importing the client alone stays within 3 MB of `import asyncio` (a
-   proposed number; nothing has been measured for it yet).
-3. An idle HTTP/2 connection and an open stream each have a measured cost.
-   With N worker loops an origin can hold N connections, so this number is
-   multiplied by the loops that call out.
+Stage 5 (9 December) untangled the imports:
 
-Budget 2 needs the import graph untangled first: today the Cython modules
-pull in the whole package. That work also lowers the 10 MB every app pays,
-and is worth doing on its own.
+- Every Stario package (`stario`, `stario.http`, `stario.http.client`,
+  `stario.markup`, `stario.datastar`, `stario.telemetry`, `stario.testing`,
+  `stario.forms`) imports none of its submodules when it loads. A name
+  loads on first use, through a module `__getattr__` (`stario._lazy`), and
+  is cached in the package. Type checkers read the names, and the
+  submodules that were attributes (`stario.markup`, `stario.http.dispatch`),
+  from an `if TYPE_CHECKING:` block and see no `__getattr__`, so pyright,
+  mypy and pyrefly accept them and flag a misspelt name. The submodules
+  that were attributes stay attributes at run time too.
+- That also removes the import cycles between each package and its
+  submodules. Importing `pkg.sub` first imports `pkg` while holding the
+  lock of `pkg.sub`; a `pkg` init that imported `pkg.sub` deadlocked
+  against it when two threads made their first use at once (importlib
+  raises `_DeadlockError`). The module graph now has no cycle, and a test
+  checks that.
+- The version is read from the installed metadata when `stario` is
+  imported, as before, but without `importlib.metadata` (3.5 MB of `email`,
+  `zipfile`, `pathlib` and more). A copy with no metadata still fails at
+  import.
+- `exchange` and `protocol` no longer import the server's Python modules at
+  init. They bind the handler, telemetry and redirect names when an `App`
+  is made, once, under a lock, and publish them with a release store, as
+  the router's names now are too. So the client imports both extensions
+  without the server.
+- The client reads `Set-Cookie` lines through `stario._cookie_lines`, not
+  `stario.cookies` (`hashlib`, `hmac`). `stario.json` reads the GIL state
+  without `sysconfig`. `pathlib` is imported only by `env_path`.
+
+Resident memory (RSS) of a fresh process, and its modules, on an Apple M1,
+with the `.pyc` files written (an earlier draft of this table measured a
+tree without them, which adds the compiler's memory to every Stario
+module). `tests/test_import_memory.py` measures the same over `import
+asyncio`:
+
+| Entry point | 3.14 before | 3.14 after | 3.14t before | 3.14t after |
+| --- | ---: | ---: | ---: | ---: |
+| Bare interpreter | 21.1 MB, 86 | 21.0 MB, 86 | 24.1 MB | 24.1 MB |
+| `import asyncio` | 27.0 MB, 157 | 27.0 MB, 157 | 30.4 MB | 30.4 MB |
+| `import stario` | 34.3 MB, 271 | 22.1 MB, 89 | 40.2 MB | 24.9 MB |
+| `import stario`, an `App` and a route | 34.4 MB, 271 | 30.5 MB, 197 | 40.1 MB | 34.6 MB |
+| The client alone (`from stario import Client`) | 36.8 MB, 293 | 31.1 MB, 210 | 42.9 MB | 35.2 MB |
+| `from stario.testing import TestClient` | 39.4 MB, 318 | 32.6 MB, 240 | 45.0 MB | 37.9 MB |
+| An app with a running server, one request served | 34.9 MB, 271 | 31.6 MB, 208 | 40.6 MB | 36.5 MB |
+
+`import stario` no longer imports `asyncio`, so it sits below that line.
+
+### The budgets
+
+Each is guarded by a test that runs in a fresh process. The module sets
+are checked strictly everywhere. The memory ceilings are tight only where
+they were measured (platform, machine, implementation, full Python version
+and build): the measured numbers plus 0.25 MB traced (one more module of
+about 0.3 MB fails) and 0.8 MB RSS. The standard library's cost moves
+between patch releases and platforms, so elsewhere the ceilings are wide
+and only catch a whole server or client being loaded:
+
+1. **`import stario` loads nothing else**: not `asyncio`, `pathlib`,
+   `importlib.metadata` or `sysconfig`; 0.75 MB over `asyncio` (`typing`).
+   What a server imports (its handler names, an `App` with a route) loads
+   no client module: 4.8 MB RSS and 3.1 MB traced over `asyncio` (3.14t:
+   6.2 and 4.7), against 7.4 and 5.7 before. `tests/test_import_memory.py`.
+2. **The client alone loads no server module**, nor `pathlib`, `hashlib`,
+   `importlib.metadata` or `sysconfig`: 4.2 MB RSS and 2.6 MB traced over
+   `asyncio` (3.14t: 5.0 and 3.2; 3.13: 3.7 and 2.1), against 9.8 and 6.8
+   before. The proposed 3 MB is not met, and cannot be without harm. The
+   standard modules it needs cost 1.8 MB (`typing` 0.6, `urllib.parse`
+   with `ipaddress`, `json`, `http.cookies`, `email.utils`, `uuid`); the
+   four extensions (`client`, `exchange` for `Headers`, `protocol` for the
+   loop's tick, `codecs` for decoding) 1.9 MB with their libraries; the
+   client's own Python code about 0.5 MB. The budget is **5 MB RSS and 2.9
+   MB traced over `asyncio`** (3.14t: 5.8 and 3.45). A first request
+   imports nothing: the client also loads the executor module and the
+   `idna` codec that asyncio's first host lookup would import (50 KB).
+3. **A connection and a stream have a measured cost** (RSS per item, 16 KiB
+   pages; `tests/client/test_memory.py`): an idle HTTP/1.1 connection 2 to
+   4 KB in cleartext and 85 to 114 KB over TLS (323 KB before); an idle
+   HTTP/2 connection 23 to 28 KB in cleartext and 106 to 124 KB over TLS
+   (346 KB before); an open HTTP/2 stream 2 to 4 KB. A compressed stream
+   also holds its decoder: a zstd decoder is about 100 KB. With N worker
+   loops an origin can hold N connections, so these numbers are multiplied
+   by the loops that call out.
+
+### Where an idle connection's memory went
+
+80% of an idle TLS connection was asyncio's TLS layer: `SSLProtocol` reads
+the socket into `bytearray(256 * 1024)`, which writes zeros over all of
+it, so every connection kept 256 KiB resident from its first moment. The
+client now runs the steps of `BaseEventLoop.start_tls` with a subclass
+whose buffer of the same size is never zero-filled
+(`untouched_bytearray`): reads keep their sizes and their calls, and only
+the pages a read writes become resident. uvloop has its own TLS layer,
+whose buffer is allocated without being written, and keeps its own
+`start_tls`. What is left of a TLS connection is OpenSSL's state and
+buffers (the `ssl` module does not let them be released when idle); of an
+HTTP/2 connection, the nghttp2 session (about 20 KB). The llhttp parser,
+the client protocol and the pool entry are a few KB.
+
+In the harness (`bench.py --quick`, TLS) one idle connection went from
+0.30 MB to 0.06 to 0.13 MB, and 100 open HTTP/1.1 streams (100 TLS
+connections) from 35.9 MB to 12.2 MB. Speed did not change beyond the
+noise, on the client and on the server (`benchmarks/server/inproc.py`).
+
+A Stario server that terminates TLS itself still keeps 256 KiB per
+connection: its connections use asyncio's `SSLProtocol` too. Apps behind a
+proxy that terminates TLS (Caddy under Yard) do not pay it.
 
 ## 9. The benchmark
 
