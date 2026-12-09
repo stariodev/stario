@@ -35,7 +35,7 @@ from stario import App, Route
 from stario.http.client import Client, ClientError, Transport, tls_context
 from stario.http.compression import CompressionConfig
 from stario.http.config import ServerConfig
-from stario.http.server import Server, gil_is_enabled
+from stario.http.server import Server, gil_is_enabled, reuseport_supported
 from stario.http.sharing import mark_bootstrap, unmark_bootstrap
 from stario.telemetry.json import JsonTracer
 from stario_cython.protocol import Connections, loop_connections
@@ -725,6 +725,9 @@ def test_a_threaded_server_calls_out_through_a_shared_client() -> None:
     worker loop's client connections close at its drain, and bootstrap's
     `async with` closes the client after the workers stopped.
     """
+    if not reuseport_supported(unix=False):
+        # Windows: the server runs one loop, so bootstrap's client is not shared.
+        pytest.skip("SO_REUSEPORT is required for STARIO_THREADS>1")
     with no_fd_leaks(), Origin() as upstream:
         port = free_port()
         apps: list[App] = []
