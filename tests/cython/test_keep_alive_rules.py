@@ -1,0 +1,669 @@
+"""When an HTTP/1 response keeps its connection, and what its head says.
+
+Four rules from Go's net/http and RFC 9112 (5.10):
+
+- An unread request body: drain at most 256 KiB after the handler; a head
+  that sees more unsent says ``Connection: close`` (RFC 9112 9.6, 9.3).
+- A draining app: every HTTP/1 head says ``Connection: close``.
+- Chunked trailers share the head's ``max_header_bytes`` budget.
+- HTTP/1.0 keep-alive: a response of known length says
+  ``Connection: keep-alive`` (RFC 9112 C.2.2); a streamed one closes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import tracemalloc
+
+import pytest
+
+from stario import App, Route
+from tests.cython.http import RecordingTransport, make_protocol, response_statuses
+
+GIB = 1 << 30
+KIB = 1024
+LINGER = 2.0  # protocol.pyx LINGER_TIME
+
+
+def _attach(app: App, **kwargs):
+    proto = make_protocol(asyncio.get_running_loop(), app, **kwargs)
+    transport = RecordingTransport(proto)
+    proto.connection_made(transport)
+    return proto, transport
+
+
+async def _settle(app: App, *, wait: bool = True) -> None:
+    for _ in range(3):
+        await asyncio.sleep(0)
+    if wait:
+        await app.drain_tasks()
+
+
+async def _finish(app: App, transport: RecordingTransport) -> None:
+    for task in list(app.tasks):
+        if not task.done():
+            task.cancel()
+    if not transport.is_closing():
+        transport.close()
+    await app.drain_tasks()
+
+
+def _heads(transport: RecordingTransport) -> list[bytes]:
+    """Each response head on the wire, lowercased."""
+    raw = b"".join(transport.writes)
+    return [
+        part.split(b"\r\n\r\n", 1)[0].lower() for part in raw.split(b"HTTP/1.1 ")[1:]
+    ]
+
+
+def _connection_fields(head: bytes) -> list[bytes]:
+    return [
+        line.split(b":", 1)[1].strip()
+        for line in head.split(b"\r\n")
+        if line.startswith(b"connection:")
+    ]
+
+
+def _chunk(n: int) -> bytes:
+    return b"%x\r\n" % n + b"y" * n + b"\r\n"
+
+
+def _assert_lingering(proto, transport: RecordingTransport) -> None:
+    """FIN is out, later input is dropped before the parser."""
+    assert transport.eof
+    assert not transport.is_closing()
+    before = len(transport.writes)
+    proto.data_received(b"y" * (1 << 20))
+    proto.data_received(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    assert len(transport.writes) == before
+
+
+# --- 1. An unread request body ------------------------------------------------
+
+
+async def test_401_to_a_1_gib_upload_says_close_and_does_not_read_it() -> None:
+    app = App()
+    seen: list[int] = []
+
+    async def deny(c, w) -> None:
+        seen.append(1)
+        w.text("no", status=401)
+
+    app.add(Route("POST /upload"), deny)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n" % GIB
+            + b"y" * (64 * KIB)
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [401]
+        (head,) = _heads(transport)
+        assert _connection_fields(head) == [b"close"]
+        _assert_lingering(proto, transport)
+        # The linger is bounded in time: the socket closes after LINGER_TIME
+        # (plus one sweep), whatever the client still sends.
+        await asyncio.sleep(LINGER + 1.5)
+        assert transport.is_closing()
+        assert seen == [1]
+    finally:
+        await _finish(app, transport)
+
+
+async def test_small_unread_body_keeps_the_connection() -> None:
+    app = App()
+
+    async def ignore(_c, w) -> None:
+        w.text("ok")
+
+    app.add(Route("POST /"), ignore)
+    app.add(Route("GET /next"), ignore)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n" % (100 * KIB)
+            + b"y" * (100 * KIB)
+        )
+        await _settle(app)
+        proto.data_received(b"GET /next HTTP/1.1\r\nHost: t\r\n\r\n")
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200, 200]
+        assert all(_connection_fields(h) == [] for h in _heads(transport))
+        assert not transport.eof
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_partly_read_body_with_256_kib_left_drains_and_keeps() -> None:
+    """Exactly SMALL_BODY unsent at the head: drained, connection kept."""
+    app = App()
+
+    async def first_chunk(c, w) -> None:
+        async for _ in c.req.stream(max_chunk=1):
+            break
+        w.text("ok")
+
+    async def nxt(_c, w) -> None:
+        w.text("next")
+
+    app.add(Route("POST /"), first_chunk)
+    app.add(Route("GET /next"), nxt)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n"
+            % (256 * KIB + 10)
+            + b"y" * 10
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200]
+        assert _connection_fields(_heads(transport)[0]) == []
+        proto.data_received(
+            b"y" * (256 * KIB) + b"GET /next HTTP/1.1\r\nHost: t\r\n\r\n"
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200, 200]
+        assert not transport.eof
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_partly_read_body_with_more_than_256_kib_left_says_close() -> None:
+    app = App()
+
+    async def first_chunk(c, w) -> None:
+        async for _ in c.req.stream(max_chunk=1):
+            break
+        w.text("ok")
+
+    app.add(Route("POST /"), first_chunk)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n"
+            % (256 * KIB + 11)
+            + b"y" * 10
+        )
+        await _settle(app)
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+        _assert_lingering(proto, transport)
+    finally:
+        await _finish(app, transport)
+
+
+async def test_unread_chunked_body_says_close() -> None:
+    app = App()
+
+    async def deny(_c, w) -> None:
+        w.text("no", status=401)
+
+    app.add(Route("POST /"), deny)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _chunk(10)
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [401]
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+        _assert_lingering(proto, transport)
+    finally:
+        await _finish(app, transport)
+
+
+async def test_413_from_a_read_limit_on_a_chunked_body_says_close() -> None:
+    """A failed read leaves an unknown rest: close, as Go's requestTooLarge."""
+    app = App()
+
+    async def small(c, _w) -> None:
+        await c.req.body(max_size=10)
+
+    app.add(Route("POST /"), small)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _chunk(100)
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [413]
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+        _assert_lingering(proto, transport)
+    finally:
+        await _finish(app, transport)
+
+
+async def test_streamed_response_to_an_unread_upload_says_close() -> None:
+    app = App()
+
+    async def stream(_c, w) -> None:
+        w.headers.set("content-type", "text/plain")
+        w.write_headers(200)
+        w.write(b"a")
+        w.end()
+
+    app.add(Route("POST /"), stream)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n" % GIB
+        )
+        await _settle(app)
+        head = _heads(transport)[0]
+        assert b"transfer-encoding: chunked" in head
+        assert _connection_fields(head) == [b"close"]
+        _assert_lingering(proto, transport)
+    finally:
+        await _finish(app, transport)
+
+
+async def test_unread_upload_behind_a_pipelined_request_closes_after_it() -> None:
+    """The earlier response keeps its framing; only the upload's head closes."""
+    app = App()
+    release = asyncio.Event()
+
+    async def slow(_c, w) -> None:
+        await release.wait()
+        w.text("slow")
+
+    async def deny(_c, w) -> None:
+        w.text("no", status=401)
+
+    app.add(Route("GET /slow"), slow)
+    app.add(Route("POST /upload"), deny)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"GET /slow HTTP/1.1\r\nHost: t\r\n\r\n"
+            b"POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n" % GIB
+        )
+        await _settle(app, wait=False)
+        assert transport.writes == []
+        release.set()
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200, 401]
+        first, second = _heads(transport)
+        assert _connection_fields(first) == []
+        assert _connection_fields(second) == [b"close"]
+        _assert_lingering(proto, transport)
+    finally:
+        release.set()
+        await _finish(app, transport)
+
+
+async def test_pipelined_requests_behind_a_drained_body_are_answered() -> None:
+    app = App()
+
+    async def first_chunk(c, w) -> None:
+        async for _ in c.req.stream(max_chunk=1):
+            break
+        w.text("ok")
+
+    async def nxt(c, w) -> None:
+        w.text(c.req.path)
+
+    app.add(Route("POST /"), first_chunk)
+    app.add(Route("GET /a"), nxt)
+    app.add(Route("GET /b"), nxt)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _chunk(10)
+            + _chunk(200 * KIB)
+            + b"0\r\n\r\n"
+            b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n"
+            b"GET /b HTTP/1.1\r\nHost: t\r\n\r\n"
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200, 200, 200]
+        assert all(_connection_fields(h) == [] for h in _heads(transport))
+        assert b"".join(transport.writes).endswith(b"/b")
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_unread_expect_continue_body_still_closes_without_100() -> None:
+    app = App()
+
+    async def deny(_c, w) -> None:
+        w.text("no", status=401)
+
+    app.add(Route("POST /"), deny)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n"
+            b"Expect: 100-continue\r\n\r\n"
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [401]
+        assert b"100 continue" not in b"".join(transport.writes).lower()
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+    finally:
+        await _finish(app, transport)
+
+
+# --- 2. A draining app --------------------------------------------------------
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_response_while_shutting_down_says_close(streamed: bool) -> None:
+    app = App()
+
+    async def page(_c, w) -> None:
+        if streamed:
+            w.headers.set("content-type", "text/plain")
+            w.write_headers(200)
+            w.write(b"bye")
+            w.end()
+        else:
+            w.text("bye")
+
+    app.add(Route("GET /"), page)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+        await _settle(app)
+        assert _connection_fields(_heads(transport)[0]) == []
+        assert not transport.is_closing()
+
+        app.signal_shutdown()
+        proto.data_received(
+            b"GET / HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n"
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200, 200]
+        assert _connection_fields(_heads(transport)[1]) == [b"close"]
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_shutdown_close_replaces_a_handler_keep_alive_field() -> None:
+    app = App()
+
+    async def page(_c, w) -> None:
+        w.headers.set("connection", "keep-alive")
+        w.text("bye")
+
+    app.add(Route("GET /"), page)
+    proto, transport = _attach(app)
+    try:
+        app.signal_shutdown()
+        proto.data_received(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+        await _settle(app)
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+# --- 3. Trailers count against max_header_bytes ------------------------------
+
+
+async def _upload_app() -> App:
+    app = App()
+
+    async def upload(c, w) -> None:
+        w.text((await c.req.body()).decode())
+
+    async def nxt(_c, w) -> None:
+        w.text("next")
+
+    app.add(Route("POST /"), upload)
+    app.add(Route("GET /next"), nxt)
+    return app
+
+
+async def test_trailers_under_the_budget_are_dropped_and_keep_the_connection() -> None:
+    app = await _upload_app()
+    proto, transport = _attach(app, max_header_bytes=1024)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"3\r\nabc\r\n0\r\nX-T: " + b"a" * 600 + b"\r\n\r\n"
+            b"GET /next HTTP/1.1\r\nHost: t\r\n\r\n"
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200, 200]
+        assert b"\r\n\r\nabc" in b"".join(transport.writes)
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_trailers_share_the_head_budget() -> None:
+    """Head and trailers together, not each alone, must fit."""
+    app = await _upload_app()
+    proto, transport = _attach(app, max_header_bytes=1024)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n"
+            b"X-H: " + b"h" * 500 + b"\r\n\r\n"
+            b"3\r\nabc\r\n0\r\nX-T: " + b"a" * 500 + b"\r\n\r\n"
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [431]
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_many_small_trailers_over_the_budget_give_431() -> None:
+    app = await _upload_app()
+    proto, transport = _attach(app, max_header_bytes=1024)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"3\r\nabc\r\n0\r\n" + b"a:\r\n" * 100 + b"\r\n"
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [431]
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_trailers_over_the_budget_after_the_response_only_close() -> None:
+    """A response already out gets no second status; the connection closes."""
+    app = App()
+
+    async def early(c, w) -> None:
+        async for _ in c.req.stream(max_chunk=1):
+            break
+        w.text("early")
+
+    app.add(Route("POST /"), early)
+    proto, transport = _attach(app, max_header_bytes=1024)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"3\r\nabc\r\n"
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200]
+        proto.data_received(b"0\r\nX-T: " + b"a" * 2048 + b"\r\n\r\n")
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200]
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+def _flood() -> bytes:
+    line = b"X-Flood: " + b"f" * 40 + b"\r\n"
+    return (
+        b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"3\r\nabc\r\n0\r\n" + line * 40_000 + b"\r\n"
+    )
+
+
+@pytest.mark.parametrize("split", ["whole", "parts", "bytes"])
+async def test_trailer_flood_is_bounded_and_split_independent(split: str) -> None:
+    """2 MB of trailers against an 8 KiB budget: one 431, then close.
+
+    The outcome is the same however the bytes arrive, and the server holds
+    no more than a small, fixed amount for them."""
+    data = _flood()
+    if split == "whole":
+        pieces = [data]
+    elif split == "parts":
+        pieces = [data[i : i + 1000] for i in range(0, len(data), 1000)]
+    else:
+        # One byte at a time through the head and the first trailers; the
+        # connection is rejected long before the end.
+        pieces = [data[i : i + 1] for i in range(0, 20_000)] + [data[20_000:]]
+    app = await _upload_app()
+    proto, transport = _attach(app, max_header_bytes=8 * KIB)
+    try:
+        tracemalloc.start()
+        try:
+            for piece in pieces:
+                proto.data_received(piece)
+            await _settle(app)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert response_statuses(transport.writes) == [431]
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+        assert transport.is_closing()
+        assert peak < 256 * KIB, peak
+    finally:
+        await _finish(app, transport)
+
+
+# --- 4. HTTP/1.0 keep-alive ---------------------------------------------------
+
+
+def _h10_app() -> App:
+    app = App()
+
+    async def page(c, w) -> None:
+        w.text(c.req.path)
+
+    async def stream(_c, w) -> None:
+        w.headers.set("content-type", "text/plain")
+        w.write_headers(200)
+        w.write(b"streamed")
+        w.end()
+
+    async def empty(_c, w) -> None:
+        w.empty(204)
+
+    async def own_close(_c, w) -> None:
+        w.headers.set("connection", "close")
+        w.text("bye")
+
+    async def known_stream(_c, w) -> None:
+        w.headers.set("content-type", "text/plain")
+        w.headers.set("content-length", "5")
+        w.write_headers(200)
+        w.write(b"known")
+        w.end()
+
+    app.add(Route("GET /a"), page)
+    app.add(Route("GET /b"), page)
+    app.add(Route("HEAD /a"), page)
+    app.add(Route("GET /stream"), stream)
+    app.add(Route("HEAD /stream"), stream)
+    app.add(Route("GET /empty"), empty)
+    app.add(Route("GET /close"), own_close)
+    app.add(Route("GET /known"), known_stream)
+    return app
+
+
+@pytest.mark.parametrize("path", ["/a", "/empty", "/known", "HEAD /a", "HEAD /stream"])
+async def test_http10_keep_alive_is_confirmed_and_reused(path: str) -> None:
+    app = _h10_app()
+    proto, transport = _attach(app)
+    method, _, target = path.rpartition(" ")
+    method = method or "GET"
+    try:
+        proto.data_received(
+            b"%s %s HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+            % (method.encode(), target.encode())
+        )
+        await _settle(app)
+        assert _connection_fields(_heads(transport)[0]) == [b"keep-alive"]
+        assert not transport.is_closing()
+        proto.data_received(b"GET /b HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n")
+        await _settle(app)
+        assert len(_heads(transport)) == 2
+        assert _connection_fields(_heads(transport)[1]) == [b"keep-alive"]
+        assert b"".join(transport.writes).endswith(b"/b")
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_http10_streamed_response_closes() -> None:
+    app = _h10_app()
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(b"GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+        await _settle(app)
+        head = _heads(transport)[0]
+        assert _connection_fields(head) == [b"close"]
+        assert b"transfer-encoding" not in head
+        assert b"".join(transport.writes).endswith(b"streamed")
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+@pytest.mark.parametrize("path", [b"/a", b"/stream"])
+async def test_http10_without_keep_alive_closes(path: bytes) -> None:
+    app = _h10_app()
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(b"GET %s HTTP/1.0\r\n\r\n" % path)
+        await _settle(app)
+        head = _heads(transport)[0]
+        assert b"keep-alive" not in head
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_http10_handler_close_field_is_kept_once() -> None:
+    app = _h10_app()
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(b"GET /close HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+        await _settle(app)
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_http10_keep_alive_while_shutting_down_says_close() -> None:
+    app = _h10_app()
+    proto, transport = _attach(app)
+    try:
+        app.signal_shutdown()
+        proto.data_received(b"GET /a HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+        await _settle(app)
+        assert _connection_fields(_heads(transport)[0]) == [b"close"]
+        assert transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_http11_response_has_no_connection_field() -> None:
+    """The common case writes nothing new: no keep-alive on HTTP/1.1."""
+    app = _h10_app()
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n")
+        await _settle(app)
+        assert _connection_fields(_heads(transport)[0]) == []
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
