@@ -513,6 +513,9 @@ async def test_ignored_slow_body_stays_owned_until_message_complete() -> None:
 
     async def ignore(c, w):
         seen.append(c._exchange_id)
+        # One chunk read: an unread chunked body would close the connection.
+        async for _ in c.req.stream(max_chunk=1):
+            break
         w.text("ignored")
 
     async def next_request(c, w):
@@ -588,7 +591,7 @@ async def test_abandoned_stream_discards_remainder_and_advances_pipeline() -> No
         free_port(),
     )
     port = server.sockets[0].getsockname()[1]
-    payload = b"x" * (2 * 1024 * 1024)
+    payload = b"x" * (200 * 1024)
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         writer.write(

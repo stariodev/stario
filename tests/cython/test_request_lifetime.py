@@ -112,9 +112,10 @@ async def test_retained_request_body_is_cached_or_gone() -> None:
             b"POST /ignore HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n" % big
             + b"x" * big
         )
-        await read_response(reader)
-        writer.write(b"GET /missing HTTP/1.1\r\nHost: a\r\n\r\n")
-        await read_response(reader)
+        # More than 256 KiB unread: the head said close.
+        assert b"connection: close" in (await read_response(reader)).lower()
+        async with asyncio.timeout(5):
+            assert await reader.read() == b""
         writer.close()
 
     assert await kept[0].body() == b"hello"
