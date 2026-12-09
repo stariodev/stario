@@ -161,7 +161,7 @@ def _cycles(src: Path) -> list[list[str]]:
     edges: dict[str, set[str]] = {name: set() for name in modules}
     for name, path in modules.items():
         package = name if path.name == "__init__.py" else name.rpartition(".")[0]
-        for node in imports(ast.parse(path.read_text()).body):
+        for node in imports(ast.parse(path.read_bytes()).body):
             targets: list[str] = []
             if isinstance(node, ast.Import):
                 targets = [alias.name for alias in node.names]
@@ -284,17 +284,29 @@ def test_pyright_agrees(tmp_path: Path) -> None:
     src = Path(__file__).resolve().parents[1] / "src"
     (tmp_path / "pyrightconfig.json").write_text(json.dumps({"extraPaths": [str(src)]}))
     checked = _names_file(tmp_path)
-    try:
-        done = subprocess.run(
-            [uvx, "--offline", "--from", "pyright", "pyright", str(checked)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            cwd=tmp_path,
+    pyright = [uvx, "--offline", "--from", "pyright", "pyright"]
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                [*pyright, *args],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=tmp_path,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.skip("pyright did not answer in time")
+
+    # uvx exits 1 with nothing on stdout when pyright is not in its cache,
+    # the same code pyright uses for "found errors": ask its version first.
+    probe = run("--version")
+    if probe.returncode != 0 or not probe.stdout.startswith("pyright "):
+        pytest.skip(
+            f"pyright is not available offline: {(probe.stdout + probe.stderr)[-300:]}"
         )
-    except subprocess.TimeoutExpired:
-        pytest.skip("pyright did not answer in time")
+    done = run(str(checked))
+    if done.returncode not in (0, 1):  # 2 and up: pyright itself failed
+        pytest.skip(f"pyright did not run: {(done.stdout + done.stderr)[-300:]}")
     errors = [line for line in done.stdout.splitlines() if " - error: " in line]
-    if not errors and done.returncode != 1:
-        pytest.skip(f"pyright is not available offline: {done.stderr[-300:]}")
     _check_reported(errors, done.stdout)
