@@ -69,21 +69,26 @@ class Proxy:
 
 
 def _redact(url: str) -> str:
-    scheme, sep, rest = url.strip().rpartition("://")
-    authority, slash, path = rest.partition("/")
-    if "@" in authority:
-        authority = "***@" + authority.rpartition("@")[2]
-    return f"{scheme}{sep}{authority}{slash}{path}"
+    # Up to the last `@`: a password may hold a `/` that was not encoded.
+    scheme, sep, rest = url.strip().partition("://")
+    if not sep:
+        scheme, rest = "", url.strip()
+    if "@" in rest:
+        rest = "***@" + rest.rpartition("@")[2]
+    return f"{scheme}{sep}{rest}"
 
 
 def _env(environ: Mapping[str, str], name: str) -> str:
-    # As Go: an empty variable counts as unset, so the lowercase name wins
-    # only when it holds a value.
+    if name == "HTTP_PROXY" and "REQUEST_METHOD" in environ:
+        # httpoxy: under CGI a `Proxy:` request header becomes HTTP_PROXY,
+        # and on Windows the lowercase name reads the same variable. As Go
+        # and urllib: no HTTP proxy from the environment there, in any case.
+        return ""
+    # An empty variable counts as unset, so the lowercase name wins only
+    # when it holds a value.
     value = (environ.get(name.lower()) or "").strip()
     if value:
         return value
-    if name == "HTTP_PROXY" and "REQUEST_METHOD" in environ:
-        return ""  # httpoxy: under CGI this came from a request header
     return (environ.get(name) or "").strip()
 
 

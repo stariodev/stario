@@ -142,6 +142,14 @@ class _TestClientCore(Client):
     def _leaves_origin(self, url: str, target: str) -> bool:
         return False
 
+    def _update_call_cookies(self, cookies: dict[str, str], response: Response) -> None:
+        # The 5.9 reading of `Set-Cookie`, as `_TestCookies.store` keeps it.
+        for name, morsel in morsels_from_lines(response.headers.getlist("set-cookie")):
+            if morsel["max-age"] == "0" or morsel.value == "":
+                cookies.pop(name, None)
+            else:
+                cookies[name] = morsel.value
+
     def _next_request(
         self, request: Request, response: Response, call_headers: Headers
     ) -> Request | None:

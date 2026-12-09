@@ -41,6 +41,8 @@ from stario.exceptions import StarioError
 MAX_COOKIE_BYTES = 4096
 MAX_PER_DOMAIN = 180
 MAX_COOKIES = 3000
+# RFC 6265bis section 5.6: an attribute with a longer value is ignored.
+MAX_ATTRIBUTE_BYTES = 1024
 
 # A cookie name this client stores and sends: a token (RFC 6265 section
 # 4.1.1), as `http.cookies` accepts one.
@@ -85,7 +87,10 @@ def parse_set_cookie(line: str) -> tuple[str, str, dict[str, str]] | None:
     if rest:
         for part in rest.split(";"):
             key, _, attr = part.partition("=")
-            attributes[key.strip(" \t").lower()] = attr.strip(" \t")
+            attr = attr.strip(" \t")
+            if len(attr) > MAX_ATTRIBUTE_BYTES:
+                continue
+            attributes[key.strip(" \t").lower()] = attr
     return name, value.strip(" \t"), attributes
 
 
@@ -154,6 +159,33 @@ class _Cookie:
     # The value as it goes on the wire: what the server wrote, or the
     # quoted form of a value set through `CookieJar.set`.
     wire: str = ""
+
+
+def apply_set_cookie(cookies: dict[str, str], lines: Iterable[str]) -> None:
+    """Update a plain name → value mapping from `Set-Cookie` lines.
+
+    For the cookies of one call (`cookies=`) across its redirects: read as
+    the jar reads a line (`parse_set_cookie`), so a `;` never starts another
+    cookie. An empty value or an expiry in the past removes the name.
+    """
+    now = time.time()
+    for line in lines:
+        parsed = parse_set_cookie(line)
+        if parsed is None:
+            continue
+        name, wire, attributes = parsed
+        value = http.cookies._unquote(wire)  # type: ignore[attr-defined]
+        expires = _expiry(attributes, now)
+        if not value or (expires is not None and expires <= now):
+            cookies.pop(name, None)
+        else:
+            cookies[name] = value
+
+
+def _host_name(host: str) -> str:
+    """A request host as cookies are scoped: lowercase, without the root dot."""
+    host = host.lower()
+    return host[:-1] if host.endswith(".") else host
 
 
 def _is_ip(host: str) -> bool:
@@ -372,7 +404,7 @@ class CookieJar(Mapping[str, str]):
 
         `secure` says whether that request went over a secure channel.
         """
-        host = host.lower()
+        host = _host_name(host)
         now = time.time()
         changes: list[tuple[_Cookie, bool]] = []
         for line in lines:
@@ -391,7 +423,7 @@ class CookieJar(Mapping[str, str]):
 
     def cookies_for(self, host: str, path: str, secure: bool) -> list[tuple[str, str]]:
         """The (name, value) pairs a request to `host`/`path` carries, in RFC order."""
-        host = host.lower()
+        host = _host_name(host)
         now = time.time()
         found = [
             c
@@ -449,6 +481,8 @@ def _from_line(
         raw_domain = raw_domain[1:]
         if raw_domain.startswith("."):
             return None
+    if raw_domain.endswith("."):
+        return None  # `com.` would pass for a domain with a dot in it
     path = attributes.get("path", "")
     if not path or not path.startswith("/"):
         path = _default_path(request_path)

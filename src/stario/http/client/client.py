@@ -19,8 +19,12 @@ from typing import Any, Self
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from stario import __version__
-from stario._cookie_lines import morsels_from_lines
-from stario.http.client.cookies import CookieJar, CookieStore, serialize_cookie_header
+from stario.http.client.cookies import (
+    CookieJar,
+    CookieStore,
+    apply_set_cookie,
+    serialize_cookie_header,
+)
 from stario.http.client.encode import encode_request_body, expand_pairs
 from stario.http.client.errors import ClientError
 from stario.http.client.models import Request, Response
@@ -97,10 +101,22 @@ def _invisible(ch: str) -> bool:
     return any(lo <= code <= hi for lo, hi in _IGNORABLE)
 
 
+def shown_url(url: str) -> str:
+    """`url` for an error message: no query, no fragment, no credentials.
+
+    Messages reach logs and spans, and all three may carry a key.
+    """
+    head = url.partition("?")[0].partition("#")[0]
+    scheme, sep, rest = head.partition("://")
+    if sep and "@" in rest:
+        rest = "***@" + rest.rpartition("@")[2]
+    return f"{scheme}{sep}{rest}"
+
+
 def _refuse_controls(url: str) -> None:
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
         raise ValueError(
-            f"The URL {url!r} holds a control character; percent-encode it."
+            f"The URL {shown_url(url)!r} holds a control character; percent-encode it."
         )
 
 
@@ -148,20 +164,24 @@ def urllib_absolute_url(url: str, params: Sequence[QueryParamInput | None] = ())
     """`absolute_url` by `urllib.parse` alone: every URL that is not plain."""
     _refuse_controls(url)
     if "\\" in url:
-        raise ValueError(f"The URL {url!r} holds a backslash; percent-encode it.")
+        raise ValueError(
+            f"The URL {shown_url(url)!r} holds a backslash; percent-encode it."
+        )
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError(
-            f"{url!r} is not an absolute http:// or https:// URL with a host "
+            f"{shown_url(url)!r} is not an absolute http:// or https:// URL with a host "
             "(or set base_url on the client and pass a path)."
         )
     if "@" in parts.netloc:
         raise ValueError(
-            f"The URL {url!r} carries credentials; send them in a header "
+            f"The URL {shown_url(url)!r} carries credentials; send them in a header "
             "(for example with a middleware that sets `authorization`)."
         )
     if parts.port == 0:
-        raise ValueError(f"The URL {url!r} names port 0; no server listens there.")
+        raise ValueError(
+            f"The URL {shown_url(url)!r} names port 0; no server listens there."
+        )
     netloc = parts.netloc
     if not netloc.isascii():
         hostname = parts.hostname
@@ -181,7 +201,7 @@ def urllib_absolute_url(url: str, params: Sequence[QueryParamInput | None] = ())
     if not _WIRE_HOST.fullmatch(netloc):
         raise ValueError(
             # Without the query: it may carry a key.
-            f"Invalid host in {url.partition('?')[0]!r}: use a DNS name, an IP "
+            f"Invalid host in {shown_url(url)!r}: use a DNS name, an IP "
             "address, or the xn-- form of an international name."
         )
     path = quote(parts.path or "/", safe=_PATH_SAFE)
@@ -231,7 +251,7 @@ def join_url(
         or any(unquote(segment) in (".", "..") for segment in relative.split("/"))
     ):
         raise ValueError(
-            f"{url!r} is not a path under base_url {base_url!r}. For another "
+            f"{shown_url(url)!r} is not a path under base_url {base_url!r}. For another "
             "host, use client.derive(base_url=...) or another client."
         )
     joined = f"{prefix}/{relative}" + (f"?{query}" if sep else "")
@@ -548,6 +568,11 @@ class Client(metaclass=Shared):
             )
         return response
 
+    def _update_call_cookies(self, cookies: dict[str, str], response: Response) -> None:
+        """A redirect on the same origin: its `Set-Cookie` lines change the
+        cookies of this call (never stored)."""
+        apply_set_cookie(cookies, response.headers.getlist("set-cookie"))
+
     def _leaves_origin(self, url: str, target: str) -> bool:
         return origin_of(url) != origin_of(target)
 
@@ -655,7 +680,7 @@ class Client(metaclass=Shared):
                 if self._leaves_origin(hop.url, nxt.url):
                     call_cookies, caller_cookie = {}, None
                 else:
-                    _apply_set_cookie(call_cookies, response)
+                    self._update_call_cookies(call_cookies, response)
                 request = nxt
                 response = None
         except TimeoutError as exc:
@@ -971,14 +996,6 @@ def _headers_of(headers: HeaderMap | None) -> Headers:
     out = Headers()
     merge_headers(out, headers)
     return out
-
-
-def _apply_set_cookie(cookies: dict[str, str], response: Response) -> None:
-    for name, morsel in morsels_from_lines(response.headers.getlist("set-cookie")):
-        if morsel["max-age"] == "0" or morsel.value == "":
-            cookies.pop(name, None)
-        else:
-            cookies[name] = morsel.value
 
 
 freeze_code(globals())

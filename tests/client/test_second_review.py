@@ -11,7 +11,10 @@ import tracemalloc
 
 import pytest
 
+from stario.http.client.client import absolute_url
+from stario.http.client.cookies import CookieJar, apply_set_cookie
 from stario.http.client.h2 import H2Body
+from stario.http.client.proxy import ProxyRules
 from stario.http.headers import Headers
 from stario_cython.client import H2Stream
 from tests.client import h2peer as h2
@@ -155,3 +158,66 @@ async def test_one_byte_chunks_hold_no_more_than_their_bytes() -> None:
     assert body_of(protocol) == b"a" * 100_000
 
 
+
+
+# -- cookies ----------------------------------------------------------------
+
+
+def test_a_domain_with_a_root_dot_is_not_a_domain_with_a_dot() -> None:
+    """`Domain=com.` must not make a cookie for every `.com.` host."""
+    jar = CookieJar()
+    jar.store("a.com.", "/", True, ["s=1; Domain=com."])
+    assert jar.cookies_for("victim.com.", "/", True) == []
+    assert jar.cookies_for("victim.com", "/", True) == []
+
+
+def test_a_host_with_a_root_dot_is_the_same_host() -> None:
+    jar = CookieJar()
+    jar.store("api.example.com.", "/", True, ["s=1"])
+    assert [n for n, _ in jar.cookies_for("api.example.com", "/", True)] == ["s"]
+
+
+def test_an_attribute_over_1024_bytes_is_ignored() -> None:
+    jar = CookieJar()
+    jar.store("a.example", "/x/y", True, ["s=1; Path=/" + "p" * 60_000])
+    (cookie,) = jar._cookies
+    assert cookie.path == "/x"  # the default path, as with no Path at all
+
+
+def test_call_cookies_read_one_cookie_per_line() -> None:
+    cookies = {"old": "1"}
+    apply_set_cookie(
+        cookies, ["session=abc; admin=1; Path=/x", "old=gone; Max-Age=0", "e="]
+    )
+    assert cookies == {"session": "abc"}
+
+
+# -- secrets in messages ----------------------------------------------------
+
+
+def test_a_proxy_password_with_a_slash_is_not_shown() -> None:
+    rules = ProxyRules(None, True, {"HTTPS_PROXY": "http://user:pa/ss@proxy:notaport"})
+    with pytest.raises(ValueError) as caught:
+        rules.for_origin("https", "example.com", 443)
+    assert "pa/ss" not in str(caught.value) and "user" not in str(caught.value)
+
+
+@pytest.mark.parametrize("name", ["HTTP_PROXY", "http_proxy"])
+def test_no_http_proxy_from_the_environment_under_cgi(name: str) -> None:
+    rules = ProxyRules(None, True, {name: "http://attacker:1", "REQUEST_METHOD": "GET"})
+    assert rules.for_origin("http", "example.com", 80) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://bob:hunter2@api.example.com/",
+        "https://api.example.com:0/?token=SECRET",
+        "https://api.example.com/a\x01?token=SECRET",
+        "ftp://bob:hunter2@api.example.com/?token=SECRET",
+    ],
+)
+def test_a_refused_url_is_shown_without_its_secrets(url: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        absolute_url(url)
+    assert "hunter2" not in str(caught.value) and "SECRET" not in str(caught.value)

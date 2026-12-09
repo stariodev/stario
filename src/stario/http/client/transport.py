@@ -140,7 +140,8 @@ def _refuse_unencoded(url: str) -> None:
     if _CONTROL.search(url):
         # urlsplit would drop tabs and line breaks without a word.
         raise ValueError(
-            f"The URL {url!r} holds a space or a control character; percent-encode it."
+            f"The URL {_shown(url)!r} holds a space or a control character; "
+            "percent-encode it."
         )
 
 
@@ -149,6 +150,12 @@ def _wire_url(url: str) -> str:
     from stario.http.client.client import absolute_url
 
     return absolute_url(url)
+
+
+def _shown(url: str) -> str:
+    from stario.http.client.client import shown_url
+
+    return shown_url(url)
 
 
 def _on_its_loop(state: LoopState) -> None:
@@ -509,7 +516,9 @@ class Transport(metaclass=Shared):
         scheme = parts.scheme
         host = parts.hostname or ""
         if scheme not in _DEFAULT_PORTS or not host:
-            raise ValueError(f"{request.url!r} is not an absolute http(s) URL.")
+            raise ValueError(
+                f"{_shown(request.url)!r} is not an absolute http(s) URL."
+            )
         if not _HOST.fullmatch(host) or "@" in parts.netloc:
             # Not a plain host (or credentials): the client's rules decide,
             # also for a Request built by hand and sent with `send()`.
@@ -518,13 +527,13 @@ class Transport(metaclass=Shared):
             host = parts.hostname or ""
             if not _HOST.fullmatch(host):
                 raise ValueError(
-                    f"Invalid host {host!r} in {request.url!r}: use a DNS name, "
+                    f"Invalid host {host!r} in {_shown(request.url)!r}: use a DNS name, "
                     "an IP address, or the xn-- form of an international name."
                 )
         port = parts.port
         if port == 0:
             raise ValueError(
-                f"The URL {request.url!r} names port 0; no server listens there."
+                f"The URL {_shown(request.url)!r} names port 0; no server listens there."
             )
         return (scheme, host, port or _DEFAULT_PORTS[scheme])
 
