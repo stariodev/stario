@@ -677,7 +677,8 @@ async def test_secure_cookies_never_go_over_http() -> None:
         await api.get("https://shop.test/set")
         await api.get("https://shop.test/")
         await api.get("http://shop.test/")
-    assert b"cookie: s=1; __Host-h=1; p=1\r\n" in secure.sent[1]
+    # `p` was replaced, and keeps its first place (RFC 6265 5.3, step 11.3).
+    assert b"cookie: p=1; s=1; __Host-h=1\r\n" in secure.sent[1]
     assert b"cookie: p=1\r\n" in secure.sent[2]
 
 

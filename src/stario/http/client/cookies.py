@@ -20,12 +20,12 @@ cookie) is decided under that lock too, against the snapshot it replaces.
 
 from __future__ import annotations
 
+import heapq
 import http.cookies
 import ipaddress
 import re
 import threading
 import time
-from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC
@@ -192,10 +192,12 @@ def _key(cookie: _Cookie) -> _Key:
 class _Edit:
     """A working copy of the jar for one change, used under the jar's lock.
 
-    `live` holds the cookies by (domain, path, name), in the order they
-    were set. The queues hold cookies oldest first, per domain and over the
-    whole jar, `Secure` apart from the rest; an entry whose cookie is no
-    longer live is skipped when it reaches the front.
+    `live` holds the cookies by (domain, path, name). The queues are heaps
+    of `(order, key)`, oldest first, per domain and over the whole jar,
+    `Secure` apart from the rest. A replaced cookie keeps the order of the
+    one it replaces (RFC 6265 section 5.3, step 11.3), so it keeps its
+    place. An entry whose cookie is gone, or was set again with another
+    order or another `Secure` flag, is skipped when it reaches the front.
     """
 
     __slots__ = ("count", "live", "queues", "secure")
@@ -204,27 +206,36 @@ class _Edit:
         self.live: dict[_Key, _Cookie] = {}
         self.count: dict[str, int] = {}
         self.secure: dict[str, list[_Cookie]] = {}  # by name
-        self.queues: dict[tuple[str | None, bool], deque[_Cookie]] = {}
+        self.queues: dict[tuple[str | None, bool], list[tuple[int, _Key]]] = {}
         for cookie in cookies:
             if cookie.expires is None or cookie.expires > now:  # expired ones go
-                self._insert(cookie)
+                self._insert(cookie, heap=False)
+        for queue in self.queues.values():
+            heapq.heapify(queue)
 
-    def _insert(self, cookie: _Cookie) -> None:
-        self.live[_key(cookie)] = cookie
+    def _insert(self, cookie: _Cookie, *, heap: bool = True) -> None:
+        key = _key(cookie)
+        self.live[key] = cookie
         self.count[cookie.domain] = self.count.get(cookie.domain, 0) + 1
         if cookie.secure:
             self.secure.setdefault(cookie.name, []).append(cookie)
+        entry = (cookie.order, key)
         for scope in (cookie.domain, None):
-            self.queues.setdefault((scope, cookie.secure), deque()).append(cookie)
+            queue = self.queues.setdefault((scope, cookie.secure), [])
+            if heap:
+                heapq.heappush(queue, entry)
+            else:
+                queue.append(entry)
 
     def _is_live(self, cookie: _Cookie) -> bool:
         return self.live.get(_key(cookie)) is cookie
 
-    def remove(self, cookie: _Cookie) -> None:
-        """Drop the live cookie with the key of `cookie`, if there is one."""
+    def remove(self, cookie: _Cookie) -> _Cookie | None:
+        """Drop the live cookie with the key of `cookie`, and return it."""
         old = self.live.pop(_key(cookie), None)
         if old is not None:
             self.count[old.domain] -= 1
+        return old
 
     def shadows_secure(self, cookie: _Cookie) -> bool:
         """RFC 6265bis 5.7: an insecure response leaves secure cookies alone.
@@ -255,21 +266,20 @@ class _Edit:
         while len(self.live) > MAX_COOKIES:
             self._evict(None, cookie, insecure)
 
-    def _oldest(self, scope: str | None, secure: bool, new: _Cookie) -> _Cookie | None:
+    def _oldest(self, scope: str | None, secure: bool) -> _Cookie | None:
         queue = self.queues.get((scope, secure))
         while queue:
-            oldest = queue[0]
-            if self._is_live(oldest):
-                # The new cookie is the youngest: first in its queue only
-                # when it is alone there.
-                return None if oldest is new else oldest
-            queue.popleft()
+            order, key = queue[0]
+            cookie = self.live.get(key)
+            if cookie is not None and cookie.order == order and cookie.secure == secure:
+                return cookie
+            heapq.heappop(queue)
         return None
 
     def _evict(self, scope: str | None, new: _Cookie, insecure: bool) -> None:
-        victim = self._oldest(scope, False, new)
+        victim = self._oldest(scope, False)
         if victim is None and not insecure:
-            victim = self._oldest(scope, True, new)
+            victim = self._oldest(scope, True)
         self.remove(victim if victim is not None else new)
 
     def snapshot(self) -> tuple[_Cookie, ...]:
@@ -344,11 +354,15 @@ class CookieJar(Mapping[str, str]):
             for cookie, delete in changes:
                 if insecure and edit.shadows_secure(cookie):
                     continue
-                edit.remove(cookie)
+                old = edit.remove(cookie)
                 if delete:
                     continue
-                self._order += 1
-                edit.add(replace(cookie, order=self._order), insecure=insecure)
+                if old is not None:  # a replacement keeps its creation order
+                    order = old.order
+                else:
+                    self._order += 1
+                    order = self._order
+                edit.add(replace(cookie, order=order), insecure=insecure)
             self._cookies = edit.snapshot()
 
     # -- the wire -------------------------------------------------------------
@@ -368,9 +382,9 @@ class CookieJar(Mapping[str, str]):
             cookie = _from_line(*parsed, host, path, secure, now)
             if cookie is None:
                 continue
-            gone = cookie.value == "" or (
-                cookie.expires is not None and cookie.expires <= now
-            )
+            # Only an expiry in the past deletes (Max-Age<=0, an old Expires);
+            # `a=` and `a=""` store an empty value (RFC 6265 section 5.3).
+            gone = cookie.expires is not None and cookie.expires <= now
             changes.append((cookie, gone))
         if changes:
             self._apply(changes, insecure=not secure)

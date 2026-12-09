@@ -188,8 +188,7 @@ def test_a_cookie_value_goes_back_as_the_server_wrote_it(value: str) -> None:
     jar.store("api.example", "/", True, ["other=1"])
     pairs = dict(jar.cookies_for("api.example", "/", True))
     if value == "":
-        assert "sid" not in pairs  # an empty value removes the cookie
-        return
+        assert pairs["sid"] == ""  # an empty value is stored (RFC 6265 5.3)
     assert serialize_cookie_header(pairs) == f"sid={value}; other=1"
 
 

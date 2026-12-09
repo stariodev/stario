@@ -8,7 +8,8 @@
   responses keep the 5.9 reading.
 - Storing a response's cookies is linear in the jar and the lines.
 - A cookie value with a control character is ignored; `Domain=..x` is too.
-- Bytes nobody asked for spend a connection whenever they arrive.
+- Bytes nobody asked for spend a connection; a late CR or LF before the
+  next status line is skipped (a bounded number), so no request fails.
 - An invalid host's error has no query string.
 - `Content-Encoding: deflate` accepts raw deflate as well as zlib.
 """
@@ -30,6 +31,7 @@ from stario.http.client.cookies import (
     MAX_COOKIES,
     MAX_PER_DOMAIN,
     CookieJar,
+    serialize_cookie_header,
     set_cookie_values,
 )
 from stario.http.client.models import _charset, _Decoder, text_decoder
@@ -325,11 +327,91 @@ async def _connections(kind: str, bytewise: bool, requests: int) -> int:
 
 
 @pytest.mark.parametrize("kind", sorted(_RESPONSES))
-async def test_reuse_is_the_same_whole_and_byte_by_byte(kind: str) -> None:
+async def test_every_request_succeeds_whole_and_byte_by_byte(kind: str) -> None:
+    """Keep-alive cases reuse one connection; stray bytes never fail a request.
+
+    An extra CRLF in the same packet as its response spends the connection.
+    Byte by byte, it may come after the next request was written: then it
+    is skipped before the next status line, and reuse depends on timing.
+    """
     whole = await _connections(kind, False, 6)
     bytewise = await _connections(kind, True, 6)
-    assert whole == bytewise
-    assert whole == (6 if kind == "extra-crlf" else 1)
+    if kind == "extra-crlf":
+        assert whole == 6
+        assert 1 <= bytewise <= 6
+    else:
+        assert whole == bytewise == 1
+
+
+async def _late_bytes(lead: bytes, bytewise: bool, method: str = "POST") -> int:
+    """Two requests on one connection; `lead` arrives before the second response.
+
+    The server writes `lead` only once the second request is in, so it comes
+    after that request was written and before its status line.
+    """
+    opened = 0
+    answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+    async def handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal opened
+        opened += 1
+        seen = 0
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                length = 0
+                for line in head.split(b"\r\n"):
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":")[1])
+                await reader.readexactly(length)
+                data = (lead if seen else b"") + answer
+                seen += 1
+                if bytewise:
+                    for i in range(len(data)):
+                        writer.write(data[i : i + 1])
+                        await writer.drain()
+                        await asyncio.sleep(0)
+                else:
+                    writer.write(data)
+                    await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        async with Client() as client:
+            url = f"http://127.0.0.1:{port}/"
+            for _ in range(2):
+                r = await client.request(method, url, content=b"body")
+                assert r.text == "ok"
+    finally:
+        server.close()
+    return opened
+
+
+@pytest.mark.parametrize("bytewise", [False, True])
+@pytest.mark.parametrize("lead", [b"\r\n", b"\n", b"\r\n\r\n"])
+async def test_a_late_crlf_before_a_post_on_a_reused_connection_is_skipped(
+    lead: bytes, bytewise: bool
+) -> None:
+    assert await _late_bytes(lead, bytewise) == 1
+
+
+@pytest.mark.parametrize("bytewise", [False, True])
+async def test_another_byte_before_the_status_line_fails(bytewise: bool) -> None:
+    with pytest.raises(ProtocolError):
+        await _late_bytes(b"x", bytewise)
+
+
+async def test_a_flood_of_line_ends_before_the_status_line_is_bounded() -> None:
+    with pytest.raises(ProtocolError, match="line-end bytes"):
+        await _late_bytes(b"\r\n" * 10_000, False)
+    assert await _late_bytes(b"\r\n" * 16, False) == 1
 
 
 # -- raw deflate -----------------------------------------------------------------
@@ -400,3 +482,61 @@ async def test_a_raw_deflate_body_reads_through_the_client() -> None:
         assert (
             await client.get("/", headers={"accept-encoding": "identity"})
         ).text == ("hello " * 100)
+
+
+# -- RFC 6265 section 5.3: creation order and empty values -------------------------
+
+
+def test_a_replaced_cookie_keeps_its_place_in_the_cookie_header() -> None:
+    jar = CookieJar()
+    jar.store("h.example", "/a/b", True, ["b=1; Path=/a/b"])
+    jar.store("h.example", "/a/b", True, ["d=1; Path=/a/b"])
+    jar.store("h.example", "/a/b", True, ["b=2; Path=/a/b"])
+    assert jar.cookies_for("h.example", "/a/b", True) == [("b", "2"), ("d", "1")]
+    assert list(jar) == ["b", "d"]
+
+
+def test_a_replaced_cookie_is_still_the_oldest_when_the_jar_evicts() -> None:
+    jar = CookieJar()
+    jar.store("h.example", "/", True, ["first=1"])
+    jar.store("h.example", "/", True, [f"c{i}=1" for i in range(MAX_PER_DOMAIN - 1)])
+    jar.store("h.example", "/", True, ["first=2"])  # replaced: as old as before
+    jar.store("h.example", "/", True, ["new=1"])
+    names = [name for name, _ in jar.cookies_for("h.example", "/", True)]
+    assert "first" not in names
+    assert "c0" in names
+    assert "new" in names
+    assert len(names) == MAX_PER_DOMAIN
+
+
+def test_a_replaced_cookie_that_gains_secure_is_evicted_as_secure() -> None:
+    jar = CookieJar()
+    jar.store("h.example", "/", True, ["s=1"])
+    jar.store("h.example", "/", True, ["s=2; Secure"])
+    jar.store("h.example", "/", True, [f"c{i}=1" for i in range(MAX_PER_DOMAIN - 1)])
+    jar.store("h.example", "/", True, ["new=1"])
+    names = [name for name, _ in jar.cookies_for("h.example", "/", True)]
+    assert "s" in names  # non-Secure ones go first
+    assert "c0" not in names
+
+
+@pytest.mark.parametrize(("line", "wire"), [("a=", ""), ('a=""', '""')])
+def test_an_empty_value_is_stored_not_deleted(line: str, wire: str) -> None:
+    jar = CookieJar()
+    jar.store("h.example", "/", True, ["a=1"])
+    jar.store("h.example", "/", True, [line])
+    assert dict(jar) == {"a": ""}
+    sent = jar.cookies_for("h.example", "/", True)
+    assert sent == [("a", wire)]
+    assert serialize_cookie_header(dict(sent)) == f"a={wire}"
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["a=; Max-Age=0", "a=x; Max-Age=-1", "a=x; Expires=Wed, 09 Jun 2021 10:18:14 GMT"],
+)
+def test_only_an_expiry_in_the_past_deletes(line: str) -> None:
+    jar = CookieJar()
+    jar.store("h.example", "/", True, ["a=1", "b=1"])
+    jar.store("h.example", "/", True, [line])
+    assert dict(jar) == {"b": "1"}
