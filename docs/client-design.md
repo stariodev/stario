@@ -182,12 +182,27 @@ else, with no setting.
 - **Memory has a bound.** Body bytes are acknowledged to the server only as
   the caller reads them. An unread stream holds at most its 1 MiB window.
   One connection holds at most 16 MiB unread.
-- **The server and a reset.** When a client resets a stream, the server
-  cancels the handler at once. This protects against rapid reset: a reset
-  stream no longer counts against the stream limit, so handlers that kept
-  running could pile up. A handler that uses `c.alive()` or `finally`
-  behaves the same on both protocols. One that polls `c.disconnected` loses
-  the code after its loop on a reset.
+- **The server and a reset.** The rule is Go's net/http: a client that
+  leaves is a signal, not a cancel, on both protocols. A reset stream marks
+  the exchange disconnected, as a lost HTTP/1.1 connection does.
+  `c.disconnected` turns True and `c.alive()` ends its block. Writes go
+  nowhere and raise nothing; a body read fails with `ClientDisconnected`.
+  The handler runs to its end, and its exchange is not reused before that.
+  - **The limit.** A handler that still runs counts against the advertised
+    256 streams, also after its stream closed (Go's fix for CVE-2023-39325).
+    Past the limit, a new stream is refused with `REFUSED_STREAM`. Go queues
+    it instead. A refusal needs no queue to bound: one connection holds at
+    most 256 open streams and 256 running handlers. The reset budget (100,
+    then 33 a second) still ends a connection that makes the server give up
+    on streams too fast, with GOAWAY `ENHANCE_YOUR_CALM`.
+  - **The rule for handlers.** Check `c.disconnected` or use `c.alive()`. A
+    handler that keeps calling `w.write()` more than 5 seconds after its
+    client left is cancelled, on both protocols, so it cannot hold a stream
+    slot for ever. The check runs in that write, with one clock read: no
+    timer per stream. It does not use the `Connections` tick, because the
+    tick stops when a loop has no connection with timeouts (after the
+    HTTP/1.1 connection is gone, and under `TestClient`). A handler that
+    only works, or ends with `respond()` / `end()`, is never cut.
 
 ## 5. `TestClient` on the same client
 
@@ -525,8 +540,11 @@ new, so it has nothing to keep.
    segment raises. Default headers and credentials do not follow a
    redirect to another origin. An `https` to `http` redirect is not
    followed.
-3. **The server keeps cancelling a handler on an HTTP/2 `RST_STREAM`.** It
-   is the rapid-reset protection, and it stays as it is.
+3. **An HTTP/2 `RST_STREAM` is a signal to the handler, not a cancel.**
+   5.9 cancelled the handler of a reset stream. 5.10 follows Go: the
+   handler sees `c.disconnected`, runs to its end, and still counts
+   against the stream limit (section 4). The rapid-reset budget stays as
+   it is.
 4. **`iter_events`.** The client's `Response.iter_events` follows WHATWG
    exactly, with `max_event_bytes`. `TestStreamResponse.iter_events`
    shipped in 5.9 with the old rules, so in 5.x it keeps the 5.9 output.

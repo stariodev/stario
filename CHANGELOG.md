@@ -160,10 +160,25 @@ What the client does not do, so an app has to:
   | `from stario.testing import TestClient` | 39.4 MB | 32.6 MB |
 
   On 3.14t: `import stario` 40.2 to 24.9 MB, a running app 40.6 to 36.5 MB.
-- **A reset HTTP/2 stream cancels its handler at once.** This protects
-  against rapid reset (CVE-2023-44487). An HTTP/1.1 handler sees
-  `c.disconnected` only when its connection drops. A handler that uses
-  `c.alive()` or `finally` behaves the same on both protocols.
+- **An HTTP/2 reset no longer cancels the handler; it marks the client
+  gone, as on HTTP/1.1.** 5.9 cancelled the handler of a reset stream. Now
+  a client that leaves is a signal on both protocols, as in Go's net/http:
+  - `c.disconnected` turns True, and `c.alive()` ends its block (its
+    `async with` and `async for` forms work as before);
+  - the handler runs to its end: a form POST is not cut off between two
+    steps, and the code after a `while not c.disconnected:` loop runs;
+  - its writes go nowhere and raise nothing, and a body read fails with
+    `ClientDisconnected`, as on an HTTP/1.1 disconnect;
+  - a handler that still runs counts against the HTTP/2 stream limit
+    (256), also after its stream closed, as in Go. Past the limit, a new
+    stream is refused with `REFUSED_STREAM`, which a client may retry.
+    The rapid-reset budget (CVE-2023-44487, CVE-2025-8671) stays.
+
+  One rule for handlers on both protocols: check `c.disconnected` or use
+  `c.alive()`. A handler that keeps calling `w.write()` more than 5 seconds
+  after its client left is cancelled. Before, an HTTP/1.1 handler such as
+  `while True: w.write(...)` ran for ever. A handler that only works, or
+  ends with `respond()` / `end()`, is never cut.
 - **Free-threading fixes.** The llhttp settings are built once, at import,
   and the shutdown flag is atomic. The import graph has no cycle, so a
   first use from two threads cannot deadlock. Outgoing connections of a
