@@ -854,6 +854,84 @@ async def test_server_close_during_a_read_is_logged_not_called_a_client_leaving(
         await _finish(app, transport)
 
 
+@pytest.mark.parametrize("traced", [False, True], ids=["log", "span"])
+async def test_a_quiet_return_after_a_server_close_is_not_an_error(
+    caplog: pytest.LogCaptureFixture, traced: bool
+) -> None:
+    """The handler catches the ClientDisconnected of a malformed body and
+    returns: the server's 400 was the answer, so no error log and no failed
+    span."""
+    from stario.testing.tracer import TestTracer
+
+    app = App()
+
+    async def read(c, w) -> None:
+        try:
+            await c.req.body()
+        except Exception:
+            return
+        w.text("ok")
+
+    app.add(Route("POST /"), read)
+    with TestTracer() as tracer:
+        proto, transport = _attach(app, **({"tracer": tracer} if traced else {}))
+        try:
+            with caplog.at_level(logging.INFO, logger="stario.http"):
+                proto.data_received(
+                    b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    b"3\r\nabcX"
+                )
+                await _settle(app)
+            assert response_statuses(transport.writes) == [400]
+            assert transport.is_closing()
+            assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+            assert "without sending a response" not in caplog.text
+            if traced:
+                # The protocol error ended the span with its 400; the return
+                # adds no failure to it.
+                assert_status_span(tracer, 400)
+                assert not any(sp.status == "error" for sp in tracer.finished_spans())
+        finally:
+            await _finish(app, transport)
+
+
+async def test_a_deferred_protocol_error_does_not_mark_the_earlier_request() -> None:
+    """A malformed request behind a pipelined one: the earlier response goes
+    out normally, so its handler does not see ``w.server_closed``."""
+    app = App()
+    release = asyncio.Event()
+    seen: dict[str, object] = {}
+
+    async def slow(c, w) -> None:
+        await release.wait()
+        seen["server_closed"] = w.server_closed
+        w.text("slow")
+
+    async def read(c, w) -> None:
+        await c.req.body()
+        w.text("read")
+
+    app.add(Route("GET /slow"), slow)
+    app.add(Route("POST /"), read)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"GET /slow HTTP/1.1\r\nHost: t\r\n\r\n"
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"3\r\nabcX"
+        )
+        await _settle(app, wait=False)
+        assert not transport.is_closing()
+        release.set()
+        await _settle(app)
+        assert seen == {"server_closed": False}
+        assert response_statuses(transport.writes) == [200, 400]
+        assert transport.is_closing()
+    finally:
+        release.set()
+        await _finish(app, transport)
+
+
 # --- Chunk extensions (CVE-2024-22019 class) ----------------------------------
 
 MAX_CHUNK_EXTENSIONS = 16 * KIB  # protocol.pyx
