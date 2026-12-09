@@ -110,9 +110,9 @@ def _timeout_for(
     return timeout, False
 
 
-async def _within[T](
-    awaitable: Awaitable[T], deadline: float | None, idle: float | None
-) -> T:
+async def within(
+    awaitable: Awaitable[Any], deadline: float | None, idle: float | None
+) -> Any:
     timeout, is_idle = _timeout_for(deadline, idle)
     if timeout is None:
         return await awaitable
@@ -134,7 +134,7 @@ async def send_chunks(
     stream: AsyncIterable[bytes],
     deadline: float | None,
     idle: float | None,
-    within: Within = _within,
+    within: Within = within,
 ) -> None:
     """Send an async body chunked, under the exchange deadline and the idle limit.
 

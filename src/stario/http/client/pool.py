@@ -37,7 +37,7 @@ from contextlib import suppress
 from typing import Any
 
 from stario.http.client.dial import H1_ONLY, PRIOR, Destination, dial
-from stario.http.client.errors import ClientError
+from stario.http.client.errors import ClientError, ProtocolError
 from stario_cython.client import (
     FIRED_CONNECT,
     FIRED_UNREAD,
@@ -500,8 +500,6 @@ class LoopState:
 
 
 def _no_streams() -> Exception:
-    from stario.http.client.errors import ProtocolError
-
     return ProtocolError(
         "The server allows no stream on its HTTP/2 connection "
         "(SETTINGS_MAX_CONCURRENT_STREAMS is 0)",
@@ -511,8 +509,6 @@ def _no_streams() -> Exception:
 
 
 def _lost_at_once(conn: H2Connection) -> Exception:
-    from stario.http.client.errors import ProtocolError
-
     return ProtocolError(
         f"The new HTTP/2 connection failed at once: {conn.failure or 'closed'}"
     )

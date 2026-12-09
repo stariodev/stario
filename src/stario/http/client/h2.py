@@ -16,7 +16,7 @@ from asyncio import get_running_loop, shield
 from collections.abc import AsyncIterable
 
 from stario.http.client.errors import ProtocolError, foreign_loop_error
-from stario.http.client.h1 import Within, _within, wire_target
+from stario.http.client.h1 import Within, wire_target, within
 from stario.http.client.models import Request
 from stario.http.headers import Headers
 from stario_cython.client import H2Connection, H2Stream, freeze, freeze_code
@@ -71,7 +71,7 @@ async def send_h2_body(
     body: AsyncIterable[bytes],
     deadline: float | None,
     idle: float | None,
-    within: Within = _within,
+    within: Within = within,
 ) -> None:
     """Send an async body as DATA frames, waiting while too much is unsent.
 
@@ -99,7 +99,7 @@ async def send_h2_body(
 async def _wait_progress(
     stream: H2Stream, deadline: float | None, idle: float | None
 ) -> None:
-    await _within(stream.wait(), deadline, idle)
+    await within(stream.wait(), deadline, idle)
 
 
 class H2Body:
