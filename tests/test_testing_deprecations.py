@@ -8,6 +8,7 @@ uses `TestClient` the normal way sees no warning.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib
 import sys
 import time
@@ -19,7 +20,7 @@ import pytest
 from stario import App, Context, Route, Writer
 from stario.datastar import SSE
 from stario.http.client import ClientError, ProtocolError, StatusError
-from stario.testing import TestClient, TestStreamResponse
+from stario.testing import TestClient, TestResponse, TestStreamResponse
 from stario.testing._events59 import DIFFERS, Events59, parse_event
 
 MiB = 1024 * 1024
@@ -400,3 +401,60 @@ async def test_the_query_is_written_as_in_5_9() -> None:
         r = await client.get("/echo?q=a b&flag&z=%2F", params={"k": "v w"})
     assert r.url == "http://testserver/echo?q=a+b&flag=&z=%2F&k=v+w"
     assert r.request.query_string == "q=a+b&flag=&z=%2F&k=v+w"
+
+
+async def test_test_response_is_the_5_9_dataclass() -> None:
+    """`==`, `repr`, `fields`, `replace`, `asdict` and the 5.9 constructor."""
+
+    async def handler(c: Context, w: Writer) -> None:
+        w.headers.add("set-cookie", "a=1")
+        w.text("hi")
+
+    app = App()
+    app.add(Route("GET /"), handler)
+    async with TestClient(app) as client:
+        first = await client.get("/")
+        second = await client.get("/")
+    assert [f.name for f in dataclasses.fields(first)] == [
+        "status_code",
+        "url",
+        "headers",
+        "content",
+        "request",
+        "span_id",
+        "history",
+        "cookies",
+    ]
+    assert dataclasses.is_dataclass(first)
+    assert first == first
+    assert first != second  # another span id, as in 5.9
+    # Headers and ClientRequest.headers compare by identity, as in 5.9.
+    same = dataclasses.replace(
+        second, span_id=first.span_id, headers=first.headers, request=first.request
+    )
+    assert same == first
+    assert repr(first).startswith(
+        "TestResponse(status_code=200, url='http://testserver/'"
+    )
+    assert first.cookies == {"a": "1"}
+    missing = dataclasses.replace(first, status_code=404, content=b"gone", cookies={})
+    assert missing.text == "gone"
+    assert not missing.ok
+    assert missing.cookies == {}
+    with pytest.raises(StatusError, match="404 Not Found: gone"):
+        missing.raise_for_status()
+    assert dataclasses.asdict(first)["content"] == b"hi"
+    made = TestResponse(
+        status_code=201,
+        url="http://testserver/x",
+        headers=first.headers,
+        content=b'{"a": 1}',
+        request=first.request,
+        span_id=first.span_id,
+    )
+    assert made.json() == {"a": 1}
+    assert made.history == []
+    assert made.cookies == {}
+    assert made.http_version == "HTTP/1.1"
+    with pytest.raises(TypeError):
+        hash(made)

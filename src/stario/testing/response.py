@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import TYPE_CHECKING, Literal, Self
 from uuid import UUID
 
 from stario.http.client.cookies import parse_set_cookie_headers
 from stario.http.client.errors import ClientError
 from stario.http.client.models import MAX_EVENT_BYTES, Response, StatusError
+from stario.http.headers import Headers
 from stario.testing._deprecated import warn_deprecated
 from stario.testing._events59 import CompatEvents
 from stario.testing.models import ClientRequest
@@ -28,30 +31,54 @@ def _copy[R: Response](
     return new
 
 
+@dataclass(eq=True, repr=True)
 class TestResponse(Response):
     """Buffered HTTP result from `TestClient.get`, `TestClient.post`, etc.
 
     The body is fully buffered; `Content-Encoding` is decoded when present.
     Pair `span_id` with `TestClient.tracer` for assertions.
+
+    A dataclass with the 5.9 fields, as in 5.9: `==`, `repr`,
+    `dataclasses.fields`, `replace` and `asdict` work as they did. It is
+    also the client's `Response`, so `text`, `json()`, `raise_for_status()`,
+    `http_version` and `elapsed` work too.
     """
 
     __test__ = False
-    __slots__ = ("span_id",)
+    __slots__ = ("_cookies", "span_id")
 
-    span_id: UUID
+    # The 5.9 fields, in the 5.9 order. `content` and `cookies` are
+    # properties of `Response`; their setters are added below the class.
+    status_code: int
+    url: str
+    headers: Headers
+    content: bytes = field()  # pyrefly: ignore[bad-override]
     request: ClientRequest  # pyrefly: ignore[bad-override]
-    history: list[TestResponse]  # pyrefly: ignore[bad-override]
+    span_id: UUID
+    history: list[TestResponse] = field(default_factory=lambda: [])  # pyrefly: ignore[bad-override]
+    cookies: dict[str, str] = field(default_factory=lambda: {})  # pyrefly: ignore[bad-override]
+
+    def __post_init__(self) -> None:
+        self.http_version = "HTTP/1.1"
+        self.elapsed = timedelta(0)
+        self._start_body(None, self._content, None, None)
 
     @classmethod
     def _of(
         cls, response: Response, body: AppBody | None, request: ClientRequest
     ) -> Self:
-        return _copy(cls, response, body, request)
-
-    @property
-    def cookies(self) -> dict[str, str]:
-        """Cookies this response set, read with `http.cookies` as in 5.9."""
-        return parse_set_cookie_headers(self.headers.getlist("set-cookie"))
+        new = cls(
+            status_code=response.status_code,
+            url=response.url,
+            headers=response.headers,
+            content=response.content,
+            request=request,
+            span_id=body.span_id if body is not None else None,  # type: ignore[arg-type]
+            cookies=parse_set_cookie_headers(response.headers.getlist("set-cookie")),
+        )
+        new.http_version = response.http_version
+        new.elapsed = response.elapsed
+        return new
 
     def raise_for_status(self) -> Self:
         """Raise `StatusError` (a `RuntimeError`) on a 4xx or 5xx.
@@ -65,6 +92,28 @@ class TestResponse(Response):
                 response=self,
             )
         return self
+
+
+def _get_content(self: TestResponse) -> bytes:
+    return self._content  # type: ignore[return-value]
+
+
+def _set_content(self: TestResponse, value: bytes) -> None:
+    self._content = value
+
+
+def _get_cookies(self: TestResponse) -> dict[str, str]:
+    return self._cookies  # pyrefly: ignore[missing-attribute]
+
+
+def _set_cookies(self: TestResponse, value: dict[str, str]) -> None:
+    self._cookies = value  # pyrefly: ignore[missing-attribute]
+
+
+# Set after the dataclass is made: in the class body they would read as the
+# fields' defaults.
+TestResponse.content = property(_get_content, _set_content)  # type: ignore[assignment]
+TestResponse.cookies = property(_get_cookies, _set_cookies)  # type: ignore[assignment]
 
 
 class TestStreamResponse(Response):

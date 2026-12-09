@@ -366,10 +366,20 @@ class Response:
         self.http_version = http_version
         self.history: list[Response] = []
         self.elapsed = timedelta(0)
+        self._start_body(body, content, request.deadline, request.idle_timeout)
+
+    def _start_body(
+        self,
+        body: Body | None,
+        content: bytes | None,
+        deadline: float | None,
+        idle: float | None,
+    ) -> None:
+        """Set the state the body readers use (also for subclasses with their own init)."""
         self._body = body
         self._content = content
-        self._deadline = request.deadline
-        self._idle = request.idle_timeout
+        self._deadline = deadline
+        self._idle = idle
         self._decoder: _Decoder | None = None
         self._decided = False
         self._reading = False
