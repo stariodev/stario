@@ -226,13 +226,23 @@ turns a `Handler` into a `Handler`:
 def bearer(token: str) -> ClientMiddleware:
     def wrap(send: Send) -> Send:
         async def with_token(request: Request) -> Response:
-            request.headers.set("authorization", f"Bearer {token}")
+            if not request.left_origin:
+                request.headers.set("authorization", f"Bearer {token}")
             return await send(request)
 
         return with_token
 
     return wrap
 ```
+
+A middleware runs on every hop of a redirect chain, after the client has
+dropped the credentials of a hop that leaves the origin. So one that adds
+a credential checks `request.left_origin` (True when a redirect took the
+request to another scheme, host or port than the call started at), as
+above. The second review found the first form of this example sending the
+token to the other origin. `stario.http.client.bearer` is this middleware,
+ready to use: it also takes a function for a token that is refreshed, and
+keeps a caller's own `authorization`.
 
 Auth, signing, rate limits, retries on a status and logging are all
 middleware. That is why the client has no `auth=` and no hooks. A transport

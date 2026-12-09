@@ -58,11 +58,14 @@ class Request:
     `content` is bytes, an async iterator of bytes (sent chunked on HTTP/1.1),
     or None for no body. `deadline` is the event loop time when the whole
     exchange must be over (`timeout` after it started); the client sets it.
+    `first_url` is set on a request that follows a redirect: the URL the
+    call started at (see `left_origin`).
     """
 
     __slots__ = (
         "content",
         "deadline",
+        "first_url",
         "headers",
         "idle_timeout",
         "method",
@@ -82,9 +85,11 @@ class Request:
         idle_timeout: float | None = None,
         deadline: float | None = None,
         span: Any = None,
+        first_url: str | None = None,
     ) -> None:
         self.method = method
         self.url = url
+        self.first_url = first_url
         self.headers = headers if headers is not None else Headers()
         self.content = content
         self.timeout = timeout
@@ -99,6 +104,18 @@ class Request:
     @property
     def query_string(self) -> str:
         return urlsplit(self.url).query
+
+    @property
+    def left_origin(self) -> bool:
+        """True when a redirect took this request to another origin (scheme,
+        host or port) than the one its call started at.
+
+        Client middleware runs on every hop of a redirect chain. One that
+        adds a credential must not add it when this is True: the client
+        dropped `authorization` and `cookie` for that hop on purpose.
+        """
+        first = self.first_url
+        return first is not None and origin_of(first) != origin_of(self.url)
 
     @property
     def text(self) -> str:
@@ -116,6 +133,19 @@ class Request:
 
     def __repr__(self) -> str:
         return f"<Request {self.method} {self.url}>"
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def origin_of(url: str) -> tuple[str, str, int | None]:
+    """The origin of a URL: scheme, host (lowercase) and port."""
+    parts = urlsplit(url)
+    return (
+        parts.scheme,
+        (parts.hostname or "").lower(),
+        parts.port or _DEFAULT_PORTS.get(parts.scheme),
+    )
 
 
 class Body(Protocol):

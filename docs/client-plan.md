@@ -258,7 +258,9 @@ sent; "fail" means `ProtocolError` and a closed connection.
   These are the request-smuggling shapes, and the parser refuses each one.
 - A head larger than `max_header_bytes` fails; every byte of the head counts,
   the status line included. More than 10 interim (1xx) responses before the
-  final one fail. A chunk-size line longer than 16 KiB fails.
+  final one fail. A 1xx has no body, whatever length it declares. Chunk
+  extensions longer than 16 KiB on one line fail (the second review dropped
+  the bound on the size digits: leading zeros hold no memory).
 - A whole body larger than `max_response_bytes` raises `ResponseTooLarge`.
   The limit counts decoded bytes and bounds memory: decoding goes in steps,
   so a small compressed body cannot expand past the limit before the check.

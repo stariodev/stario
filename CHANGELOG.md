@@ -18,7 +18,9 @@ proof are `docs/client-plan.md`.
 ### Security
 
 The client's rules, each with a test. They hold whatever a redirect
-function or a middleware says.
+function says. A client middleware runs on every hop of a redirect chain,
+so one that adds a credential must check `request.left_origin`; the
+`bearer` middleware does.
 
 - **Decompression is bounded.** A body with `Content-Encoding` zstd,
   Brotli, gzip or deflate is decoded in steps of 64 KiB, and
@@ -61,7 +63,9 @@ function or a middleware says.
 - **Cookies are read as RFC 6265 says, and the jar is bounded.** One
   `Set-Cookie` line is one cookie (`lang=en; session=x` sets `lang` only),
   and its value goes back byte for byte. A name that is not a token, a
-  value with a control character, and `Domain=..example.com` are ignored.
+  value with a control character, `Domain=..example.com` and a `Domain`
+  that ends with a dot (`com.`) are ignored, and so is an attribute over
+  1024 bytes. A host with a root dot (`example.com.`) is the same host.
   A cookie over 4096 bytes is ignored; the jar keeps at most 180 per domain
   and 3000 in all. Past a limit, expired cookies go first, then the oldest
   cookies without `Secure`. A response over `http` cannot replace, remove
@@ -139,6 +143,11 @@ What the client does not do, so an app has to:
   - **Middleware:** `ClientMiddleware` wraps a `Send`, as server
     middleware wraps a handler. Auth, signing, rate limits, retries on a
     status and logging are middleware; there is no `auth=` and no hooks.
+    `stario.http.client.bearer(token)` is the ready one for a bearer
+    token (a string, or a function for a token that is refreshed). A
+    middleware runs on every hop of a redirect chain:
+    `request.left_origin` is True on a hop that a redirect took to
+    another origin, and `bearer` adds nothing there.
   - **Streams:** `async with client.stream(...) as response` returns at
     the headers. `body()`, `iter_bytes()`, `iter_lines()` and
     `iter_events()` read the rest, each in time linear in the body.

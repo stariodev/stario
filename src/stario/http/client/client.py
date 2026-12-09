@@ -27,7 +27,7 @@ from stario.http.client.cookies import (
 )
 from stario.http.client.encode import encode_request_body, expand_pairs
 from stario.http.client.errors import ClientError
-from stario.http.client.models import Request, Response
+from stario.http.client.models import Request, Response, origin_of
 from stario.http.client.transport import ClientMiddleware, Send, Transport
 from stario.http.client.types import (
     CookieMap,
@@ -75,7 +75,6 @@ _QUERY_SAFE = freeze("".join(chr(c) for c in range(0x21, 0x7F)))
 # Characters IDNA2003 (the standard library) and IDNA2008 (browsers) map
 # differently: `faß.de` would reach `fass.de` here and `xn--fa-hia.de` there.
 _IDNA_AMBIGUOUS = freeze(frozenset("\u00df\u03c2\u200c\u200d"))
-_DEFAULT_PORTS = {"http": 80, "https": 443}
 # A host as it goes on the wire, with an optional port: a DNS name or IPv4
 # address, or an IPv6 address in brackets (urlsplit has checked its form).
 _WIRE_HOST = re.compile(
@@ -176,7 +175,7 @@ def urllib_absolute_url(url: str, params: Sequence[QueryParamInput | None] = ())
     if "@" in parts.netloc:
         raise ValueError(
             f"The URL {shown_url(url)!r} carries credentials; send them in a header "
-            "(for example with a middleware that sets `authorization`)."
+            "(Client(headers=...), or the `bearer` middleware)."
         )
     if parts.port == 0:
         raise ValueError(
@@ -267,15 +266,6 @@ def _dot_segment(segment: str) -> bool:
     """
     decoded = unquote(segment).replace("\\", "/")
     return any(part.partition(";")[0] in (".", "..") for part in decoded.split("/"))
-
-
-def origin_of(url: str) -> tuple[str, str, int | None]:
-    parts = urlsplit(url)
-    return (
-        parts.scheme,
-        (parts.hostname or "").lower(),
-        parts.port or _DEFAULT_PORTS.get(parts.scheme),
-    )
 
 
 def merge_headers(target: Headers, incoming: HeaderMap | None) -> None:
@@ -636,6 +626,7 @@ class Client(metaclass=Shared):
             idle_timeout=request.idle_timeout,
             deadline=request.deadline,
             span=request.span,
+            first_url=request.first_url or request.url,
         )
 
     async def _follow(
@@ -946,6 +937,35 @@ def _freeze_layer(send: Any, inner: Any) -> None:
             continue
         if contents is inner or _small_value(contents):
             freeze_owned(contents)
+
+
+def bearer(token: str | Callable[[], str]) -> ClientMiddleware:
+    """Client middleware: `authorization: Bearer <token>` for the call's own origin.
+
+    ```python
+    Client(base_url="https://api.example.com", middleware=[bearer(key)])
+    ```
+
+    `token` is the token, or a function that returns the current one (for a
+    token that is refreshed; it runs on every request, so keep it cheap and
+    safe to call from every event loop). The header is not added to a
+    request that a redirect took to another origin (`request.left_origin`),
+    and a caller's own `authorization` header is kept.
+
+    A token that never changes can also go in `Client(headers=...)`: default
+    headers are not sent to another origin either.
+    """
+
+    def wrap(send: Send) -> Send:
+        async def with_token(request: Request) -> Response:
+            if not request.left_origin and "authorization" not in request.headers:
+                value = token if isinstance(token, str) else token()
+                request.headers.set("authorization", f"Bearer {value}")
+            return await send(request)
+
+        return with_token
+
+    return wrap
 
 
 # What `derive()` takes.

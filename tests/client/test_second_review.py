@@ -330,3 +330,80 @@ def test_a_dot_segment_behind_an_encoding_is_refused(path: str) -> None:
 @pytest.mark.parametrize("path", ["a%2Fb", "a;v=1/b", "files/..hidden", "a.b/c..d"])
 def test_ordinary_segments_still_pass(path: str) -> None:
     assert build_url("https://api.example.com/v1", path).endswith("/v1/" + path)
+
+
+# -- credentials and redirects ------------------------------------------------
+
+
+def _two_origins() -> tuple:
+    """Origin A redirects to origin B; B records the headers it receives."""
+    from stario import App, Context, Route, Writer
+
+    seen: list[dict[str, str | None]] = []
+    b = App()
+
+    async def record(c: Context, w: Writer) -> None:
+        seen.append(
+            {
+                "authorization": c.req.headers.get("authorization"),
+                "x-api-key": c.req.headers.get("x-api-key"),
+            }
+        )
+        w.text("b")
+
+    b.add(Route("GET /landed"), record)
+    return b, seen
+
+
+async def test_bearer_does_not_follow_a_redirect_to_another_origin() -> None:
+    from stario import App, Context, Route, Writer
+    from stario.http.client import Client, bearer
+    from tests.client.net import serve_app
+
+    b, seen = _two_origins()
+    async with serve_app(b) as served_b:
+        a = App()
+        got: list[str | None] = []
+
+        async def away(c: Context, w: Writer) -> None:
+            got.append(c.req.headers.get("authorization"))
+            w.redirect(served_b.base + "/landed", 302)
+
+        async def near(c: Context, w: Writer) -> None:
+            w.redirect("/away", 302)
+
+        a.add(Route("GET /away"), away)
+        a.add(Route("GET /near"), near)
+        async with serve_app(a) as served_a, Client(
+            base_url=served_a.base,
+            follow_redirects=True,
+            middleware=[bearer("SECRET")],
+        ) as api:
+            response = await api.get("/near")
+    assert response.text == "b"
+    assert got == ["Bearer SECRET"]  # the same-origin hop carries it
+    assert seen == [{"authorization": None, "x-api-key": None}]
+    assert response.request.left_origin
+    assert not response.history[0].request.left_origin
+
+
+async def test_bearer_takes_a_function_and_keeps_the_callers_header() -> None:
+    from stario import App, Context, Route, Writer
+    from stario.http.client import AppTransport, Client, bearer
+
+    app = App()
+
+    async def echo(c: Context, w: Writer) -> None:
+        w.text(c.req.headers.get("authorization") or "")
+
+    app.add(Route("GET /"), echo)
+    tokens = iter(["one", "two"])
+    async with Client(
+        base_url="https://api.test",
+        transport=AppTransport(app),
+        middleware=[bearer(lambda: next(tokens))],
+    ) as api:
+        assert (await api.get("/")).text == "Bearer one"
+        assert (await api.get("/")).text == "Bearer two"
+        mine = await api.get("/", headers={"authorization": "Basic x"})
+        assert mine.text == "Basic x"

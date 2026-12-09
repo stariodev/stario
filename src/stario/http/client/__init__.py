@@ -22,7 +22,7 @@ from stario._lazy import install
 
 if TYPE_CHECKING:
     from stario.http.client.app import AppTransport
-    from stario.http.client.client import Client
+    from stario.http.client.client import Client, bearer
     from stario.http.client.cookies import CookieJar
     from stario.http.client.errors import (
         ClientError,
@@ -63,6 +63,7 @@ install(
     {
         "AppTransport": "stario.http.client.app",
         "Client": "stario.http.client.client",
+        "bearer": "stario.http.client.client",
         "CookieJar": "stario.http.client.cookies",
         "ClientError": "stario.http.client.errors",
         "ConnectError": "stario.http.client.errors",
@@ -110,5 +111,6 @@ __all__ = [
     "Send",
     "StatusError",
     "Transport",
+    "bearer",
     "tls_context",
 ]
