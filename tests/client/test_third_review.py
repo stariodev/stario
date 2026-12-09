@@ -16,6 +16,7 @@ from stario.http.client import Client, ProtocolError, Request, Transport
 from stario.http.client._models import Response
 from stario.http.headers import Headers
 from stario.testing import TestClient
+from tests.client.helpers import Canned
 from tests.client.net import Raw, connect_proxy, ok, read_request, serve_app, serve_raw
 
 # -- repr --------------------------------------------------------------------
@@ -224,3 +225,56 @@ async def test_a_timeout_after_a_redirect_records_the_hop_before_it() -> None:
             await client.get("/to-slow", timeout=1)
         assert [e.request.path for e in client.exchanges] == ["/to-slow"]
         assert client.exchanges[0].response.status_code == 307
+
+
+# -- zstd: the window is capped at 8 MiB (RFC 9659) ------------------------------
+
+
+def _zstd_frame(window_log: int, size: int) -> bytes:
+    from compression import zstd
+    from compression.zstd import CompressionParameter as P
+
+    compressor = zstd.ZstdCompressor(
+        options={P.window_log: window_log, P.content_size_flag: 0}
+    )
+    return compressor.compress(b"a" * size, mode=zstd.ZstdCompressor.FLUSH_FRAME)
+
+
+def _zstd_answer(frame: bytes) -> bytes:
+    return (
+        b"HTTP/1.1 200 OK\r\ncontent-encoding: zstd\r\ncontent-length: %d\r\n\r\n"
+        % len(frame)
+        + frame
+    )
+
+
+async def test_a_zstd_window_over_8_mib_is_refused_before_it_is_allocated() -> None:
+    """5.10.0: a 5 KB frame asking for a 128 MiB window made the stream hold 128 MiB."""
+    frame = _zstd_frame(27, 20 << 20)
+    assert len(frame) < 10_000
+    client = Client(transport=Canned(_zstd_answer(frame)), max_response_bytes=None)
+    with pytest.raises(ProtocolError, match="RFC 9659"):
+        await client.get("http://h/")
+    just_over = _zstd_frame(24, 20 << 20)
+    client = Client(transport=Canned(_zstd_answer(just_over)), max_response_bytes=None)
+    with pytest.raises(ProtocolError, match="RFC 9659"):
+        await client.get("http://h/")
+
+
+async def test_a_zstd_window_of_8_mib_decodes() -> None:
+    frame = _zstd_frame(23, 20 << 20)
+    client = Client(transport=Canned(_zstd_answer(frame)), max_response_bytes=None)
+    response = await client.get("http://h/")
+    assert response.content == b"a" * (20 << 20)
+
+
+def test_the_codec_keeps_libzstd_limit_unless_asked() -> None:
+    from stario.exceptions import StarioError
+    from stario_cython.codecs import ZstdDecoder
+
+    frame = _zstd_frame(24, 20 << 20)
+    assert len(ZstdDecoder().decompress(frame, 0)) == 20 << 20
+    with pytest.raises(StarioError, match="window_log_max 23"):
+        ZstdDecoder(23).decompress(frame, 65536)
+    with pytest.raises(ValueError, match="window_log_max"):
+        ZstdDecoder(5)

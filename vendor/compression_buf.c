@@ -8,6 +8,7 @@
 #include <string.h>
 #include <zlib.h>
 #include <zstd.h>
+#include <zstd_errors.h>
 
 #ifndef STARIO_BROTLI_HTTP_WINDOW
 #define STARIO_BROTLI_HTTP_WINDOW 18
@@ -783,6 +784,14 @@ static int brotli_decode_into(
     }
 }
 
+/* -2 for a frame whose window is over the decoder's windowLogMax, -1 for
+   any other error. */
+static int zstd_failure(size_t code) {
+    return ZSTD_getErrorCode(code) == ZSTD_error_frameParameter_windowTooLarge
+        ? -2
+        : -1;
+}
+
 static int zstd_decode_into(
     ZSTD_DCtx* dctx,
     unsigned char** buf,
@@ -817,7 +826,7 @@ static int zstd_decode_into(
         output.pos = *used;
         remaining = ZSTD_decompressStream(dctx, &output, &input);
         if (ZSTD_isError(remaining)) {
-            return -1;
+            return zstd_failure(remaining);
         }
         *used = output.pos;
         if (remaining == 0) {
@@ -997,7 +1006,7 @@ int stario_zstd_decoder_push_bounded(
         remaining = ZSTD_decompressStream(decoder->dctx, &output, &input);
         input.size = in_len;
         if (ZSTD_isError(remaining)) {
-            return -1;
+            return zstd_failure(remaining);
         }
         zstd_track(
             decoder,
@@ -1172,7 +1181,7 @@ void stario_brotli_decoder_free(StarioBrotliDecoder* decoder) {
     free(decoder);
 }
 
-StarioZstdDecoder* stario_zstd_decoder_new(void) {
+StarioZstdDecoder* stario_zstd_decoder_new(int window_log_max) {
     StarioZstdDecoder* decoder = (StarioZstdDecoder*)calloc(
         1, sizeof(StarioZstdDecoder)
     );
@@ -1181,6 +1190,19 @@ StarioZstdDecoder* stario_zstd_decoder_new(void) {
     }
     decoder->dctx = ZSTD_createDCtx();
     if (decoder->dctx == NULL) {
+        free(decoder);
+        return NULL;
+    }
+    /* 0 keeps libzstd's limit (2^27). A frame that asks for a larger window
+       fails at its header (ZSTD_error_frameParameter_windowTooLarge), before
+       any window memory is taken. */
+    if (
+        window_log_max > 0 &&
+        ZSTD_isError(
+            ZSTD_DCtx_setParameter(decoder->dctx, ZSTD_d_windowLogMax, window_log_max)
+        )
+    ) {
+        ZSTD_freeDCtx(decoder->dctx);
         free(decoder);
         return NULL;
     }
@@ -1195,6 +1217,7 @@ int stario_zstd_decoder_push_borrowed(
     size_t* out_len
 ) {
     size_t used = 0;
+    int failed;
 
     if (
         decoder == NULL || decoder->dctx == NULL ||
@@ -1205,18 +1228,17 @@ int stario_zstd_decoder_push_borrowed(
     }
     *out = NULL;
     *out_len = 0;
-    if (
-        zstd_decode_into(
-            decoder->dctx,
-            &decoder->out,
-            &decoder->out_cap,
-            in,
-            in_len,
-            &used,
-            &decoder->finished
-        ) != 0
-    ) {
-        return -1;
+    failed = zstd_decode_into(
+        decoder->dctx,
+        &decoder->out,
+        &decoder->out_cap,
+        in,
+        in_len,
+        &used,
+        &decoder->finished
+    );
+    if (failed != 0) {
+        return failed;
     }
     *out = decoder->out;
     *out_len = used;

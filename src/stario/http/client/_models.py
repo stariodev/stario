@@ -39,6 +39,9 @@ DECODE_PIECE = freeze(64 * 1024)
 # The bytes one unfinished server-sent event may hold (`iter_events`).
 MAX_EVENT_BYTES = freeze(DEFAULT_MAX_EVENT_BYTES)
 
+# The largest zstd window a response may use, as a power of two: 8 MiB (RFC 9659).
+ZSTD_WINDOW_LOG_MAX = freeze(23)
+
 # The characters one line may hold (`iter_lines`).
 MAX_LINE_LENGTH = freeze(1024 * 1024)
 
@@ -281,7 +284,8 @@ class _Decoder:
         elif encoding == "br":
             self._d = BrotliDecoder()
         else:
-            self._d = ZstdDecoder()
+            # RFC 9659: an HTTP zstd frame's window is at most 8 MiB (2^23).
+            self._d = ZstdDecoder(ZSTD_WINDOW_LOG_MAX)
 
     def push(self, data: bytes) -> None:
         self._tail = self._tail + data if self._tail else data
@@ -309,6 +313,13 @@ class _Decoder:
                 self._tail = rest
             piece = self._d.decompress(self._tail, DECODE_PIECE)
         except (zlib.error, StarioError) as exc:
+            if self.encoding == "zstd" and "window" in str(exc):
+                raise ProtocolError(
+                    "The response body is zstd with a window over 8 MiB, more "
+                    "than HTTP allows (RFC 9659)",
+                    help_text="The server must cap its zstd window at 2^23 "
+                    "bytes; or send `accept-encoding` without zstd.",
+                ) from None
             raise self._broken() from exc
         # At the end of a zlib stream CPython puts the rest of the input in
         # unused_data and (with a max_length) also in unconsumed_tail: take
