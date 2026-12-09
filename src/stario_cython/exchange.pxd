@@ -185,6 +185,7 @@ cdef class HttpConnection:
     cdef void h2_end(self, RequestExchange ex)
     cdef void h2_abort(self, RequestExchange ex)
     cdef void h2_handler_finished(self, RequestExchange ex)
+    cdef void h1_drain_started(self, RequestExchange ex)
     cdef void h2_handler_ended(self, RequestExchange ex)
     cdef bint gone_expired(self, RequestExchange ex)
 

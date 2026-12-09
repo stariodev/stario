@@ -3917,6 +3917,30 @@ cdef class CHttpProtocol(HttpConnection):
         self._h2_reset_if_half_open(ex)
         self._h2_send()
 
+    cdef void h1_drain_started(self, RequestExchange ex):
+        """The handler returned with the body unfinished: arm TIMEOUT_DRAIN.
+
+        Armed here, not by the next read, so a client that goes silent
+        once the handler is done still meets the deadline. It replaces an
+        idle deadline from ``response_completed`` (a read while the handler
+        ran may have cleared that one). A head that said close skips it:
+        the lingering close has its own deadline.
+        """
+        if (
+            self.reading_exchange is not ex
+            or self.close_on_return is ex
+            or self.rejected
+            or self.lingering
+        ):
+            return
+        if self.timeout_kind == TIMEOUT_NONE or self.timeout_kind == TIMEOUT_IDLE:
+            self._arm_timeout(
+                TIMEOUT_DRAIN,
+                self.keep_alive_timeout
+                if self.keep_alive_timeout > 0
+                else self.body_timeout,
+            )
+
     cdef void _h2_fail_stream(self, int32_t stream_id) noexcept:
         """Reset one stream after a server-side failure; others keep going."""
         self._h2_reject_stream(stream_id, NGHTTP2_INTERNAL_ERROR)

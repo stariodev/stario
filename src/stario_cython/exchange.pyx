@@ -235,6 +235,9 @@ cdef class HttpConnection:
     cdef void h2_handler_finished(self, RequestExchange ex):
         pass
 
+    cdef void h1_drain_started(self, RequestExchange ex):
+        pass
+
     cdef void h2_handler_ended(self, RequestExchange ex):
         pass
 
@@ -2006,6 +2009,9 @@ cdef class RequestExchange:
             self._connection.set_body_paused(self, False)
             if self._http2:
                 self._connection.h2_handler_finished(self)
+            else:
+                # The drain's one deadline starts now, not at the next read.
+                self._connection.h1_drain_started(self)
         if self._close_on_return:
             # The head said close; the handler may read the body until here.
             self._close_on_return = False
