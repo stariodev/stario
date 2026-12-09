@@ -170,6 +170,7 @@ cdef class HttpConnection:
 
     def __cinit__(self):
         self.timeout_cleanup = 0
+        self.shutdown_flag = &_NEVER_SHUTTING_DOWN
 
     cdef void release_exchange(self, RequestExchange exchange):
         raise NotImplementedError("release_exchange")
@@ -554,15 +555,8 @@ cdef inline bint _may_have_body(int status) noexcept:
     return not (100 <= status < 200)
 
 
-cdef inline bint _app_shutting_down(HttpConnection conn, object app) noexcept:
-    """The app is draining: an HTTP/1 response closes its connection."""
-    cdef AppState state = conn._app_state if conn is not None else None
-    if state is not None:
-        return stario_flag_get(&state._shutting_down) != 0
-    try:
-        return bool(getattr(app, "shutting_down", False))
-    except Exception:
-        return False
+# What ``HttpConnection.shutdown_flag`` points at without an AppState.
+cdef int _NEVER_SHUTTING_DOWN = 0
 
 
 cdef inline int _require_final_status(int status) except -1:
@@ -1784,7 +1778,7 @@ cdef class RequestExchange:
           response (RFC 9112 C.2.2). A handler's own field is kept.
         """
         cdef bint close = False
-        if _app_shutting_down(self._connection, self.app):
+        if stario_flag_get(self._connection.shutdown_flag):
             close = True
         elif self._keep_alive and self._body_active and not self._body_complete:
             if self._abort_reason != ABORT_NONE:
@@ -2437,7 +2431,7 @@ cdef class RequestExchange:
         if (
             self._h10_keep_alive
             or (self._body_active and not self._body_complete)
-            or _app_shutting_down(self._connection, self.app)
+            or stario_flag_get(self._connection.shutdown_flag)
         ):
             # Off the fast path below: the head needs a Connection field.
             self._h1_connection_field(h, True)
@@ -2726,7 +2720,7 @@ cdef class RequestExchange:
         if (
             self._h10_keep_alive
             or (self._body_active and not self._body_complete)
-            or _app_shutting_down(self._connection, self.app)
+            or stario_flag_get(self._connection.shutdown_flag)
         ):
             self._h1_connection_field(headers, not self._close_delimited)
         self._buf_bytes(_status_line(status_code))

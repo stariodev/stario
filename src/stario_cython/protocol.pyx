@@ -1230,6 +1230,9 @@ cdef class CHttpProtocol(HttpConnection):
         )
         self.compression = compression
         self._app_state = getattr(app, "_app_state", None)
+        if self._app_state is not None:
+            # Held by ``_app_state`` for this connection's life.
+            self.shutdown_flag = &self._app_state._shutting_down
         # Protocols are built on the loop's thread, so this is the same set
         # App.tasks returns here; binding it skips a threading.local lookup
         # per request.

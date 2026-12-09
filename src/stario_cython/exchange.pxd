@@ -149,9 +149,11 @@ cdef class AppState
 cdef class HttpConnection:
     """``cdef`` hooks implemented by ``CHttpProtocol``. Per-request flags live on RequestExchange."""
     cdef public int timeout_cleanup
-    # The app's shared flags (None for an app without one): an HTTP/1 head
-    # reads the shutdown flag here without a call through the vtable.
+    # The app's shared flags (None for an app without one).
     cdef AppState _app_state
+    # ``&_app_state._shutting_down``, or a constant 0 without an AppState:
+    # an HTTP/1 head reads it with one atomic load, no refcount, no call.
+    cdef int* shutdown_flag
     cdef void release_exchange(self, RequestExchange exchange)
     cdef void response_completed(self, RequestExchange exchange)
     cdef void close_lingering(self)
