@@ -1,8 +1,10 @@
 # An HTTP client in Stario
 
-Status: design, December 2026. Nothing here is built. This note proposes the
-client's public surface and the change to `TestClient`, and keeps the reasons.
-Section 11 lists what is decided and what is still open.
+Status: built, December 2026 (stages 1 to 6 of `docs/client-plan.md`; stage 7,
+the release, is open). This note states the client's public surface and the
+change to `TestClient`, and keeps the reasons. Section 11 lists what is
+decided. The user documentation is on stario.dev (how-tos/outside-apis and
+reference/client).
 
 ## 1. The idea
 

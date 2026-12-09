@@ -4,6 +4,234 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+Stario is now an HTTP client too. `stario.Client` calls outside APIs over
+HTTP/1.1 and HTTP/2, with no new dependency, and `TestClient` runs on it.
+`import stario` is lighter: every name loads on first use. A 5.9 app test
+keeps passing, except where it reads `iter_events` in the ways listed
+under Changed. The design is `docs/client-design.md`; the order of work
+and the proof are `docs/client-plan.md`.
+
+**Pending Adam's decision.** Three items below are marked *(pending)*.
+Edit or drop each one before the release:
+
+- the deprecation of `stario.testing.wire` and `stario.testing.request`;
+- the caller rules for `base_url` paths and for default headers on a
+  redirect;
+- the server cancelling a handler when the client resets its HTTP/2
+  stream (`RST_STREAM`).
+
+### Security
+
+The client's rules, each with a test. They hold whatever a redirect
+function or a middleware says.
+
+- **Decompression is bounded.** A body with `Content-Encoding` zstd,
+  Brotli, gzip or deflate is decoded in steps of 64 KiB, and
+  `max_response_bytes` (10 MiB) counts decoded bytes. So a small body
+  that inflates holds at most the limit plus one step, and then raises
+  `ResponseTooLarge`. A stream is decoded piece by piece, never far ahead
+  of its reader. Concatenated gzip members are all decoded; any other byte
+  after the end of a coding fails with `ProtocolError`.
+- **A `base_url` keeps every request on its origin** *(pending: the
+  caller rules)*. With a `base_url`, the argument of a call is a path and
+  an optional query under it, joined as text. A scheme, a leading `//`, a
+  backslash, or a `.` or `..` segment (also as `%2e`) raises `ValueError`
+  before anything is sent. So a value that an app puts into a path cannot
+  send the client's keys to another host. Use `client.derive(base_url=...)`
+  or another client for another host. A `base_url` with a query or a
+  fragment is refused.
+- **Credentials and default headers stay with their origin on a
+  redirect** *(pending: the caller rules)*. When a redirect goes to
+  another scheme, host or port, the client's default headers and params
+  are not sent. Of the headers passed on that call, `Authorization`,
+  `Cookie` and `Proxy-Authorization` are dropped, and so are the call's
+  cookies. Redirects are off by default.
+- **An `https` to `http` redirect is not followed.** The client returns
+  the redirect response.
+- **TLS is always verified.** The default context uses the system trust
+  store, a TLS 1.2 floor, SNI, and checks the certificate chain and the
+  host name. There is no flag that turns checking off. An
+  `ssl.SSLContext` passed as `Transport(tls=...)` is used exactly as
+  given and never changed. One that allows less than TLS 1.2, or is made
+  for servers, is refused. One that does not check certificates or host
+  names works and warns. `tls_context(cafile=...)` is the start for a
+  private CA or a client certificate.
+- **The response parser refuses the request-smuggling shapes:**
+  `Content-Length` with `Transfer-Encoding`, two different
+  `Content-Length` values, a malformed chunk size, and a head larger than
+  `max_header_bytes` (64 KiB). Userinfo in a URL, a header or method with
+  a CR, an LF or a control character, a `Host` header for another host,
+  and a host name that the two IDNA standards map differently are refused
+  before anything is sent. A response over `http` cannot replace or
+  remove a cookie set with `Secure`.
+
+### Added
+
+- **`stario.Client` and `stario.Transport`**, beside `App` in the root
+  import. They load on first use, so a server that never calls out does
+  not import them. The surface follows httpx; the split follows Go's
+  `net/http`: `Client` is policy, `Transport` is connections.
+
+  ```python
+  async def bootstrap(app: App, span: Span):
+      async with Client(
+          base_url="https://api.example.com", headers={"x-api-key": key}
+      ) as api:
+          Books(api).register(app)
+          yield
+  ```
+
+  - **Requests:** `get`, `post`, `put`, `patch`, `delete`, `head`,
+    `options`, `query` and `request` take `params`, `headers`, `cookies`,
+    `json`, `data`, `files`, `content` (also an async iterator of bytes),
+    `follow_redirects`, `timeout` and `span`. A response is whole:
+    `status_code`, `headers`, `content`, `text`, `json()`, `ok`,
+    `raise_for_status()`, `http_version`, `elapsed`, `url`, `history`.
+  - **HTTP/1.1 and HTTP/2:** over `https`, TLS offers `h2` then
+    `http/1.1` and the server picks. `http://` is HTTP/1.1, or HTTP/2 with
+    prior knowledge with `Transport(cleartext_http2=True)`. HTTP/2 carries
+    every request to an origin on one connection, with pings on (15 s), a
+    bounded receive window and server push refused.
+  - **A pool:** HTTP/1.1 keeps one request per connection and no
+    pipelining. An unused connection closes after 90 s.
+    `max_connections_per_host` is off by default.
+  - **Proxies from the environment:** `HTTPS_PROXY`, `HTTP_PROXY` and
+    `NO_PROXY`, read once with Go's rules. `Transport(proxy=...)` sets one
+    and `trust_env=False` ignores the environment. HTTP proxies with
+    `CONNECT`; no SOCKS.
+  - **Cookies:** none by default. `Client(cookies=True)` keeps a jar
+    scoped by domain, path, `Secure` and expiry, which every event loop
+    shares. `cookies=` on one call sends those cookies with that request
+    only.
+  - **Redirects:** off by default. `follow_redirects=True`, or a function
+    `(next_request, history) -> bool`; at most `max_redirects` (10).
+  - **Middleware:** `ClientMiddleware` wraps a `Send`, as server
+    middleware wraps a handler. Auth, signing, rate limits, retries on a
+    status and logging are middleware; there is no `auth=` and no hooks.
+  - **Streams:** `async with client.stream(...) as response` returns at
+    the headers. `body()`, `iter_bytes()`, `iter_lines()` and
+    `iter_events()` read the rest. Leaving the block, or cancelling the
+    task, ends the exchange.
+  - **Server-sent events:** `iter_events(max_event_bytes=1 MiB)` reads
+    `text/event-stream` by the WHATWG rules, in C.
+  - **Limits:** `timeout` (30 s) covers one whole exchange: connect,
+    redirects and body. `idle_timeout` caps each gap between bytes.
+    `connect_timeout` (10 s) covers DNS, TCP and TLS.
+    `max_response_bytes` (10 MiB) caps a whole body; a stream has no
+    limit. `None` turns a limit off, and it has to be written.
+  - **Five errors:** `TimeoutError` (the builtin), `ConnectError`,
+    `ProtocolError`, `ResponseTooLarge` and `StatusError` (from
+    `raise_for_status()`, carrying the response). All but `TimeoutError`
+    derive from `ClientError`, a `RuntimeError`.
+  - **Retries:** the transport retries once, silently, only where nothing
+    can happen twice: an HTTP/2 stream the server refused or did not
+    process (`GOAWAY`), and a request on a reused connection that failed
+    before any response byte, when it is GET, HEAD, OPTIONS or TRACE or
+    carries `Idempotency-Key`. Never on a status code.
+  - **Tracing:** with `span=c.span`, a request is a `client.request` step
+    with the method, path, status, protocol and bytes, and events for DNS,
+    connect, TLS, a reused connection and the first byte. The query and
+    the headers are not recorded.
+  - **Free threading:** one client serves every worker loop. Each loop
+    gets its own connections. A client opened in bootstrap with
+    `STARIO_THREADS>1` is shared (`shared=None`); on a free-threaded build
+    it is then made immortal, so the loops do not contend for its
+    reference counts. Policy is fixed once a client is open;
+    `client.derive(...)` makes a client with other policy on the same
+    transport. A response is read and closed on its own loop;
+    another loop gets `ForeignLoopError`.
+
+  The harness (`benchmarks/client/`, an Apple M1, TLS, median of 5
+  rounds):
+
+  | | httpx | aiohttp | Stario |
+  |---|---|---|---|
+  | Small JSON, one at a time (requests/s) | 1,542 | 12,063 | 15,621 |
+  | Small JSON, 100 at a time (requests/s) | 521 | 21,588 | 31,970 |
+  | Small JSON, 100 at a time, HTTP/2 (requests/s) | 1,876 | | 41,271 |
+  | Server-sent events (events/s) | 1,005,610 | 410,868 | 2,164,814 |
+  | Import, over a bare process (MB) | 5.7 | 18.1 | 3.1 |
+  | Each open HTTP/1.1 stream over TLS (KB) | 58 | 355 | 127 |
+
+  An open HTTP/1.1 stream over TLS costs about twice what httpx uses: the
+  cost is asyncio's TLS layer.
+- **`stario.http.client.AppTransport(app)`:** a Stario app as the other
+  end of the client, in memory. A fake outside service is an app with
+  handlers: `Client(base_url="https://api.vendor.com",
+  transport=AppTransport(fake_vendor))`. It replaces `httpx.MockTransport`
+  in app tests. `http2=True` runs the app's HTTP/2 path.
+- **`TestClient(http2=True)`** runs the server's HTTP/2 path in memory.
+
+### Changed
+
+- **`TestClient` runs on the client.** It is a `Client` whose transport
+  is the app (`AppTransport`); its own request writer and response reader
+  are gone. What a 5.9 test observes stays: the flat cookie dict
+  (`client.cookies`), 301, 302 and 303 turning any method but HEAD into a
+  GET, headers and cookies on every hop, the URL join, and a `host` header
+  sent as given. The 5.9 module paths under `stario.testing` (`cookies`,
+  `encode`, `models`, `request`, `types`, `wire`) still import.
+  `TestResponse` and `TestStreamResponse` are the client's `Response`
+  plus `span_id`, so they gain `http_version`, `elapsed` and
+  `iter_lines()`. `raise_for_status()` raises `StatusError`, which is a
+  `RuntimeError` as before. A stream with `Content-Encoding` is now
+  decoded as it arrives; 5.9 raised `RuntimeError` in `iter_bytes()`.
+- **`iter_events` follows WHATWG.** The 5.9 reader followed rules of its
+  own. What an app test can see:
+  - a heartbeat comment or an event with no data is no longer yielded
+    (5.9 gave `{}`);
+  - the `id` carries over to later events;
+  - exactly one space is stripped after the colon;
+  - key order is `event`, `data`, `id`, and `data` is always present;
+  - an event over `max_event_bytes` (default 1 MiB, counting 65 bytes per
+    data line on top of its bytes) raises `ProtocolError`.
+- **`import stario` is lighter.** Every name of every Stario package
+  loads on first use, and no package imports its own submodules when it
+  loads. Type checkers still see every name. `import stario` no longer
+  imports `asyncio`, and the server does not load the client. Resident
+  memory of a fresh process (CPython 3.14 on an Apple M1;
+  `tests/test_import_memory.py` guards the budgets):
+
+  | | 5.9 | Now |
+  |---|---|---|
+  | `import stario` | 34.3 MB, 271 modules | 22.1 MB, 89 modules |
+  | An app with a running server | 34.9 MB | 31.6 MB |
+  | `from stario import Client` | 36.8 MB | 31.1 MB |
+  | `from stario.testing import TestClient` | 39.4 MB | 32.6 MB |
+
+  On 3.14t: `import stario` 40.2 to 24.9 MB, a running app 40.6 to
+  36.5 MB.
+
+### Server
+
+- **Free-threading race fixes.** The llhttp parser settings are built
+  once, at import, and never changed. A first build behind a pointer
+  check raced; the thread sanitizer found it. The shutdown flag is
+  atomic.
+- **The import graph is untangled.** The module graph has no cycle (a
+  test checks it), so a first use from two threads at once cannot
+  deadlock in the import lock. The `exchange` and `protocol` extensions
+  no longer import the server's Python modules at load; they bind those
+  names once, when an `App` is made. The version is read without
+  `importlib.metadata`.
+- **Client connections drain with the server.** Outgoing connections of
+  a worker loop share the server's tick and close when that worker
+  drains.
+- **A reset HTTP/2 stream cancels its handler** *(pending)*. When a
+  client resets a stream, the server cancels the handler at once. This
+  protects against the rapid-reset attack: a reset stream no longer counts
+  against the stream limit. An HTTP/1.1 handler only sees
+  `c.disconnected` when its connection drops. A handler that uses
+  `c.alive()` or `finally` behaves the same on both protocols.
+
+### Deprecated
+
+- *(pending)* `stario.testing.wire` (the 5.9 HTTP/1.1 writer and reader)
+  and `stario.testing.request` (the 5.9 request builder). `TestClient`
+  no longer uses them. They still import and do not warn.
+
 ## 5.9.0 - 2026-11-24
 
 Safer escaping, Datastar helpers that say when a call cannot mean what it

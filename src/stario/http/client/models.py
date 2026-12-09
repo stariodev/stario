@@ -550,9 +550,16 @@ class Response:
 
     def raise_for_status(self) -> Self:
         if self.status_code >= 400:
-            raise StatusError(
-                f"{self.status_code} {self.reason_phrase}: {self.text}", response=self
-            )
+            message = f"{self.status_code} {self.reason_phrase}"
+            if self._content is not None:
+                # The body is shown only when it was read; a streamed body is
+                # left for the caller. A long body is cut to keep the message short.
+                body = self.text
+                if len(body) > 500:
+                    body = body[:500] + "..."
+                if body:
+                    message = f"{message}: {body}"
+            raise StatusError(message, response=self)
         return self
 
     def __repr__(self) -> str:

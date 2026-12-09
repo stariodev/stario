@@ -190,6 +190,7 @@ and `X-Content-Type-Options: nosniff`.
   hashes names and 307s the logical path. Both use strong ETags and 304.
   Import from `stario` or `stario.filesystem`.
 - Hypermedia by default: HTML and SSE are first-class; realtime layers are optional when the product needs them.
+- An HTTP client too: `stario.Client` calls outside APIs over HTTP/1.1 and HTTP/2, with no extra dependency, and `TestClient` runs on it. See [Calling outside APIs](https://stario.dev/docs/how-tos/outside-apis).
 - Observable runs: spans for startup and requests are part of how you structure apps, not an afterthought.
 
 ## What Stario is not

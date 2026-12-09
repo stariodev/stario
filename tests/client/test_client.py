@@ -109,6 +109,23 @@ async def test_status_error_carries_the_response_and_is_a_runtime_error() -> Non
     assert info.value.response is response
 
 
+async def test_raise_for_status_on_a_stream_before_its_body_is_read() -> None:
+    app = App()
+
+    async def fail(c: Context, w: Writer) -> None:
+        w.text("x" * 2000, status=503)
+
+    app.add(Route("GET /fail"), fail)
+    async with client(app) as api, api.stream("GET", "/fail") as response:
+        with pytest.raises(StatusError) as info:
+            response.raise_for_status()
+        assert str(info.value) == f"503 {response.reason_phrase}"
+        await response.body()
+        with pytest.raises(StatusError) as info:
+            response.raise_for_status()
+        assert str(info.value).endswith("x" * 500 + "...")
+
+
 async def test_derive_shares_the_transport_with_other_policy() -> None:
     async with client(headers={"x-a": "1"}) as api:
         other = api.derive(headers={"x-b": "2"}, base_url="https://other.test")
