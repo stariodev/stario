@@ -301,13 +301,20 @@ cdef bint _all_in(const uint8_t* table, bytes data, bint allow_empty) noexcept:
     return True
 
 
-cdef int _check_fields(bytes method, Headers headers) except -1:
+cdef Py_ssize_t _check_fields(bytes method, Headers headers, bint sized=False) except -2:
     """The method and every header field as either protocol may send them.
 
     One check for HTTP/1.1 and HTTP/2, so the two never differ; the
     transport also runs it before it takes a connection.
+
+    ``sized``: the request streams a body of a length the caller declares.
+    Then exactly one ``content-length`` is allowed, a canonical non-negative
+    integer, and it is returned; otherwise ``content-length`` is refused and
+    -1 is returned.
     """
     cdef Py_ssize_t i
+    cdef Py_ssize_t declared = -1
+    cdef bytes digits
     cdef bytes wire
     cdef bytes line
     cdef bytes name
@@ -326,21 +333,42 @@ cdef int _check_fields(bytes method, Headers headers) except -1:
                 "CR, LF, NUL and other control characters are not allowed."
             )
         name = name.lower()
-        if name == b"host" or name == b"content-length" or name == b"transfer-encoding":
+        if sized and name == b"content-length":
+            digits = line[:PyBytes_GET_SIZE(line) - 2]
+            if declared >= 0:
+                raise ValueError("Set content-length once: a request has one length.")
+            if (
+                PyBytes_GET_SIZE(digits) == 0
+                or PyBytes_GET_SIZE(digits) > 15
+                or not digits.isdigit()
+                or (digits[0] == 0x30 and PyBytes_GET_SIZE(digits) > 1)
+            ):
+                raise ValueError(
+                    "content-length must be a non-negative integer in plain "
+                    f"digits, not {digits.decode('latin-1')!r}."
+                )
+            declared = int(digits)
+        elif name == b"host" or name == b"content-length" or name == b"transfer-encoding":
             raise ValueError(
                 f"Do not set {name.decode('latin-1')!r} yourself: the client writes it "
-                "from the URL and the body."
+                "from the URL and the body (only a streamed body may declare its "
+                "own length)."
             )
-    return 0
+    if sized and declared < 0:
+        raise ValueError("A sized body needs a content-length header.")
+    return declared
 
 
-def check_request(bytes method not None, Headers headers not None):
+def check_request(bytes method not None, Headers headers not None, bint sized=False):
     """Raise ``ValueError`` for a method or header field that cannot be sent.
 
     ``send_request`` and ``submit`` run the same check; a transport calls
     this first, so a request that cannot go out never takes a connection.
+    ``sized=True`` is for a streamed body whose length the caller declares
+    in ``content-length``: that header is then allowed (once, as plain
+    digits) and its value is returned. Otherwise it returns -1.
     """
-    _check_fields(method, headers)
+    return _check_fields(method, headers, sized)
 
 
 cdef void _bind_settings() except *:
@@ -1081,12 +1109,16 @@ cdef class ClientProtocol(Ticked):
         bint head=False,
         bint host_as_header=False,
         bint absolute=False,
+        bint sized=False,
     ):
         """Write a request head (and a bytes body) after checking every byte.
 
         ``body`` bytes go out with ``Content-Length``; ``chunked`` sends
         ``Transfer-Encoding: chunked`` and the body follows through
-        ``send_chunk`` / ``end_chunks``; neither sends no body. Raises
+        ``send_chunk`` / ``end_chunks``; neither sends no body. ``sized``
+        (with ``chunked``) streams a body of the length the caller's own
+        ``content-length`` header declares: no chunked framing, and the body
+        follows through ``send_body``, which the caller keeps to that length. Raises
         ``ValueError`` before writing anything when a byte is not allowed.
         ``host_as_header`` checks ``authority`` as any header value instead
         of as a host (``TestClient`` sends a test's own ``host`` header).
@@ -1110,7 +1142,9 @@ cdef class ClientProtocol(Ticked):
             )
         if body is not None and chunked:
             raise ValueError("Pass a bytes body or chunked=True, not both.")
-        _check_fields(method, headers)
+        if sized and not chunked:
+            raise ValueError("sized=True is for a streamed body (chunked=True).")
+        _check_fields(method, headers, sized)
         if not _all_in(_TARGET, target, False) or (
             not target.startswith(b"http://")
             if absolute
@@ -1140,7 +1174,8 @@ cdef class ClientProtocol(Ticked):
             out += wire
             out += line
         if chunked:
-            out += b"transfer-encoding: chunked\r\n"
+            if not sized:
+                out += b"transfer-encoding: chunked\r\n"
         elif body is not None:
             out += b"content-length: %d\r\n" % len(body)
         out += b"\r\n"
@@ -1160,6 +1195,12 @@ cdef class ClientProtocol(Ticked):
         if n == 0 or self.transport is None or self.transport.is_closing():
             return
         self.transport.write(b"%x\r\n" % n + data + b"\r\n")
+
+    def send_body(self, bytes data not None):
+        """Write bytes of a body whose length the head declared (no framing)."""
+        if PyBytes_GET_SIZE(data) == 0 or self.transport is None or self.transport.is_closing():
+            return
+        self.transport.write(data)
 
     def end_chunks(self):
         """Write the last chunk."""
@@ -2270,8 +2311,13 @@ cdef class H2Connection(Ticked):
         bytes body=None,
         bint streaming=False,
         bint authority_as_header=False,
+        bint sized=False,
     ):
         """Open a stream for one request; returns its ``H2Stream``.
+
+        ``sized`` (with ``streaming``): the caller's own ``content-length``
+        header declares the length of the streamed body, which the caller
+        keeps to.
 
         ``body`` bytes go out as DATA with ``content-length``; ``streaming``
         sends what ``H2Stream.send`` queues until ``end_body``; neither ends
@@ -2298,7 +2344,9 @@ cdef class H2Connection(Ticked):
             )
         if body is not None and streaming:
             raise ValueError("Pass a bytes body or streaming=True, not both.")
-        _check_fields(method, headers)
+        if sized and not streaming:
+            raise ValueError("sized=True is for a streamed body (streaming=True).")
+        _check_fields(method, headers, sized)
         if not _all_in(_TARGET, path, False) or (path[0] != 0x2F and path != b"*"):
             raise ValueError(
                 f"Invalid request target {path!r}: it must start with '/' and hold no "

@@ -16,7 +16,14 @@ from asyncio import get_running_loop, shield
 from collections.abc import AsyncIterable
 
 from stario.http.client._errors import ProtocolError, foreign_loop_error
-from stario.http.client._h1 import Within, wire_target, within
+from stario.http.client._h1 import (
+    Declared,
+    Within,
+    declared_length,
+    length_error,
+    wire_target,
+    within,
+)
 from stario.http.client._models import Request
 from stario.http.headers import Headers
 from stario_cython.client import H2Connection, H2Stream
@@ -54,6 +61,7 @@ def start_h2_request(
         for name, value in request.headers.unsafe_items():
             if name != b"host":
                 headers.unsafe_add(name, value)
+    length = None if stream_body is None else declared_length(request, stream_body)
     stream = conn.submit(
         request.method.encode("latin-1"),
         scheme,
@@ -63,7 +71,10 @@ def start_h2_request(
         body,
         stream_body is not None,
         host is not None,
+        length is not None,
     )
+    if stream_body is not None and length is not None:
+        return stream, Declared(stream_body, length)
     return stream, stream_body
 
 
@@ -79,6 +90,8 @@ async def send_h2_body(
     Stops early when the stream failed or closed (the server answered or
     reset it before the body ended).
     """
+    declared = body.length if type(body) is Declared else -1
+    sent = 0
     iterator = aiter(body)
     while True:
         try:
@@ -91,9 +104,17 @@ async def send_h2_body(
             )
         if stream.closed or stream.failure is not None or stream.reset_sent:
             return
+        if declared >= 0:
+            sent += len(piece)
+            if sent > declared:  # never a byte past the declared length
+                stream.reset()
+                raise length_error(declared, sent, over=True)
         stream.send(bytes(piece))
         while (drain := stream.drain_waiter()) is not None:
             await within(shield(drain), deadline, idle)
+    if declared >= 0 and sent != declared:
+        stream.reset()
+        raise length_error(declared, sent, over=False)
     stream.end_body()
 
 

@@ -132,6 +132,7 @@ class LoopState:
         "h2",
         "idle",
         "idle_connection_timeout",
+        "idle_limit",
         "kinds",
         "limit",
         "live",
@@ -148,7 +149,8 @@ class LoopState:
         loop: asyncio.AbstractEventLoop,
         *,
         limit: int | None,
-        connect_timeout: float | None,
+        idle_limit: int | None = None,
+        connect_timeout: float | None = None,
         idle_connection_timeout: float | None,
         max_header_bytes: int,
         forget: Callable[[asyncio.AbstractEventLoop], None],
@@ -158,6 +160,7 @@ class LoopState:
         self.loop = loop
         self.connections: Connections = loop_connections(loop)
         self.limit = limit
+        self.idle_limit = idle_limit
         self.connect_timeout = connect_timeout
         self.idle_connection_timeout = idle_connection_timeout
         self.max_header_bytes = max_header_bytes
@@ -386,8 +389,19 @@ class LoopState:
             protocol.close()
             return
         protocol.deadline = None
+        stack = self.idle.setdefault(key, [])
+        if (
+            self.idle_limit is not None
+            and len(stack) >= self.idle_limit
+            and not self.waiters.get(key)  # a waiting request takes it at once
+        ):
+            # Over max_idle_connections_per_host: this one is not kept.
+            if not stack:
+                del self.idle[key]
+            protocol.close()
+            return
         protocol.pooled = True
-        self.idle.setdefault(key, []).append(protocol)
+        stack.append(protocol)
         self._wake_one(key)
 
     def _lost_h2(self, conn: H2Connection) -> None:

@@ -17,11 +17,48 @@ from stario.http.client._errors import ProtocolError, foreign_loop_error
 from stario.http.client._models import Request
 from stario.http.client._url import shown_url
 from stario.http.headers import Headers
-from stario_cython.client import ClientProtocol, split_plain
+from stario_cython.client import ClientProtocol, check_request, split_plain
 from stario_cython.exchange import freeze, freeze_code
 
 # Methods whose empty body is still announced with `Content-Length: 0`.
 _BODY_METHODS = freeze(frozenset({"POST", "PUT", "PATCH", "QUERY"}))
+
+
+class Declared:
+    """An async request body with a length the caller declared in `content-length`.
+
+    The writers send exactly `length` bytes, with no chunked framing, and
+    raise `ProtocolError` (closing the connection or resetting the stream)
+    when the body ends short or runs past it.
+    """
+
+    __slots__ = ("body", "length")
+
+    def __init__(self, body: AsyncIterable[bytes], length: int) -> None:
+        self.body = body
+        self.length = length
+
+    def __aiter__(self) -> Any:
+        return aiter(self.body)
+
+
+def declared_length(request: Request, stream: AsyncIterable[bytes]) -> int | None:
+    """The `content-length` a caller set on a streamed body, checked; else None."""
+    if "content-length" not in request.headers:
+        return None
+    return check_request(request.method.encode("latin-1"), request.headers, True)
+
+
+def length_error(declared: int, sent: int, *, over: bool) -> ProtocolError:
+    return ProtocolError(
+        f"The request body is longer than its declared content-length ({declared}); "
+        "it was stopped before sending the extra bytes."
+        if over
+        else f"The request body ended after {sent} bytes, short of its declared "
+        f"content-length ({declared}).",
+        help_text="Set content-length to the number of bytes the stream yields, "
+        "or leave it out to send the body chunked.",
+    )
 
 
 def wire_target(url: str) -> tuple[bytes, bytes]:
@@ -83,6 +120,7 @@ def start_request(
             if name != b"proxy-authorization":
                 headers.unsafe_add(name, value)
         headers.unsafe_add(b"proxy-authorization", proxy_authorization)
+    length = None if stream is None else declared_length(request, stream)
     protocol.send_request(
         request.method.encode("latin-1"),
         target,
@@ -93,7 +131,10 @@ def start_request(
         request.method == "HEAD",
         host is not None,
         absolute,
+        length is not None,
     )
+    if stream is not None and length is not None:
+        return Declared(stream, length)
     return stream
 
 
@@ -142,6 +183,8 @@ async def send_chunks(
     Stops early when the response failed, closed or already ended. `within`
     waits under the deadlines (the network transport's waits on the tick).
     """
+    declared = stream.length if type(stream) is Declared else -1
+    sent = 0
     iterator = aiter(stream)
     while True:
         try:
@@ -157,11 +200,24 @@ async def send_chunks(
             # connection is out of step and cannot carry another request.
             protocol.close()
             return
+        if declared >= 0:
+            sent += len(piece)
+            if sent > declared:  # never a byte past the declared length
+                protocol.close()
+                raise length_error(declared, sent, over=True)
         if (drain := protocol.drain_waiter()) is not None:
             await within(shield(drain), deadline, idle)
-        protocol.send_chunk(bytes(piece))
+        if declared >= 0:
+            protocol.send_body(bytes(piece))
+        else:
+            protocol.send_chunk(bytes(piece))
         if protocol.deadline is not None:
             protocol.deadline.progress()
+    if declared >= 0:
+        if sent != declared:
+            protocol.close()
+            raise length_error(declared, sent, over=False)
+        return
     protocol.end_chunks()
 
 

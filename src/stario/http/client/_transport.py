@@ -62,11 +62,12 @@ type ClientMiddleware = Callable[[Send], Send]
 ACCEPT_ENCODING = "zstd, br, gzip"
 DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_IDLE_CONNECTION_TIMEOUT = 90.0
+DEFAULT_MAX_IDLE_CONNECTIONS_PER_HOST = 100
 DEFAULT_PING = 15.0
 
-# Methods that change nothing on the server; with an `Idempotency-Key`
-# header any method counts. Retried once on a reused connection that failed
-# before any response byte (Go's rule).
+# Methods that change nothing on the server; with an `Idempotency-Key` or
+# `X-Idempotency-Key` header any method counts. Retried once on a reused
+# connection that failed before any response byte (Go's isReplayable).
 _IDEMPOTENT = freeze(frozenset({"GET", "HEAD", "OPTIONS", "TRACE"}))
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _ids = itertools.count(1)
@@ -312,6 +313,12 @@ class Transport(metaclass=Shared):
     - `idle_connection_timeout`: an unused connection closes after this.
     - `max_connections_per_host`: none by default. When set, counted per
       event loop, and a request over it waits for a free connection.
+    - `max_idle_connections_per_host`: how many finished HTTP/1.1
+      connections to one origin stay open for reuse (Go's MaxIdleConnsPerHost
+      and MaxIdleConns; default 100), counted per event loop. A connection
+      released over it is closed, so a burst of N parallel calls does not
+      leave N connections open for `idle_connection_timeout`. `None` keeps
+      all. HTTP/2 is one connection per origin and is not affected.
     - `proxy`: an `http://` proxy URL for every request; by default
       `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` (read once, here), unless
       `trust_env=False`.
@@ -343,6 +350,8 @@ class Transport(metaclass=Shared):
         ping_after: float | None = DEFAULT_PING,
         ping_timeout: float | None = DEFAULT_PING,
         max_connections_per_host: int | None = None,
+        max_idle_connections_per_host: int
+        | None = DEFAULT_MAX_IDLE_CONNECTIONS_PER_HOST,
         proxy: str | None = None,
         trust_env: bool = True,
         max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
@@ -369,6 +378,13 @@ class Transport(metaclass=Shared):
                 )
         if max_connections_per_host is not None and max_connections_per_host < 1:
             raise ValueError("max_connections_per_host must be at least 1, or None.")
+        if (
+            max_idle_connections_per_host is not None
+            and max_idle_connections_per_host < 0
+        ):
+            raise ValueError(
+                "max_idle_connections_per_host must be 0 or more, or None."
+            )
         if max_header_bytes < 1024:
             raise ValueError("max_header_bytes must be at least 1024.")
         # A caller's context is used exactly as given, never changed.
@@ -380,6 +396,7 @@ class Transport(metaclass=Shared):
         self.ping_after = keep(ping_after)
         self.ping_timeout = keep(ping_timeout)
         self.max_connections_per_host = keep(max_connections_per_host)
+        self.max_idle_connections_per_host = keep(max_idle_connections_per_host)
         self.trust_env = trust_env
         self.max_header_bytes = keep(max_header_bytes)
         self.proxy = ProxyRules(proxy, trust_env, os.environ)
@@ -435,6 +452,7 @@ class Transport(metaclass=Shared):
         return LoopState(
             loop,
             limit=self.max_connections_per_host,
+            idle_limit=self.max_idle_connections_per_host,
             connect_timeout=self.connect_timeout,
             idle_connection_timeout=self.idle_connection_timeout,
             max_header_bytes=self.max_header_bytes,
@@ -484,7 +502,11 @@ class Transport(metaclass=Shared):
             _refuse_unencoded(request.url)
         # Before a connection is taken: a request that cannot go on the
         # wire must not cost one (or a dial).
-        check_request(request.method.encode("latin-1"), request.headers)
+        check_request(
+            request.method.encode("latin-1"),
+            request.headers,
+            _is_sized(request),
+        )
         state = self._state()
         key: Key = (
             (plain[0], plain[1], plain[2]) if plain is not None else self._key(request)
@@ -556,7 +578,9 @@ class Transport(metaclass=Shared):
     ) -> Response:
         replayable = request.content is None or isinstance(request.content, bytes)
         retry_allowed = replayable and (
-            request.method in _IDEMPOTENT or "idempotency-key" in request.headers
+            request.method in _IDEMPOTENT
+            or "idempotency-key" in request.headers
+            or "x-idempotency-key" in request.headers
         )
         proxy_authorization = (
             destination.proxy.authorization
@@ -588,6 +612,7 @@ class Transport(metaclass=Shared):
                     raise ProtocolError(str(exc)) from None
             protocol.deadline = deadline
             body: H1NetBody | None = None
+            unwritten = False
             try:
                 try:
                     stream = start_request(
@@ -597,6 +622,7 @@ class Transport(metaclass=Shared):
                         absolute=destination.absolute_form,
                     )
                 except RuntimeError as exc:  # closed under us: nothing was sent
+                    unwritten = True
                     raise ProtocolError(str(exc)) from None
                 body = H1NetBody(protocol, state, deadline)
                 if stream is not None:
@@ -616,9 +642,13 @@ class Transport(metaclass=Shared):
                 if (
                     attempt == 1
                     and reused
-                    and retry_allowed
-                    and not protocol.received
                     and not deadline.fired
+                    and (
+                        # Nothing was written: any method may go again (Go's
+                        # nothingWrittenError), if the body can be sent again.
+                        (unwritten and replayable)
+                        or (retry_allowed and not protocol.received)
+                    )
                 ):
                     continue  # the server closed the idle connection: once more
                 raise
@@ -775,6 +805,16 @@ class Transport(metaclass=Shared):
         loops, n_open, n_idle = self.stats()
         closed = " closed" if self._closed else ""
         return f"<Transport{closed} loops={loops} connections={n_open} idle={n_idle}>"
+
+
+def _is_sized(request: Request) -> bool:
+    """A streamed body whose caller declared its length in `content-length`."""
+    content = request.content
+    return (
+        content is not None
+        and not isinstance(content, bytes)
+        and "content-length" in request.headers
+    )
 
 
 def _fixed(name: str) -> str:
