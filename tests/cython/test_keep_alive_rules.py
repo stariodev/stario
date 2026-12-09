@@ -852,3 +852,75 @@ async def test_server_close_during_a_read_is_logged_not_called_a_client_leaving(
         assert "Connection closed by the server" in caplog.text
     finally:
         await _finish(app, transport)
+
+
+# --- Chunk extensions (CVE-2024-22019 class) ----------------------------------
+
+MAX_CHUNK_EXTENSIONS = 16 * KIB  # protocol.pyx
+
+
+def _ext_app(got: dict[str, object]) -> App:
+    app = App()
+
+    async def read(c, w) -> None:
+        try:
+            got["body"] = await c.req.body()
+        except BaseException as exc:
+            got["err"] = type(exc).__name__
+            raise
+        w.text("ok")
+
+    app.add(Route("POST /"), read)
+    return app
+
+
+@pytest.mark.parametrize("split", ["whole", "parts", "bytes"])
+async def test_a_chunk_extension_flood_ends_early_with_400(split: str) -> None:
+    """`1;` and then extension bytes without end: 400 and close after at most
+    MAX_CHUNK_EXTENSIONS of them, however the bytes arrive."""
+    got: dict[str, object] = {}
+    app = _ext_app(got)
+    proto, transport = _attach(app)
+    head = b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n1;"
+    fed = 0
+    try:
+        proto.data_received(head)
+        await _settle(app, wait=False)
+        piece = (
+            b"a"
+            if split == "bytes"
+            else b"a" * (64 * KIB if split == "whole" else 1000)
+        )
+        limit = 1 << 30 if split != "bytes" else 64 * KIB
+        while fed < limit and not transport.is_closing():
+            proto.data_received(piece)
+            fed += len(piece)
+        await _settle(app)
+        assert response_statuses(transport.writes) == [400]
+        assert transport.is_closing()
+        assert fed <= MAX_CHUNK_EXTENSIONS + len(piece)
+        assert got.get("err") == "ClientDisconnected"
+    finally:
+        await _finish(app, transport)
+
+
+async def test_chunk_extensions_under_the_limit_are_ignored() -> None:
+    got: dict[str, object] = {}
+    app = _ext_app(got)
+    proto, transport = _attach(app)
+    near = b"x" * (MAX_CHUNK_EXTENSIONS - 100)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b'3;name=value;quoted="a b";flag\r\nabc\r\n'
+            # Each line has its own budget: two lines near it both pass.
+            b"2;e=" + near + b"\r\nde\r\n"
+            b"1;e=" + near + b"\r\nf\r\n"
+            b"0\r\n\r\n"
+        )
+        await _settle(app)
+        assert got == {"body": b"abcdef"}
+        assert response_statuses(transport.writes) == [200]
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
