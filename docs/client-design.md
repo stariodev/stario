@@ -220,12 +220,15 @@ else, with no setting.
     work is not cut by the close. Handlers of streams that were never reset
     stay as in 5.9.
   - **The rule for handlers.** Check `c.disconnected` or use `c.alive()`.
-    A write more than 5 s after the client left raises `ClientDisconnected`,
-    on both protocols. `w.drain()` to a client that left yields once and
-    after 5 s raises too, so a `write(); await drain()` loop cannot hold the
-    event loop. The check is one clock read in that call, no timer.
-    `respond()` and `end()` never raise for it, and a handler that only
-    works is never cut. A handler that ends with `ClientDisconnected` while
+    A write more than 5 s after the client left raises `ClientDisconnected`
+    in the handler's own task, on both protocols. `w.drain()` to a client
+    that left yields once and after 5 s raises too, so a
+    `write(); await drain()` loop cannot hold the event loop. The check is
+    one clock read in that call, no timer. In another task (a broadcaster)
+    such a write does nothing, as in 5.9, and warns once per request; 6.0
+    raises there too. `respond()` and `end()` never raise for it, nor do
+    `write()` and `drain()` after `end()`, and a handler that only works is
+    never cut. A handler that ends with `ClientDisconnected` while
     its client is gone ends quietly.
 
 ## 5. `TestClient` on the same client
@@ -574,7 +577,7 @@ new, so it has nothing to keep.
    handler sees `c.disconnected` and runs to its end. A connection keeps at
    most 64 such handlers (the oldest is cancelled past that), and a write
    or drain more than 5 s after the client left raises `ClientDisconnected`
-   (section 4). The rapid-reset budget stays as it is.
+   in the handler's own task (section 4). The rapid-reset budget stays as it is.
 4. **`iter_events`.** The client's `Response.iter_events` follows WHATWG
    exactly, with `max_event_bytes`. `TestStreamResponse.iter_events`
    shipped in 5.9 with the old rules, so in 5.x it keeps the 5.9 output.

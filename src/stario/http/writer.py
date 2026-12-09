@@ -61,7 +61,12 @@ class Writer(Protocol):
         ...
 
     def write(self, data: bytes) -> Self:
-        """Write one body chunk; sends default ``200`` headers if needed."""
+        """Write one body chunk; sends default ``200`` headers if needed.
+
+        To a client that left, it does nothing. More than 5 s after the
+        client left, in the handler's own task, it raises
+        ``ClientDisconnected``; in another task it warns (6.0 raises).
+        """
         ...
 
     async def drain(self) -> None:
@@ -70,7 +75,9 @@ class Writer(Protocol):
         ``write()`` never blocks, so a loop writing large chunks to a slow
         client would buffer everything in memory. ``await w.drain()`` after
         each chunk keeps that bounded. Returns immediately while the
-        connection keeps up, or once it is closed (check ``closing``).
+        connection keeps up, or once it is closed (check ``closing``). To a
+        client that left it yields once, and follows the rule of
+        ``write()`` past the 5 s grace.
         """
         ...
 
