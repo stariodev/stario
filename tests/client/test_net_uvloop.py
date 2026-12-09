@@ -16,6 +16,11 @@ import pytest
 
 pytest.importorskip("uvloop")
 
+from tests.client.test_go_alignment import (  # noqa: F401  (keepalive on uvloop's sockets)
+    test_so_keepalive_is_set_on_a_real_socket,
+    test_so_keepalive_is_set_on_http2_and_tls_sockets,
+    test_so_keepalive_is_set_through_a_connect_proxy,
+)
 from tests.client.test_net import (  # noqa: F401  (collected here again)
     server,
     test_a_connection_is_reused_after_a_whole_response,
