@@ -261,14 +261,18 @@ put a process-global increment on that path.
 - Body backpressure: HTTP/1 pauses the socket (bodies not yet read pause after
   64 KiB once the handler started); HTTP/2 withholds per-stream WINDOW_UPDATE
   (bounded by the 1 MiB stream window) and never pauses the socket.
-- A client that leaves (HTTP/2 stream closed, or the connection lost) is a
+- A client that leaves (HTTP/2 stream reset, or the connection lost) is a
   signal: `RequestExchange.c_client_gone` sets `c.disconnected`, wakes the
   disconnect waits, and makes writes no-ops. The handler task is not
   cancelled, and the exchange recycles only after it ends (`handler_done`).
-  `h2_running` counts the connection's running handlers; a stream past
-  `H2_MAX_CONCURRENT` of them is refused (`REFUSED_STREAM`). A `w.write()`
-  later than `GONE_WRITE_GRACE` (5 s) after the client left cancels the
-  handler (one clock read in that write, no timer).
+  `h2_abandoned_handlers` holds the handlers of reset streams, at most
+  `H2_ABANDONED_MAX` (64); a reset past it cancels the oldest. No stream is
+  refused for them. When the connection closes they are cancelled
+  `GONE_WRITE_GRACE` (5 s) later by an `_AbandonedAfterClose` entry on the
+  loop's tick, and the idle timeout waits while any run. A `w.write()` or
+  `w.drain()` more than `GONE_WRITE_GRACE` after the client left raises
+  `ClientDisconnected` (one clock read in that call, no timer), and
+  `w.drain()` to a gone client always yields once.
 - `close_if_idle()` on HTTP/2 sends GOAWAY(last processed stream); the socket
   closes when `nghttp2_session_want_read/write` both return 0.
 

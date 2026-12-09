@@ -186,23 +186,31 @@ else, with no setting.
   leaves is a signal, not a cancel, on both protocols. A reset stream marks
   the exchange disconnected, as a lost HTTP/1.1 connection does.
   `c.disconnected` turns True and `c.alive()` ends its block. Writes go
-  nowhere and raise nothing; a body read fails with `ClientDisconnected`.
-  The handler runs to its end, and its exchange is not reused before that.
-  - **The limit.** A handler that still runs counts against the advertised
-    256 streams, also after its stream closed (Go's fix for CVE-2023-39325).
-    Past the limit, a new stream is refused with `REFUSED_STREAM`. Go queues
-    it instead. A refusal needs no queue to bound: one connection holds at
-    most 256 open streams and 256 running handlers. The reset budget (100,
-    then 33 a second) still ends a connection that makes the server give up
-    on streams too fast, with GOAWAY `ENHANCE_YOUR_CALM`.
-  - **The rule for handlers.** Check `c.disconnected` or use `c.alive()`. A
-    handler that keeps calling `w.write()` more than 5 seconds after its
-    client left is cancelled, on both protocols, so it cannot hold a stream
-    slot for ever. The check runs in that write, with one clock read: no
-    timer per stream. It does not use the `Connections` tick, because the
-    tick stops when a loop has no connection with timeouts (after the
-    HTTP/1.1 connection is gone, and under `TestClient`). A handler that
-    only works, or ends with `respond()` / `end()`, is never cut.
+  nowhere; a body read raises `ClientDisconnected`. The handler runs to its
+  end, and its exchange is not reused before that.
+  - **What counts against the stream limit.** Open streams, which nghttp2
+    caps at the advertised 256, plus the handlers of reset streams that
+    still run, which the connection caps at 64. A handler whose response
+    completed does not count: the client sees its stream closed. So a
+    client inside the 256 is never refused, and nothing is refused at all.
+    A reset past 64 cancels the oldest reset handler, as 5.9 cancelled
+    every one. Go queues instead; a cap needs no queue and no refusal, and
+    bounds one connection at 256 + 64 handlers that a client can see go
+    away. The reset budget (100, then 33 a second) still ends a flood with
+    GOAWAY `ENHANCE_YOUR_CALM`.
+  - **When the connection closes.** Its reset handlers still running are
+    cancelled 5 s later, on the loop's `Connections` tick. A connection
+    whose only work is reset handlers is not closed for idleness, so their
+    work is not cut by the close. Handlers of streams that were never reset
+    stay as in 5.9.
+  - **The rule for handlers.** Check `c.disconnected` or use `c.alive()`.
+    A write more than 5 s after the client left raises `ClientDisconnected`,
+    on both protocols. `w.drain()` to a client that left yields once and
+    after 5 s raises too, so a `write(); await drain()` loop cannot hold the
+    event loop. The check is one clock read in that call, no timer.
+    `respond()` and `end()` never raise for it, and a handler that only
+    works is never cut. A handler that ends with `ClientDisconnected` while
+    its client is gone ends quietly.
 
 ## 5. `TestClient` on the same client
 
@@ -542,9 +550,10 @@ new, so it has nothing to keep.
    followed.
 3. **An HTTP/2 `RST_STREAM` is a signal to the handler, not a cancel.**
    5.9 cancelled the handler of a reset stream. 5.10 follows Go: the
-   handler sees `c.disconnected`, runs to its end, and still counts
-   against the stream limit (section 4). The rapid-reset budget stays as
-   it is.
+   handler sees `c.disconnected` and runs to its end. A connection keeps at
+   most 64 such handlers (the oldest is cancelled past that), and a write
+   or drain more than 5 s after the client left raises `ClientDisconnected`
+   (section 4). The rapid-reset budget stays as it is.
 4. **`iter_events`.** The client's `Response.iter_events` follows WHATWG
    exactly, with `max_event_bytes`. `TestStreamResponse.iter_events`
    shipped in 5.9 with the old rules, so in 5.x it keeps the 5.9 output.

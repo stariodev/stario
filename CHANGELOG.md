@@ -167,18 +167,33 @@ What the client does not do, so an app has to:
     `async with` and `async for` forms work as before);
   - the handler runs to its end: a form POST is not cut off between two
     steps, and the code after a `while not c.disconnected:` loop runs;
-  - its writes go nowhere and raise nothing, and a body read fails with
-    `ClientDisconnected`, as on an HTTP/1.1 disconnect;
-  - a handler that still runs counts against the HTTP/2 stream limit
-    (256), also after its stream closed, as in Go. Past the limit, a new
-    stream is refused with `REFUSED_STREAM`, which a client may retry.
-    The rapid-reset budget (CVE-2023-44487, CVE-2025-8671) stays.
+  - its writes go nowhere, and a body read raises `ClientDisconnected`, as
+    on an HTTP/1.1 disconnect.
 
-  One rule for handlers on both protocols: check `c.disconnected` or use
-  `c.alive()`. A handler that keeps calling `w.write()` more than 5 seconds
-  after its client left is cancelled. Before, an HTTP/1.1 handler such as
-  `while True: w.write(...)` ran for ever. A handler that only works, or
-  ends with `respond()` / `end()`, is never cut.
+  One connection holds at most 64 handlers of reset streams that still run.
+  A reset past that cancels the oldest of them, as 5.9 did to every one. New
+  streams are never refused for them, so a client that stays inside the 256
+  stream limit is never refused. The rapid-reset budget (CVE-2023-44487,
+  CVE-2025-8671) and its GOAWAY stay. When the connection closes, its reset
+  handlers still running are cancelled 5 s later.
+- **A write more than 5 s after the client left raises
+  `ClientDisconnected`,** on both protocols. Before that, writes to a client
+  that left do nothing. `await w.drain()` to a client that left yields to
+  the event loop once, and after 5 s raises `ClientDisconnected` too. So a
+  `while True: w.write(...); await w.drain()` loop can no longer hold the
+  event loop, and a handler that streams on without checking ends. A
+  handler that ends with `ClientDisconnected` while its client is gone is a
+  quiet end: no error is logged. `respond()` and `end()` never raise for it.
+  The rule for streaming handlers: check `c.disconnected` or use
+  `c.alive()`. HTTP/1.1 otherwise keeps 5.9's behaviour: no cancel.
+- **At an HTTP/2 reset, `except asyncio.CancelledError` in a handler no
+  longer runs,** because nothing cancels it (unless it waits in
+  `c.alive()`). Its `finally` runs when the handler ends.
+- **The span of a reset request gets `request.client_left` only when the
+  handler did not answer** (or ended with `ClientDisconnected`). A handler
+  that answers after the reset leaves a span without that attribute and
+  without a status code: its response went nowhere. 5.9 cancelled such a
+  handler and always set the attribute.
 - **Free-threading fixes.** The llhttp settings are built once, at import,
   and the shutdown flag is atomic. The import graph has no cycle, so a
   first use from two threads cannot deadlock. Outgoing connections of a
