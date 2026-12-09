@@ -3,7 +3,7 @@
 On a free-threaded build every reference-count write to an object that
 several threads use is an atomic add on one cache line. A request that
 reaches such an object from N loops at once pays for it N times over:
-`benchmarks/client/lookup.py` measures ~1.4 us a touch with 8 threads.
+docs/client-design.md, section 7, gives ~1.4 us a touch with 8 threads.
 
 This script sends requests through a `Client` to a Stario app on loopback,
 records every line of Python that runs during the last of them
