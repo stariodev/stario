@@ -79,7 +79,7 @@ async def waiting(deadline: Deadline, awaitable: Any, *, idle: bool = True) -> A
     finally:
         deadline.task = None
         deadline.idle_on = True
-    if idle and deadline.gap_passed():  # the wait itself was longer than idle_timeout
+    if idle and deadline.gap_passed():  # the wait itself was longer than stall_timeout
         raise timeout_error(deadline)
     return result
 
@@ -100,7 +100,7 @@ def timeout_error(deadline: Deadline, *, ended: bool = False) -> TimeoutError:
         )
     if deadline.fired == 2:  # FIRED_IDLE
         return TimeoutError(
-            f"No bytes moved for {deadline.idle}s (idle_timeout); the exchange was ended."
+            f"No bytes moved for {deadline.idle}s (stall_timeout); the exchange was ended."
         )
     if ended:
         return TimeoutError(

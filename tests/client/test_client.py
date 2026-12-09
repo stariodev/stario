@@ -123,7 +123,8 @@ async def test_raise_for_status_on_a_stream_before_its_body_is_read() -> None:
         await response.body()
         with pytest.raises(StatusError) as info:
             response.raise_for_status()
-        assert str(info.value).endswith("x" * 500 + "...")
+        assert str(info.value) == f"503 {response.reason_phrase}"  # never the body
+        assert info.value.response.text == "x" * 2000
 
 
 async def test_derive_shares_the_transport_with_other_policy() -> None:
@@ -901,8 +902,8 @@ async def test_a_call_timeout_overrides_and_none_means_none() -> None:
 
 async def test_idle_timeout_is_the_longest_gap() -> None:
     async with client(slow_app([]), timeout=None) as api:
-        async with api.stream("GET", "/drip", idle_timeout=3.0) as ok:
+        async with api.stream("GET", "/drip", stall_timeout=3.0) as ok:
             assert await ok.body() == b"." * 10
-        with pytest.raises(TimeoutError, match="idle_timeout"):
-            async with api.stream("GET", "/drip", idle_timeout=1.0) as stalled:
+        with pytest.raises(TimeoutError, match="stall_timeout"):
+            async with api.stream("GET", "/drip", stall_timeout=1.0) as stalled:
                 await stalled.body()

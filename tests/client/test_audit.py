@@ -96,8 +96,10 @@ async def test_a_charset_python_cannot_use_reads_as_utf8(charset: bytes) -> None
     client = Client(transport=Canned(answer(head, "zażółć\n".encode())))
     response = await client.get("http://h/")
     assert response.text == "zażółć\n"
-    with pytest.raises(StatusError, match="zażółć"):
+    with pytest.raises(StatusError) as info:
         response.raise_for_status()
+    assert "zażółć" not in str(info.value)  # the body stays on `exc.response`
+    assert info.value.response.text == "zażółć\n"
     async with client.stream("GET", "http://h/") as streamed:
         assert [line async for line in streamed.iter_lines()] == ["zażółć"]
 

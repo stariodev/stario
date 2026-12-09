@@ -35,7 +35,7 @@ structure comes from Go's `net/http`.
 | Go | Proxies come from the environment. | The same, with `trust_env=False` to turn it off. |
 | Go | HTTP/2 over TLS by default. Pings are off, so a connection can die silently. | HTTP/2 over TLS by default, pings on. |
 | Go | Compression is transparent unless the caller set `Accept-Encoding`. | A known `Content-Encoding` is always decoded, as httpx does. `TestClient` already promised that. The transport adds `Accept-Encoding` unless the caller set it. |
-| httpx | `Timeout(5.0)` applies to each connect, read and write. A slow drip never times out. | A total `timeout` and a separate `idle_timeout`. |
+| httpx | `Timeout(5.0)` applies to each connect, read and write. A slow drip never times out. | A total `timeout` and a separate `stall_timeout`. |
 | httpx | Sync and async clients, 20+ exceptions, `Limits`, `mounts`, hooks, `auth` flows. | Async only, 5 errors, one limit, middleware in place of hooks and auth. |
 
 ## 3. Public surface
@@ -93,7 +93,7 @@ one reader, as `max_response_bytes` bounds one whole body.
 | --- | --- | --- |
 | `base_url`, `headers`, `params` | none | Merged into every request. |
 | `timeout` | 30 s | One whole exchange. `None` is allowed and has to be written. |
-| `idle_timeout` | none | The longest gap between bytes, for long streams that must not stall. |
+| `stall_timeout` | none | The longest gap between bytes, for long streams that must not stall. |
 | `follow_redirects` | `False` | `True`, or a function `(next_request, history) -> bool`. |
 | `max_redirects` | 10 | Redirects followed, as in httpx. Go stops after 10 requests, which is 9 redirects: ours is one more. |
 | `cookies` | none | `True` for a jar in memory, or a `CookieJar`. Every loop shares the jar. |

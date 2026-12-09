@@ -35,13 +35,13 @@ from stario.http.client import (
     Client,
     ClientError,
     CookieJar,
-    ForeignLoopError,
     Request,
     Response,
     Transport,
 )
 from stario.http.client import _transport as transport_module
 from stario.http.client._client import is_shared
+from stario.http.client._errors import _ForeignLoopError
 from stario.http.client._h1 import wire_target
 from stario.http.client._url import absolute_url, urllib_absolute_url
 from stario.http.compression import CompressionConfig
@@ -466,7 +466,7 @@ async def test_a_response_is_read_and_closed_on_its_own_loop(
         async with client.stream("GET", "/") as response:
             for call in (response.body, response.aclose):
                 failure = _elsewhere(call)
-                assert isinstance(failure, ForeignLoopError)
+                assert isinstance(failure, _ForeignLoopError)
                 assert "another event loop" in str(failure)
             assert await response.body() == b"hello" * 1000
         assert (await client.get("/")).text == "hello" * 1000
@@ -516,7 +516,7 @@ async def test_a_refused_close_never_hides_the_owners_close(no_leaks: None) -> N
         def elsewhere() -> None:
             try:
                 asyncio.run(response.aclose())
-            except ForeignLoopError:
+            except _ForeignLoopError:
                 pass
             finally:
                 settled.set()
@@ -594,10 +594,10 @@ async def test_a_foreign_read_leaves_the_owners_body_whole(
         ) as client,
         client.stream("GET", "/", headers={"accept-encoding": "zstd"}) as response,
     ):
-        assert response.headers.get("content-encoding") == "zstd"
+        assert response.decoded_from == "zstd"
         reader, got = await _owner_starts(response, path)
         failure = _elsewhere(_foreign(response, path))
-        assert isinstance(failure, ForeignLoopError), failure
+        assert isinstance(failure, _ForeignLoopError), failure
         got.extend([item async for item in reader])
         if path == "iter_lines":
             assert "\n".join(got) + "\n" == _LINES.decode()
@@ -715,7 +715,7 @@ async def test_a_stream_block_left_from_another_loop_is_refused(
         async def leave() -> None:
             await block.__aexit__(None, None, None)
 
-        assert isinstance(_elsewhere(leave), ForeignLoopError)
+        assert isinstance(_elsewhere(leave), _ForeignLoopError)
         await block.__aexit__(None, None, None)  # the owner's own exit
         assert response._closed
         # The one connection is free again: the next request runs.

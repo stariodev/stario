@@ -70,9 +70,9 @@ class Canned:
             stream = start_request(protocol, request)
             if stream is not None:
                 await send_chunks(
-                    protocol, stream, request.deadline, request.idle_timeout
+                    protocol, stream, request.deadline, request.stall_timeout
                 )
-            await body.head(request.deadline, request.idle_timeout)
+            await body.head(request.deadline, request.stall_timeout)
         except BaseException:
             await body.close(request.deadline)
             raise

@@ -78,10 +78,10 @@ async def test_a_stall_in_the_middle_of_the_body_hits_idle_timeout() -> None:
     async with (
         serve_raw(half_body) as raw,
         Client(base_url=raw.base) as api,
-        api.stream("GET", "/", idle_timeout=4.0) as r,
+        api.stream("GET", "/", stall_timeout=4.0) as r,
     ):
         t0 = loop.time()
-        with pytest.raises(TimeoutError, match="idle_timeout"):
+        with pytest.raises(TimeoutError, match="stall_timeout"):
             await r.body()
         assert_on_time(loop.time() - t0, 4.0)
 
@@ -97,7 +97,7 @@ async def test_a_slow_drip_never_beats_the_whole_timeout() -> None:
     loop = asyncio.get_running_loop()
     async with (
         serve_raw(drip) as raw,
-        Client(base_url=raw.base, idle_timeout=2.0) as api,
+        Client(base_url=raw.base, stall_timeout=2.0) as api,
     ):
         t0 = loop.time()
         with pytest.raises(TimeoutError, match=r"No complete response within 6\.0s"):
@@ -153,9 +153,9 @@ async def test_the_exchange_deadline_also_covers_sending_the_body() -> None:
             await api.post("/", content=stalled_upload(), timeout=4.0)
         assert_on_time(loop.time() - t0, 4.0)
         t0 = loop.time()
-        with pytest.raises(TimeoutError, match="idle_timeout"):
+        with pytest.raises(TimeoutError, match="stall_timeout"):
             async with api.stream(
-                "POST", "/", content=stalled_upload(), idle_timeout=2.0
+                "POST", "/", content=stalled_upload(), stall_timeout=2.0
             ):
                 pass
         assert_on_time(loop.time() - t0, 2.0)
@@ -578,10 +578,10 @@ async def test_a_gap_shorter_than_a_tick_but_over_idle_timeout_is_cut() -> None:
     async with (
         serve_raw(_trickle(0.9)) as raw,
         Client(base_url=raw.base, timeout=None) as api,
-        api.stream("GET", "/", idle_timeout=0.5) as r,
+        api.stream("GET", "/", stall_timeout=0.5) as r,
     ):
         t0 = loop.time()
-        with pytest.raises(TimeoutError, match="idle_timeout"):
+        with pytest.raises(TimeoutError, match="stall_timeout"):
             await r.body()
         assert_on_time(loop.time() - t0, 0.5)
 
@@ -590,7 +590,7 @@ async def test_gaps_under_idle_timeout_are_never_cut() -> None:
     async with (
         serve_raw(_trickle(0.3, 12)) as raw,
         Client(base_url=raw.base, timeout=None) as api,
-        api.stream("GET", "/", idle_timeout=0.5) as r,
+        api.stream("GET", "/", stall_timeout=0.5) as r,
     ):
         assert await r.body() == b"x" * 12
 
@@ -603,8 +603,8 @@ async def test_idle_timeout_is_at_most_one_tick_late(idle: float) -> None:
         Client(base_url=raw.base, timeout=None) as api,
     ):
         t0 = loop.time()
-        with pytest.raises(TimeoutError, match="idle_timeout"):
-            async with api.stream("GET", "/", idle_timeout=idle):
+        with pytest.raises(TimeoutError, match="stall_timeout"):
+            async with api.stream("GET", "/", stall_timeout=idle):
                 pass
         assert_on_time(loop.time() - t0, idle)
 
@@ -621,8 +621,8 @@ async def test_the_idle_timeout_also_cuts_a_slow_upload() -> None:
         Client(base_url=raw.base, timeout=None) as api,
     ):
         t0 = loop.time()
-        with pytest.raises(TimeoutError, match="idle_timeout"):
-            async with api.stream("POST", "/", content=upload(), idle_timeout=0.5):
+        with pytest.raises(TimeoutError, match="stall_timeout"):
+            async with api.stream("POST", "/", content=upload(), stall_timeout=0.5):
                 pass
         # The first chunk goes out at once; the 0.9 s gap after it is cut.
         assert_on_time(loop.time() - t0, 0.5)

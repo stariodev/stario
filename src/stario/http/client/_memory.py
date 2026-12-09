@@ -255,6 +255,9 @@ class AppTransport:
             "write_timeout": p.write_timeout,
         }
 
+    # `TestClient` keeps the 5.9 headers of a decoded response.
+    _keep_encoding = False
+
     def _host(self, request: Request) -> str | None:
         """Hook: a `Host` line other than the URL's authority (None: the URL's)."""
         return None
@@ -296,9 +299,9 @@ class AppTransport:
             self._after_send(body)
             if stream is not None:
                 await send_chunks(
-                    client, stream, request.deadline, request.idle_timeout
+                    client, stream, request.deadline, request.stall_timeout
                 )
-            await body.head(request.deadline, request.idle_timeout)
+            await body.head(request.deadline, request.stall_timeout)
         except BaseException:
             await body.close(request.deadline, failed=True)
             raise
@@ -310,6 +313,7 @@ class AppTransport:
             request=request,
             http_version=client.http_version or "HTTP/1.1",
             body=body,
+            keep_encoding=self._keep_encoding,
         )
 
     async def _call_h2(self, request: Request) -> Response:
@@ -332,9 +336,9 @@ class AppTransport:
             self._after_send(body)
             if upload is not None:
                 await send_h2_body(
-                    stream, upload, request.deadline, request.idle_timeout
+                    stream, upload, request.deadline, request.stall_timeout
                 )
-            await body.head(request.deadline, request.idle_timeout)
+            await body.head(request.deadline, request.stall_timeout)
         except BaseException:
             if body is not None:
                 await body.close(request.deadline, failed=True)
@@ -349,6 +353,7 @@ class AppTransport:
             request=request,
             http_version="HTTP/2",
             body=body,
+            keep_encoding=self._keep_encoding,
         )
 
     async def aclose(self) -> None:

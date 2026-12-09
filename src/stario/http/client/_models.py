@@ -70,9 +70,9 @@ class Request:
         "deadline",
         "first_url",
         "headers",
-        "idle_timeout",
         "method",
         "span",
+        "stall_timeout",
         "timeout",
         "url",
     )
@@ -85,7 +85,7 @@ class Request:
         headers: Headers | None = None,
         content: bytes | AsyncIterable[bytes] | None = None,
         timeout: float | None = None,
-        idle_timeout: float | None = None,
+        stall_timeout: float | None = None,
         deadline: float | None = None,
         span: Any = None,
         first_url: str | None = None,
@@ -96,7 +96,7 @@ class Request:
         self.headers = headers if headers is not None else Headers()
         self.content = content
         self.timeout = timeout
-        self.idle_timeout = idle_timeout
+        self.stall_timeout = stall_timeout
         self.deadline = deadline
         self.span = span
 
@@ -341,12 +341,16 @@ def _deflate_wbits(head: bytes) -> int:
     return -zlib.MAX_WBITS
 
 
+def encoding_of(headers: Headers) -> str | None:
+    """The known `Content-Encoding` (gzip, deflate, br, zstd); None for identity or unknown ones."""
+    encoding = (headers.get("content-encoding") or "").strip().lower()
+    return encoding if encoding in ("gzip", "deflate", "br", "zstd") else None
+
+
 def decoder_for(headers: Headers) -> _Decoder | None:
     """A decoder for a known `Content-Encoding`; None for identity or unknown ones."""
-    encoding = (headers.get("content-encoding") or "").strip().lower()
-    if encoding in ("gzip", "deflate", "br", "zstd"):
-        return _Decoder(encoding)
-    return None
+    encoding = encoding_of(headers)
+    return _Decoder(encoding) if encoding is not None else None
 
 
 class Response:
@@ -355,13 +359,16 @@ class Response:
     A whole request (`client.get`, …) returns it with `content` read. A
     `client.stream` block yields it at the headers; read the rest with
     `body`, `iter_bytes`, `iter_lines` or `iter_events`. Known
-    `Content-Encoding`s are decoded, and when the first body byte arrives
-    `Content-Encoding` and `Content-Length` leave `headers` (they described
-    the encoded body), as in Go; `decoded_from` then names the encoding
-    (`"gzip"`, `"br"`, ...) and is None for a body that was not decoded.
+    `Content-Encoding`s are decoded. When the headers arrive, for a response
+    that can have a body (not HEAD, 204 or 304), `Content-Encoding` and
+    `Content-Length` leave `headers` (they described the encoded body), as
+    in Go, and `decoded_from` names the encoding (`"gzip"`, `"br"`, ...);
+    it is None for a body that is not decoded.
     """
 
     __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
+
+    decoded_from: str | None
 
     __slots__ = (
         "_body",
@@ -373,7 +380,6 @@ class Response:
         "_ended",
         "_events",
         "_idle",
-        "_keep_encoding",
         "_line_queue",
         "_lines",
         "_lines_decoder",
@@ -398,6 +404,7 @@ class Response:
         http_version: str = "HTTP/1.1",
         body: Body | None = None,
         content: bytes | None = None,
+        keep_encoding: bool = False,
     ) -> None:
         self.status_code = status_code
         self.headers = headers
@@ -406,7 +413,23 @@ class Response:
         self.http_version = http_version
         self.history: list[Response] = []
         self.elapsed = timedelta(0)
-        self._start_body(body, content, request.deadline, request.idle_timeout)
+        self._start_body(body, content, request.deadline, request.stall_timeout)
+        # Decided here, when the headers arrive, for any response that can
+        # have a body (not HEAD, 204 or 304): the body is decoded, so the two
+        # headers that described the encoded body go (as in Go). The decoder
+        # itself is built at the first body byte, so an empty body never fails.
+        # `keep_encoding`: TestClient keeps the 5.9 headers.
+        if (
+            body is not None
+            and request.method != "HEAD"
+            and status_code not in (204, 304)
+        ):
+            encoding = encoding_of(headers)
+            if encoding is not None:
+                self.decoded_from = encoding
+                if not keep_encoding:
+                    headers.remove("content-encoding")
+                    headers.remove("content-length")
 
     def _start_body(
         self,
@@ -427,8 +450,7 @@ class Response:
         # The encoding the client decoded the body from, if it did: the
         # `Content-Encoding` and `Content-Length` headers are then removed
         # from `headers` (as Go does), so that they describe the body in hand.
-        self.decoded_from: str | None = None
-        self._keep_encoding = False  # TestClient keeps the 5.9 headers
+        self.decoded_from = None
         self._ended = body is None
         self._closed = body is None
         # Read but not yet handed out: a reader that stops and starts again
@@ -527,15 +549,12 @@ class Response:
             if not raw:
                 continue
             if not self._decided:
-                # Decided at the first body byte: an empty body (HEAD, 204,
-                # 304) is never decoded.
-                self._decoder = decoder = decoder_for(self.headers)
+                # Decided at the first body byte: an empty body is never decoded.
+                encoding = self.decoded_from
+                self._decoder = decoder = (
+                    _Decoder(encoding) if encoding is not None else None
+                )
                 self._decided = True
-                if decoder is not None:
-                    self.decoded_from = decoder.encoding
-                    if not self._keep_encoding:
-                        self.headers.remove("content-encoding")
-                        self.headers.remove("content-length")
             if decoder is None:
                 return raw
             decoder.push(raw)
@@ -720,17 +739,16 @@ class Response:
         return set_cookie_values(self.headers.getlist("set-cookie"))
 
     def raise_for_status(self) -> Self:
+        """Raise `StatusError` on a 4xx or 5xx.
+
+        The message is the status and its reason only: a vendor's body can
+        echo a token, and messages end up in logs and spans. The body stays
+        on `exc.response` (read it first, inside a stream).
+        """
         if self.status_code >= 400:
-            message = f"{self.status_code} {self.reason_phrase}"
-            if self._content is not None:
-                # The body is shown only when it was read; a streamed body is
-                # left for the caller. A long body is cut to keep the message short.
-                body = self.text
-                if len(body) > 500:
-                    body = body[:500] + "..."
-                if body:
-                    message = f"{message}: {body}"
-            raise StatusError(message, response=self)
+            raise StatusError(
+                f"{self.status_code} {self.reason_phrase}".rstrip(), response=self
+            )
         return self
 
     def __repr__(self) -> str:

@@ -60,10 +60,10 @@ async def test_the_idle_timeout_on_a_real_clock(server: Served) -> None:  # noqa
     async with Client(base_url=server.base, transport=transport) as api:
         loop = asyncio.get_running_loop()
         async with api.stream(
-            "GET", "/drip", params={"n": "3", "gap": "60"}, idle_timeout=0.3
+            "GET", "/drip", params={"n": "3", "gap": "60"}, stall_timeout=0.3
         ) as r:
             started = loop.time()
-            with pytest.raises(TimeoutError, match="idle_timeout"):
+            with pytest.raises(TimeoutError, match="stall_timeout"):
                 await r.body()
             assert loop.time() - started < 1.5
         assert server.accepted == 1

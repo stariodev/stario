@@ -13,7 +13,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import timedelta
 from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urljoin, urlsplit
 
 from stario import __version__
@@ -71,20 +71,36 @@ class _Unset:
 UNSET: Any = new_shared(_Unset)
 
 # Dropped from a redirect that leaves the origin.
+if TYPE_CHECKING:
+    from typing import TypedDict, Unpack
+
+    class RequestKeywords(TypedDict, total=False):
+        """The keywords of `Client.request` after `method` and `url` (for the shortcuts)."""
+
+        params: QueryParamInput | None
+        headers: HeaderMap | None
+        cookies: CookieMap | None
+        json: Any | None
+        data: FormData | bytes | str | None
+        files: FileData | None
+        content: bytes | str | AsyncIterable[bytes] | None
+        follow_redirects: RedirectRule | None
+        timeout: float | None
+        stall_timeout: float | None
+        span: Any
+
+
 HOP_BODY_BYTES = 2048  # Go's maxBodySlurpSize
 _CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
 USER_AGENT = freeze(f"stario/{__version__}")
 
 
-def merge_headers(target: Headers, incoming: HeaderMap | None) -> None:
+def _merge_headers(target: Headers, incoming: HeaderMap | None) -> None:
     """Merge fields into `target`; later values replace earlier ones for the same name."""
     if incoming is None:
         return
     for name, value in incoming.items():
         target.set(name, value)
-
-
-merge_headers.__module__ = "stario.http.client"
 
 
 def is_shared(shared: bool | None) -> bool:
@@ -115,7 +131,7 @@ class Client(metaclass=Shared):
       redirect that leaves the origin does not carry them.
     - `timeout`: seconds for one whole exchange (redirects and body
       included); `None` means none.
-    - `idle_timeout`: the longest gap between bytes (default: no limit).
+    - `stall_timeout`: the longest gap between bytes (default: no limit).
     - `follow_redirects`: off by default; `True`, or a function
       `(next_request, history) -> bool`. `max_redirects` (10) counts the redirects
       followed, as httpx does (Go stops after 10 requests, 9 redirects).
@@ -147,7 +163,7 @@ class Client(metaclass=Shared):
         headers: HeaderMap | None = None,
         params: QueryParamInput | None = None,
         timeout: float | None = DEFAULT_TIMEOUT,
-        idle_timeout: float | None = None,
+        stall_timeout: float | None = None,
         follow_redirects: RedirectRule = False,
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
         cookies: bool | CookieStore | None = None,
@@ -169,7 +185,7 @@ class Client(metaclass=Shared):
         self.base_url = keep(base_url)
         self._prefix = keep(url_prefix(base_url)) if base_url else ""
         default_headers = Headers()
-        merge_headers(default_headers, headers)
+        _merge_headers(default_headers, headers)
         # Kept as pairs: a Headers object is not shared between requests.
         self._headers: tuple[tuple[bytes, bytes], ...] = keep(
             tuple(default_headers.unsafe_items())
@@ -180,7 +196,7 @@ class Client(metaclass=Shared):
             keep(tuple(expand_pairs(params))) if params is not None else None
         )
         self.timeout = keep(timeout)
-        self.idle_timeout = keep(idle_timeout)
+        self.stall_timeout = keep(stall_timeout)
         self.follow_redirects = follow_redirects
         self.max_redirects = keep(max_redirects)
         self.cookies: CookieStore | None = (
@@ -235,7 +251,7 @@ class Client(metaclass=Shared):
             "headers": Headers({k: v for k, v in self._headers}),
             "params": self.params,
             "timeout": self.timeout,
-            "idle_timeout": self.idle_timeout,
+            "stall_timeout": self.stall_timeout,
             "follow_redirects": self.follow_redirects,
             "max_redirects": self.max_redirects,
             "cookies": self.cookies,
@@ -289,7 +305,7 @@ class Client(metaclass=Shared):
         files: FileData | None = None,
         content: bytes | str | AsyncIterable[bytes] | None = None,
         timeout: float | None = UNSET,
-        idle_timeout: float | None = UNSET,
+        stall_timeout: float | None = UNSET,
         span: Any = None,
     ) -> Request:
         """The `Request` a method call would send (cookies are added per hop)."""
@@ -302,7 +318,7 @@ class Client(metaclass=Shared):
         request_headers = Headers()
         for name, value in self._headers:
             request_headers.unsafe_add(name, value)
-        merge_headers(request_headers, headers)
+        _merge_headers(request_headers, headers)
         body: bytes | AsyncIterable[bytes] | None
         if content is not None and not isinstance(content, (bytes, str)):
             body, content_type = content, None
@@ -319,7 +335,9 @@ class Client(metaclass=Shared):
             headers=request_headers,
             content=body if body != b"" else None,
             timeout=self.timeout if timeout is UNSET else timeout,
-            idle_timeout=self.idle_timeout if idle_timeout is UNSET else idle_timeout,
+            stall_timeout=self.stall_timeout
+            if stall_timeout is UNSET
+            else stall_timeout,
             span=span,
         )
 
@@ -414,17 +432,21 @@ class Client(metaclass=Shared):
             return None
         method, content = request.method, request.content
         status = response.status_code
-        # Go's rule (client.go redirectBehavior; RFC 9110 sections 15.4.2 and
-        # 15.4.3): 301 and 302 turn any method but GET and HEAD into a GET with
-        # no body, so a PUT body never follows a 302 to another origin. 303
-        # turns any method but HEAD into a GET.
+        # Go's rule (client.go redirectBehavior): 301 and 302 turn any method
+        # but GET and HEAD into a GET with no body, so a PUT body never follows
+        # a 302 to another origin. 303 turns any method but HEAD into a GET.
+        # QUERY is safe and idempotent: on 301 and 302 it keeps its method and
+        # a bytes body (a GET would be another request); a 303 still makes it
+        # a GET.
         if status in (301, 302, 303):
-            if (status == 303 and method != "HEAD") or (
-                status != 303 and method not in ("GET", "HEAD")
-            ):
+            if status == 303:
+                if method != "HEAD":
+                    method = "GET"
+            elif method not in ("GET", "HEAD", "QUERY"):
                 method = "GET"
-            content = None
-        elif content is not None and not isinstance(content, bytes):
+            if method != "QUERY":
+                content = None
+        if content is not None and not isinstance(content, bytes):
             return None  # a streamed body cannot be sent again
         headers = Headers()
         if self._leaves_origin(request.url, target):
@@ -465,7 +487,7 @@ class Client(metaclass=Shared):
             headers=headers,
             content=content,
             timeout=request.timeout,
-            idle_timeout=request.idle_timeout,
+            stall_timeout=request.stall_timeout,
             deadline=request.deadline,
             span=request.span,
             first_url=request.first_url or request.url,
@@ -588,9 +610,14 @@ class Client(metaclass=Shared):
         content: bytes | str | AsyncIterable[bytes] | None = None,
         follow_redirects: RedirectRule | None = None,
         timeout: float | None = UNSET,
+        stall_timeout: float | None = UNSET,
         span: Any = None,
     ) -> Response:
-        """Send a request and return the response with its body read."""
+        """Send a request and return the response with its body read.
+
+        `timeout` covers the whole exchange, `stall_timeout` the longest gap
+        between bytes (both default to the client's).
+        """
         request = self.build_request(
             method,
             url,
@@ -601,6 +628,7 @@ class Client(metaclass=Shared):
             files=files,
             content=content,
             timeout=timeout,
+            stall_timeout=stall_timeout,
             span=span,
         )
         follow = self.follow_redirects if follow_redirects is None else follow_redirects
@@ -648,14 +676,14 @@ class Client(metaclass=Shared):
         content: bytes | str | AsyncIterable[bytes] | None = None,
         follow_redirects: RedirectRule | None = None,
         timeout: float | None = UNSET,
-        idle_timeout: float | None = UNSET,
+        stall_timeout: float | None = UNSET,
         span: Any = None,
     ) -> AbstractAsyncContextManager[Response]:
         """Yield the response at its headers; read the body inside the block.
 
         Leaving the block (or cancelling the task) ends the exchange; on
         HTTP/1.1 the connection closes. `timeout` covers the whole block's
-        reading, `idle_timeout` each gap between bytes.
+        reading, `stall_timeout` each gap between bytes.
         """
         return _StreamBlock(
             self._stream(
@@ -670,7 +698,7 @@ class Client(metaclass=Shared):
                 content=content,
                 follow_redirects=follow_redirects,
                 timeout=timeout,
-                idle_timeout=idle_timeout,
+                stall_timeout=stall_timeout,
                 span=span,
             )
         )
@@ -690,7 +718,7 @@ class Client(metaclass=Shared):
         content: bytes | str | AsyncIterable[bytes] | None = None,
         follow_redirects: RedirectRule | None = None,
         timeout: float | None = UNSET,
-        idle_timeout: float | None = UNSET,
+        stall_timeout: float | None = UNSET,
         span: Any = None,
     ) -> AsyncGenerator[Response]:
         """The generator behind `stream`."""
@@ -704,7 +732,7 @@ class Client(metaclass=Shared):
             files=files,
             content=content,
             timeout=timeout,
-            idle_timeout=idle_timeout,
+            stall_timeout=stall_timeout,
             span=span,
         )
         follow = self.follow_redirects if follow_redirects is None else follow_redirects
@@ -744,30 +772,30 @@ class Client(metaclass=Shared):
         if step is not None:
             step.end()
 
-    # --- Shortcuts: same keyword arguments as `request` ---
+    # --- Shortcuts: the keyword arguments of `request`, checked by the type checker ---
 
-    async def get(self, url: str, **kwargs: Any) -> Response:
+    async def get(self, url: str, **kwargs: Unpack[RequestKeywords]) -> Response:
         return await self.request("GET", url, **kwargs)
 
-    async def query(self, url: str, **kwargs: Any) -> Response:
+    async def query(self, url: str, **kwargs: Unpack[RequestKeywords]) -> Response:
         return await self.request("QUERY", url, **kwargs)
 
-    async def head(self, url: str, **kwargs: Any) -> Response:
+    async def head(self, url: str, **kwargs: Unpack[RequestKeywords]) -> Response:
         return await self.request("HEAD", url, **kwargs)
 
-    async def post(self, url: str, **kwargs: Any) -> Response:
+    async def post(self, url: str, **kwargs: Unpack[RequestKeywords]) -> Response:
         return await self.request("POST", url, **kwargs)
 
-    async def put(self, url: str, **kwargs: Any) -> Response:
+    async def put(self, url: str, **kwargs: Unpack[RequestKeywords]) -> Response:
         return await self.request("PUT", url, **kwargs)
 
-    async def patch(self, url: str, **kwargs: Any) -> Response:
+    async def patch(self, url: str, **kwargs: Unpack[RequestKeywords]) -> Response:
         return await self.request("PATCH", url, **kwargs)
 
-    async def delete(self, url: str, **kwargs: Any) -> Response:
+    async def delete(self, url: str, **kwargs: Unpack[RequestKeywords]) -> Response:
         return await self.request("DELETE", url, **kwargs)
 
-    async def options(self, url: str, **kwargs: Any) -> Response:
+    async def options(self, url: str, **kwargs: Unpack[RequestKeywords]) -> Response:
         return await self.request("OPTIONS", url, **kwargs)
 
 
@@ -845,7 +873,7 @@ bearer.__module__ = "stario.http.client"
 # What `derive()` takes.
 _DERIVE = frozenset(
     {
-        "base_url", "headers", "params", "timeout", "idle_timeout",
+        "base_url", "headers", "params", "timeout", "stall_timeout",
         "follow_redirects", "max_redirects", "cookies", "max_response_bytes",
         "middleware", "transport", "shared",
     }
@@ -899,7 +927,7 @@ class _StreamBlock:
 def _headers_of(headers: HeaderMap | None) -> Headers:
     """The headers the caller passed on one call, as `Headers`."""
     out = Headers()
-    merge_headers(out, headers)
+    _merge_headers(out, headers)
     return out
 
 

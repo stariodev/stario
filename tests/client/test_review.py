@@ -218,7 +218,7 @@ async def test_a_stalled_upload_times_out() -> None:
         assert loop.time() - start == pytest.approx(0.3, abs=0.05)
 
 
-async def test_a_stalled_upload_meets_the_idle_timeout() -> None:
+async def test_a_stalled_upload_meets_the_stall_timeout() -> None:
     app = App()
 
     async def sink(c: Context, w: Writer) -> None:
@@ -229,8 +229,8 @@ async def test_a_stalled_upload_meets_the_idle_timeout() -> None:
     transport = AppTransport(app)
     async with Client(base_url="https://a.test", transport=transport) as api:
         start = loop.time()
-        with pytest.raises(TimeoutError, match="idle"):
-            async with api.stream("POST", "/", content=stalls(), idle_timeout=0.5):
+        with pytest.raises(TimeoutError, match="stall"):
+            async with api.stream("POST", "/", content=stalls(), stall_timeout=0.5):
                 pass
         assert loop.time() - start == pytest.approx(0.5, abs=0.05)
 
@@ -274,15 +274,15 @@ async def test_leaving_a_stream_is_bounded_without_a_timeout() -> None:
     assert state["task"].done()
 
 
-async def test_an_idle_error_is_reported_at_once() -> None:
+async def test_a_stall_error_is_reported_at_once() -> None:
     state: dict[str, asyncio.Task] = {}
     loop = asyncio.get_running_loop()
     async with Client(
         base_url="https://a.test", transport=AppTransport(deaf_app(state)), timeout=1.5
     ) as api:
         start = loop.time()
-        with pytest.raises(TimeoutError, match="idle"):
-            async with api.stream("GET", "/", idle_timeout=0.2) as response:
+        with pytest.raises(TimeoutError, match="stall"):
+            async with api.stream("GET", "/", stall_timeout=0.2) as response:
                 await response.body()
         assert loop.time() - start == pytest.approx(0.2, abs=0.05)
     assert state["task"].done()

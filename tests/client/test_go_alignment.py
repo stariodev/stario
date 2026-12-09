@@ -692,11 +692,11 @@ async def test_a_decoded_response_has_no_content_encoding_or_length(
         assert "content-encoding" not in r.headers
         assert "content-length" not in r.headers
         async with api.stream("GET", "/big", headers={"accept-encoding": coding}) as s:
-            assert s.decoded_from is None  # decided when the body starts
-            assert b"".join([p async for p in s.iter_bytes()]) == b"x" * 50_000
+            # Decided when the headers arrive, before any body byte.
             assert s.decoded_from == coding
             assert "content-encoding" not in s.headers
             assert "content-length" not in s.headers
+            assert b"".join([p async for p in s.iter_bytes()]) == b"x" * 50_000
 
 
 async def test_an_identity_response_keeps_its_headers() -> None:

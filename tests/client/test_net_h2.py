@@ -726,29 +726,29 @@ async def test_the_idle_timeout_is_per_stream(server: Served) -> None:
 
         async def busy() -> int:
             async with api.stream(
-                "GET", "/drip", params={"n": "12", "gap": "1"}, idle_timeout=4.0
+                "GET", "/drip", params={"n": "12", "gap": "1"}, stall_timeout=4.0
             ) as r:
                 return len(await r.body())
 
         async def silent() -> None:
             async with api.stream(
-                "GET", "/drip", params={"n": "2", "gap": "100"}, idle_timeout=4.0
+                "GET", "/drip", params={"n": "2", "gap": "100"}, stall_timeout=4.0
             ) as r:
                 await r.body()
 
         results = await asyncio.gather(busy(), silent(), return_exceptions=True)
         assert results[0] == 12
         assert isinstance(results[1], TimeoutError)
-        assert "idle_timeout" in str(results[1])
+        assert "stall_timeout" in str(results[1])
         assert server.accepted == 1
 
 
 async def test_the_idle_timeout_cuts_a_stalled_body(server: Served) -> None:
     async with h2c(server.base) as api:
         async with api.stream(
-            "GET", "/drip", params={"n": "3", "gap": "100"}, idle_timeout=5.0
+            "GET", "/drip", params={"n": "3", "gap": "100"}, stall_timeout=5.0
         ) as r:
-            with pytest.raises(TimeoutError, match="idle_timeout"):
+            with pytest.raises(TimeoutError, match="stall_timeout"):
                 await r.body()
         assert (await api.get("/tag")).status_code == 200
         assert server.accepted == 1

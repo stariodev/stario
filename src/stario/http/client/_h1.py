@@ -163,7 +163,7 @@ async def within(
     except TimeoutError:
         if is_idle:
             raise TimeoutError(
-                f"No bytes moved for {idle}s (idle_timeout); the exchange was ended."
+                f"No bytes moved for {idle}s (stall_timeout); the exchange was ended."
             ) from None
         raise TimeoutError from None
 
@@ -235,7 +235,7 @@ async def wait_progress(
         done, _ = await wait((future,), timeout=idle)
         if not done:
             raise TimeoutError(
-                f"No bytes arrived for {idle}s (idle_timeout); the exchange was ended."
+                f"No bytes arrived for {idle}s (stall_timeout); the exchange was ended."
             )
         return
     if timeout is None:

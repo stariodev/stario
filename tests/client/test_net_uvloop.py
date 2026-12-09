@@ -79,8 +79,8 @@ async def test_the_idle_timeout_fires_on_uvloop() -> None:
         Client(base_url=raw.base, timeout=None) as api,
     ):
         t0 = time.monotonic()
-        with pytest.raises(TimeoutError, match="idle_timeout"):
-            async with api.stream("GET", "/", idle_timeout=0.3):
+        with pytest.raises(TimeoutError, match="stall_timeout"):
+            async with api.stream("GET", "/", stall_timeout=0.3):
                 pass
         assert 0.3 <= time.monotonic() - t0 <= 1.3 + 0.5
 

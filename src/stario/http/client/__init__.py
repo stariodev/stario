@@ -21,12 +21,11 @@ from typing import TYPE_CHECKING
 from stario._lazy import install
 
 if TYPE_CHECKING:
-    from stario.http.client._client import Client, bearer, merge_headers
+    from stario.http.client._client import Client, bearer
     from stario.http.client._cookies import CookieJar
     from stario.http.client._errors import (
         ClientError,
         ConnectError,
-        ForeignLoopError,
         ProtocolError,
         ResponseTooLarge,
     )
@@ -49,11 +48,9 @@ install(
         "AppTransport": "stario.http.client._memory",
         "Client": "stario.http.client._client",
         "bearer": "stario.http.client._client",
-        "merge_headers": "stario.http.client._client",
         "CookieJar": "stario.http.client._cookies",
         "ClientError": "stario.http.client._errors",
         "ConnectError": "stario.http.client._errors",
-        "ForeignLoopError": "stario.http.client._errors",
         "ProtocolError": "stario.http.client._errors",
         "ResponseTooLarge": "stario.http.client._errors",
         "Request": "stario.http.client._models",
@@ -74,7 +71,6 @@ __all__ = [
     "ClientMiddleware",
     "ConnectError",
     "CookieJar",
-    "ForeignLoopError",
     "ProtocolError",
     "Request",
     "Response",
@@ -83,6 +79,5 @@ __all__ = [
     "StatusError",
     "Transport",
     "bearer",
-    "merge_headers",
     "tls_context",
 ]

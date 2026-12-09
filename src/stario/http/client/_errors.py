@@ -30,15 +30,19 @@ class ResponseTooLarge(ClientError):
     __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
 
 
-class ForeignLoopError(ClientError):
+class _ForeignLoopError(ClientError):
     """A response was read or closed on another event loop than the one that
-    sent its request. Nothing changed: the owning loop can still use it."""
+    sent its request. Nothing changed: the owning loop can still use it.
 
-    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
+    Private: it signals a programming bug, not a condition to handle, so the
+    public errors stay five. Catch `ClientError` if you must.
+    """
+
+    __module__ = "stario.http.client"  # shown beside the public errors
 
 
-def foreign_loop_error() -> ForeignLoopError:
-    return ForeignLoopError(
+def foreign_loop_error() -> _ForeignLoopError:
+    return _ForeignLoopError(
         "This response belongs to another event loop: its body is read, "
         "and the response closed, on the loop that sent the request.",
         help_text="Read the body there and hand the bytes on (Relay wakes "

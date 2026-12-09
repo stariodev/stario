@@ -698,12 +698,6 @@ def test_random_bodies_and_splits_decode_to_the_same_bytes(
             out.append(h2.data(1, wire[i : i + n]))
             i += n
         out.append(h2.data(1, b"", end=True))
-        response = Response(
-            200,
-            stream.headers or Headers(),
-            request=Request("GET", "https://example.com/"),
-            body=H2Body(stream),
-        )
 
         async def feed() -> None:
             blob = b"".join(out)
@@ -713,7 +707,13 @@ def test_random_bodies_and_splits_decode_to_the_same_bytes(
 
         feeder = asyncio.ensure_future(feed())
         await H2Body(stream).head(None, None)
-        response.headers = stream.headers or Headers()
+        # The response is made when the headers are in, as the transport does.
+        response = Response(
+            200,
+            stream.headers or Headers(),
+            request=Request("GET", "https://example.com/"),
+            body=H2Body(stream),
+        )
         got = await response.body()
         await feeder
         return got

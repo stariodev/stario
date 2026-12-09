@@ -68,7 +68,7 @@ DEFAULT_PING = 15.0
 # Methods that change nothing on the server; with an `Idempotency-Key` or
 # `X-Idempotency-Key` header any method counts. Retried once on a reused
 # connection that failed before any response byte (Go's isReplayable).
-_IDEMPOTENT = freeze(frozenset({"GET", "HEAD", "OPTIONS", "TRACE"}))
+_IDEMPOTENT = freeze(frozenset({"GET", "HEAD", "OPTIONS", "QUERY", "TRACE"}))
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _ids = itertools.count(1)
 _ids_lock = threading.Lock()
@@ -524,7 +524,7 @@ class Transport(metaclass=Shared):
         request.headers.setdefault("accept-encoding", ACCEPT_ENCODING)
         span = request.span
         deadline = Deadline(
-            request.deadline or 0.0, request.idle_timeout or 0.0, state.loop
+            request.deadline or 0.0, request.stall_timeout or 0.0, state.loop
         )
         state.watch(deadline)
         try:

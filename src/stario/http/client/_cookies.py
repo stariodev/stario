@@ -352,7 +352,7 @@ class CookieJar(Mapping[str, str]):
 
     __slots__ = ("_cookies", "_lock", "_order", "_public_suffix")
 
-    def __init__(self, public_suffix: Callable[[str], bool] | None = None) -> None:
+    def __init__(self, *, public_suffix: Callable[[str], bool] | None = None) -> None:
         if public_suffix is not None and not callable(public_suffix):
             raise TypeError("public_suffix must be a function (domain: str) -> bool.")
         self._public_suffix = public_suffix
