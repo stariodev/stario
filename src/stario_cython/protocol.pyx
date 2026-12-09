@@ -387,6 +387,11 @@ cdef int PAUSE_REJECTED = 8
 # Per-field overhead in the header budget (RFC 7541 §4.1 counts 32 octets),
 # so a byte limit also bounds how many fields a request can carry.
 cdef int HEADER_FIELD_OVERHEAD = 32
+# Chunk extensions on one chunk-size line, at most (as the client's
+# MAX_CHUNK_LINE). llhttp skips them without a bound: without this, one
+# line of `1;` plus 1 GiB is read in full for a 1-byte body
+# (CVE-2024-22019 class). Past it: 400 and close.
+cdef Py_ssize_t MAX_CHUNK_EXTENSIONS = 16 * 1024
 # Wait for the shutdown-notice PING ACK before the final GOAWAY (one RTT).
 cdef double H2_GOAWAY_GRACE = 1.0
 # HTTP/1 lingering close: read and drop input this long after the FIN.
@@ -505,6 +510,9 @@ cdef void _bind_settings() except *:
     settings.on_headers_complete = _cb_headers_complete
     settings.on_body = _cb_body
     settings.on_message_complete = _cb_message_complete
+    settings.on_chunk_header = _cb_chunk_header
+    settings.on_chunk_extension_name = _cb_chunk_extension
+    settings.on_chunk_extension_value = _cb_chunk_extension
     _SETTINGS = settings
 
 
@@ -569,6 +577,19 @@ cdef int _cb_body(llhttp_t* parser, const char* at, size_t length) noexcept:
 cdef int _cb_message_complete(llhttp_t* parser) noexcept:
     cdef CHttpProtocol proto = <CHttpProtocol>stario_parser_get_data(parser)
     proto._on_message_complete()
+    return -1 if proto.rejected else 0
+
+
+cdef int _cb_chunk_header(llhttp_t* parser) noexcept:
+    # The chunk-size line ended: the next line counts its extensions afresh.
+    cdef CHttpProtocol proto = <CHttpProtocol>stario_parser_get_data(parser)
+    proto.h1_chunk_ext = 0
+    return -1 if proto.rejected else 0
+
+
+cdef int _cb_chunk_extension(llhttp_t* parser, const char* at, size_t length) noexcept:
+    cdef CHttpProtocol proto = <CHttpProtocol>stario_parser_get_data(parser)
+    proto._on_chunk_extension(length)
     return -1 if proto.rejected else 0
 
 
@@ -1117,6 +1138,8 @@ cdef class CHttpProtocol(HttpConnection):
     cdef bint h1_headers_too_large
     # Set at headers-complete: later header callbacks are chunked trailers.
     cdef bint h1_in_trailers
+    # Chunk-extension bytes on the current chunk-size line.
+    cdef Py_ssize_t h1_chunk_ext
     cdef int deferred_status
     cdef list _write_waiters
     # Bound once per connection: skips a method lookup on every request.
@@ -2154,6 +2177,7 @@ cdef class CHttpProtocol(HttpConnection):
         self.header_timeout_reset = True
         self.h1_headers_too_large = False
         self.h1_in_trailers = False
+        self.h1_chunk_ext = 0
 
     cdef void _on_url(self, const char* at, size_t length) noexcept:
         if self.rejected or self.reading_exchange is None:
@@ -2340,6 +2364,19 @@ cdef class CHttpProtocol(HttpConnection):
             # Deferred-body progress: re-arm on the next sweep, no loop.time().
             self.timeout_deadline = 0.0
         if self.reading_exchange.c_feed(at, length) != 0:
+            self._protocol_error(400, "Invalid HTTP request")
+
+    cdef void _on_chunk_extension(self, size_t length) noexcept:
+        """Bound the extensions of one chunk-size line (MAX_CHUNK_EXTENSIONS).
+
+        Past it the body is malformed: 400 and close, as any other bad
+        chunked framing. The size digits need no bound: llhttp refuses a
+        size that overflows, and leading zeros hold no memory.
+        """
+        if self.rejected or self.reading_exchange is None:
+            return
+        self.h1_chunk_ext += <Py_ssize_t>length
+        if self.h1_chunk_ext > MAX_CHUNK_EXTENSIONS:
             self._protocol_error(400, "Invalid HTTP request")
 
     cdef void _on_message_complete(self) noexcept:
