@@ -2,16 +2,15 @@
 
 An HTTP/2 RST_STREAM marks the exchange disconnected, as a lost HTTP/1.1
 connection does: ``c.disconnected`` turns True, ``c.alive()`` ends its block,
-writes go nowhere, and the handler runs to its end. Handlers that still run
-count against the HTTP/2 stream limit (Go's rule); past it a new stream is
-refused. A handler that keeps calling ``w.write()`` longer than the grace
-after its client left is cancelled, on both protocols.
+writes go nowhere, and the handler runs to its end. A connection holds at most
+64 handlers of reset streams; past that the oldest is cancelled, and no new
+stream is ever refused for them. A ``w.write()`` or ``w.drain()`` more than
+5 s after the client left raises ``ClientDisconnected``, on both protocols.
 """
 
 from __future__ import annotations
 
 import asyncio
-import gc
 import tracemalloc
 from typing import Any
 
@@ -26,10 +25,10 @@ from tests.cython import h2wire as h2
 from tests.cython.http import DATE, RecordingTransport, make_protocol
 
 ENHANCE_YOUR_CALM = 0xB
-REFUSED_STREAM = 0x7
-# protocol.pyx: H2_MAX_CONCURRENT (SETTINGS_MAX_CONCURRENT_STREAMS) and
-# GONE_WRITE_GRACE.
+# protocol.pyx: H2_MAX_CONCURRENT (SETTINGS_MAX_CONCURRENT_STREAMS),
+# H2_ABANDONED_MAX and GONE_WRITE_GRACE.
 STREAM_LIMIT = 256
+ABANDONED_MAX = 64
 GRACE = 5.0
 
 PROTOCOLS = ["http/1.1", "h2"]
@@ -337,40 +336,94 @@ async def test_h2_datastar_relay_stream_ends_at_once_on_a_reset() -> None:
             await asyncio.sleep(0)
         assert events == ["left, subscribed=False"]
         assert not app.tasks
-        assert proto.h2_running == 0
+        assert proto.h2_abandoned == 0
     finally:
         await _finish(app, transport)
 
 
-# --- the grace on writes to a client that left ---------------------------------
+# --- the grace on writes and drains to a client that left ----------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("protocol", PROTOCOLS)
-async def test_a_handler_that_writes_on_is_cancelled_after_the_grace(
+async def test_a_write_past_the_grace_raises_client_disconnected(
     protocol: str,
 ) -> None:
+    """A handler that streams on without checking: its writes do nothing
+    for the grace, then one raises ClientDisconnected at the call. No cancel;
+    the server ends it quietly (the span is marked request.client_left)."""
     app = App()
     tasks: list[asyncio.Task[Any]] = []
+    caught: list[float] = []
 
     async def ticker(_c, w) -> None:
         tasks.append(asyncio.current_task())  # type: ignore[arg-type]
         w.headers.set("content-type", "text/event-stream")
-        while True:
-            w.write(b"data: tick\n\n")
-            await asyncio.sleep(1)
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                w.write(b"data: tick\n\n")
+                await asyncio.sleep(1)
+        except ClientDisconnected:
+            caught.append(loop.time())
+            raise
 
     app.add(Route("GET /tick"), ticker)
     client = _Client(app, protocol)
     try:
         client.get("/tick")
         await asyncio.sleep(0.5)
+        left = asyncio.get_running_loop().time()
         client.leave()
         await asyncio.sleep(GRACE - 1)
         assert not tasks[0].done(), "cut before the grace"
         await asyncio.sleep(2.5)
-        assert tasks[0].cancelled()
+        assert tasks[0].done()
+        assert not tasks[0].cancelled()
+        assert isinstance(tasks[0].exception(), ClientDisconnected)
+        assert GRACE < caught[0] - left <= GRACE + 1
         assert not app.tasks
+    finally:
+        client.close()
+        await _finish(app, client.transport)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_one_late_write_raises_at_the_call_and_cleanup_still_runs(
+    protocol: str,
+) -> None:
+    """Reviewer's r2: one write 6 s after the client left. It raises
+    ClientDisconnected there (the documented rule); no cancel lands later,
+    so a `finally` that awaits still runs."""
+    app = App()
+    events: list[str] = []
+
+    async def feed(c, w) -> None:
+        w.headers.set("content-type", "text/event-stream")
+        w.write_headers(200)
+        try:
+            while not c.disconnected:
+                await asyncio.sleep(6)
+                w.write(b"data: result\n\n")
+            events.append("after loop")
+        except ClientDisconnected:
+            events.append("ClientDisconnected")
+        except asyncio.CancelledError:
+            events.append("CANCELLED")
+            raise
+        finally:
+            await asyncio.sleep(0)
+            events.append("cleanup done")
+
+    app.add(Route("GET /f"), feed)
+    client = _Client(app, protocol)
+    try:
+        client.get("/f")
+        await asyncio.sleep(0.1)
+        client.leave()
+        await asyncio.sleep(7)
+        assert events == ["ClientDisconnected", "cleanup done"]
     finally:
         client.close()
         await _finish(app, client.transport)
@@ -386,7 +439,7 @@ async def test_a_handler_that_only_works_is_never_cut(protocol: str) -> None:
         tasks.append(asyncio.current_task())  # type: ignore[arg-type]
         await asyncio.sleep(10 * GRACE)
         w.text("done")
-        w.write(b"ignored")  # after respond(): nowhere to go, no cancel
+        w.write(b"ignored")  # after respond(): nowhere to go, no error
         await asyncio.sleep(1)
 
     app.add(Route("GET /job"), job)
@@ -404,74 +457,153 @@ async def test_a_handler_that_only_works_is_never_cut(protocol: str) -> None:
         await _finish(app, client.transport)
 
 
-# --- the stream limit and the reset budget ------------------------------------
+# --- the stream count, the abandoned-handler cap, the reset budget -------------
 
 
 @pytest.mark.asyncio
-async def test_h2_running_handlers_hold_their_stream_slots_and_the_rest_are_refused() -> (
-    None
-):
-    """Handlers that run on after their stream closed keep counting against
-    the advertised stream limit (Go's rule); past it a new stream is refused.
-    Memory and the task count stay flat however long the client goes on.
-
-    The streams here close cleanly (the response ends, the handler runs on):
-    nghttp2's own RST_STREAM limit reads the wall clock, which virtual time
-    does not move. Resets fill the slots the same way (h2_running counts the
-    task, not the stream); the flood tests below cover them."""
+async def test_h2_a_polite_client_is_never_refused() -> None:
+    """Reviewer's r1: a client that keeps its open streams inside the
+    advertised limit and never resets. Handlers answer, then work on after
+    the response. Their streams are closed for the client, so they hold no
+    slot: every stream is answered, nothing is refused, no GOAWAY."""
     app = App()
-    started = 0
 
-    async def forever(_c, w) -> None:
-        nonlocal started
-        started += 1
+    async def h(_c, w) -> None:
         w.text("ok")
-        await asyncio.Event().wait()
+        await asyncio.sleep(0.05)
 
-    app.add(Route("GET /"), forever)
+    app.add(Route("GET /"), h)
     proto, transport = _attach_h2(app)
     sid = 1
-    refused = 0
-    peak_running = 0
-    peak_tasks = 0
-    memory: list[int] = []
     try:
-        for batch in range(40):
-            # 30 per virtual second: the refusals stay under the 33/s refill
-            # of the reset budget.
-            wire = b""
-            for _ in range(30):
-                wire += _get(sid)
-                sid += 2
-            proto.data_received(wire)
-            await asyncio.sleep(1)
+        for _ in range(40):
+            first = sid
+            proto.data_received(
+                b"".join(_get(s) for s in range(sid, sid + 2 * STREAM_LIMIT, 2))
+            )
+            sid += 2 * STREAM_LIMIT
+            await asyncio.sleep(0.001)
             frames = _frames(transport)
             transport.writes.clear()
-            refused += sum(
-                1
-                for f in frames
-                if f.type == h2.TYPE_RST_STREAM
-                and int.from_bytes(f.payload[:4], "big") == REFUSED_STREAM
-            )
+            assert not any(f.type == h2.TYPE_RST_STREAM for f in frames)
             assert not h2.has_goaway(frames)
-            peak_running = max(peak_running, proto.h2_running)
-            peak_tasks = max(peak_tasks, len(app.tasks))
-            if batch == 15:
-                gc.collect()
-                tracemalloc.start()
-            elif batch == 39:
-                gc.collect()
-                memory.append(tracemalloc.get_traced_memory()[0])
-        assert peak_running == STREAM_LIMIT
-        assert started == STREAM_LIMIT
-        assert peak_tasks == STREAM_LIMIT
-        assert refused == 40 * 30 - STREAM_LIMIT
+            for s in range(first, sid, 2):
+                assert h2.stream_data(frames, s) == b"ok"
+        # 40 x 256 answered while up to 512 handlers ran at once.
         assert not transport.is_closing()
-        # From batch 15 to 39 the client opened 720 more streams, all
-        # refused: nothing of theirs stays.
-        assert memory[0] < 64 * 1024, memory
     finally:
-        tracemalloc.stop()
+        await _finish(app, transport)
+
+
+@pytest.mark.asyncio
+async def test_h2_handlers_left_behind_are_capped_and_new_streams_answered() -> None:
+    """Reviewer's r3: SSE handlers that wait for news with no alive() and no
+    c.disconnected check, opened and left by a browser. Past the cap the
+    oldest is cancelled (5.9's rule); a new stream is always answered."""
+    app = App()
+    news = asyncio.Event()
+    cancelled = 0
+
+    async def feed(_c, w) -> None:
+        nonlocal cancelled
+        w.headers.set("content-type", "text/event-stream")
+        w.write_headers(200)
+        try:
+            while True:
+                await news.wait()
+                w.write(b"data: x\n\n")
+        except asyncio.CancelledError:
+            cancelled += 1
+            raise
+
+    async def ok(_c, w) -> None:
+        w.text("ok")
+
+    app.add(Route("GET /feed"), feed)
+    app.add(Route("GET /ok"), ok)
+    proto, transport = _attach_h2(app)
+    sid = 1
+    try:
+        # 90 navigations: under the reset budget's burst (and nghttp2's own
+        # RST limit, which reads the wall clock).
+        for _ in range(90):
+            proto.data_received(_get(sid, "/feed"))
+            await asyncio.sleep(0)
+            proto.data_received(_rst(sid))
+            sid += 2
+            await asyncio.sleep(0.04)
+        assert proto.h2_abandoned == ABANDONED_MAX
+        assert len(app.tasks) == ABANDONED_MAX
+        assert cancelled == 90 - ABANDONED_MAX
+        transport.writes.clear()
+        proto.data_received(_get(sid, "/ok"))
+        await asyncio.sleep(0.01)
+        frames = _frames(transport)
+        assert h2.stream_data(frames, sid) == b"ok"
+        assert not h2.has_goaway(frames)
+    finally:
+        await _finish(app, transport)
+
+
+@pytest.mark.asyncio
+async def test_h2_a_connection_with_reset_handlers_stays_open_until_they_end() -> None:
+    """The idle timeout does not close a connection whose only work is
+    handlers of reset streams: closing it would start their grace and cut a
+    POST that is still saving."""
+    app = App()
+    done: list[str] = []
+
+    async def save(_c, w) -> None:
+        await asyncio.sleep(30)
+        done.append("saved")
+        w.text("saved")
+
+    app.add(Route("GET /save"), save)
+    proto, transport = _attach_h2(app, keep_alive_timeout=5.0)
+    try:
+        proto.data_received(_get(1, "/save"))
+        await asyncio.sleep(0)
+        proto.data_received(_rst(1))
+        await asyncio.sleep(20)
+        assert not transport.is_closing()
+        await asyncio.sleep(15)
+        assert done == ["saved"]
+        assert proto.h2_abandoned == 0
+    finally:
+        await _finish(app, transport)
+
+
+@pytest.mark.asyncio
+async def test_h2_reset_handlers_are_cancelled_a_grace_after_their_connection_closes() -> (
+    None
+):
+    app = App()
+    ended: list[str] = []
+
+    async def slow(_c, _w) -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            ended.append("cancelled")
+            raise
+
+    app.add(Route("GET /"), slow)
+    proto, transport = _attach_h2(
+        app, connections=Connections(sweep_interval=0.5, date=DATE)
+    )
+    try:
+        proto.data_received(_get(1) + _rst(1) + _get(3))
+        await asyncio.sleep(0)
+        transport.close()
+        await asyncio.sleep(GRACE - 1)
+        assert ended == []
+        assert len(app.tasks) == 2
+        await asyncio.sleep(2)
+        # The reset one is cancelled; the open stream's handler (HEADERS
+        # without RST) runs on, as in 5.9.
+        assert ended == ["cancelled"]
+        assert len(app.tasks) == 1
+    finally:
         await _finish(app, transport)
 
 
@@ -492,7 +624,7 @@ async def test_h2_rapid_reset_flood_is_bounded_and_ends_with_goaway() -> None:
     proto, transport = _attach_h2(app)
     tracemalloc.start()
     try:
-        peak_running = 0
+        peak_abandoned = 0
         for batch in range(0, 5000, 50):
             if transport.is_closing():
                 break
@@ -502,7 +634,7 @@ async def test_h2_rapid_reset_flood_is_bounded_and_ends_with_goaway() -> None:
                     for sid in range(2 * batch + 1, 2 * (batch + 50) + 1, 2)
                 )
             )
-            peak_running = max(peak_running, proto.h2_running)
+            peak_abandoned = max(peak_abandoned, proto.h2_abandoned)
             await asyncio.sleep(0)
         peak_memory = tracemalloc.get_traced_memory()[1]
         frames = _frames(transport)
@@ -512,7 +644,7 @@ async def test_h2_rapid_reset_flood_is_bounded_and_ends_with_goaway() -> None:
         assert transport.is_closing()
         # The burst (100) plus the batch in flight when it ran out.
         assert started <= 150
-        assert peak_running <= STREAM_LIMIT
+        assert peak_abandoned <= ABANDONED_MAX
         # About 400 KB measured (a task, a coroutine and an exchange per
         # started handler); 5000 streams would be far more without a bound.
         assert peak_memory < 2 * 1024 * 1024, peak_memory
@@ -560,7 +692,7 @@ async def test_h2_made_you_reset_against_running_handlers_is_bounded(shape) -> N
     app.add(Route("POST /"), forever)
     proto, transport = _attach_h2(app)
     try:
-        peak_running = 0
+        peak_abandoned = 0
         for batch in range(0, 2000, 50):
             if transport.is_closing():
                 break
@@ -569,13 +701,13 @@ async def test_h2_made_you_reset_against_running_handlers_is_bounded(shape) -> N
                     shape(sid) for sid in range(2 * batch + 1, 2 * (batch + 50) + 1, 2)
                 )
             )
-            peak_running = max(peak_running, proto.h2_running)
+            peak_abandoned = max(peak_abandoned, proto.h2_abandoned)
             await asyncio.sleep(0)
         frames = _frames(transport)
         assert h2.has_goaway(frames), "the connection was never limited"
         assert transport.is_closing()
         assert started <= 150
-        assert peak_running <= STREAM_LIMIT
+        assert peak_abandoned <= ABANDONED_MAX
         assert len(app.tasks) <= 150
     finally:
         await _finish(app, transport)
@@ -634,6 +766,44 @@ async def test_h2_a_new_stream_never_gets_the_exchange_of_a_running_handler() ->
         for sid in more:
             assert h2.stream_data(frames, sid) == f"echo-{sid}".encode()
         assert held["c"]._exchange_id is None
-        assert proto.h2_running == 0
+        assert proto.h2_abandoned == 0
     finally:
         await _finish(app, transport)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_drain_to_a_gone_client_yields_then_raises_past_the_grace(
+    protocol: str,
+) -> None:
+    app = App()
+    seen: list[str] = []
+
+    async def stream(_c, w) -> None:
+        w.write_headers(200)
+        await w.drain()
+        seen.append("drained before leave")
+        await asyncio.sleep(1)
+        await w.drain()  # gone, inside the grace: yields once, returns
+        seen.append("drained inside the grace")
+        await asyncio.sleep(GRACE)
+        try:
+            await w.drain()
+        except ClientDisconnected:
+            seen.append("raised past the grace")
+
+    app.add(Route("GET /s"), stream)
+    client = _Client(app, protocol)
+    try:
+        client.get("/s")
+        await asyncio.sleep(0.1)
+        client.leave()
+        await asyncio.sleep(GRACE + 2)
+        assert seen == [
+            "drained before leave",
+            "drained inside the grace",
+            "raised past the grace",
+        ]
+    finally:
+        client.close()
+        await _finish(app, client.transport)
