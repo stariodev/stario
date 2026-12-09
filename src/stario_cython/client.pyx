@@ -492,10 +492,14 @@ cdef class Deadline(Ticked):
     - ``connect_at``: loop time when the connection being opened must be
       ready (0: not connecting).
     - ``idle``: the longest gap, in seconds, while a wait is open (0: none),
-      measured from the loop time of the last progress. A gap is cut at the
-      first tick after it passed, or at the byte that ends it, whichever
-      comes first: never early, at most one tick late. The clock is read on
-      progress only when ``idle`` is set.
+      measured from the loop time of the last progress. A gap is cut when
+      it passed, or at the byte that ends it. The clock is read on progress
+      only when ``idle`` is set.
+
+    The loop's tick compares them once a second. A deadline that falls
+    before the next tick gets a timer of its own (``loop.call_at``) when
+    the tick (or a wait, for ``idle``) sees it coming, so every deadline
+    fires on time, and a long one costs no timer until its last second.
 
     When one passes, ``fired`` says which. A waiting ``task`` (set only
     while the request waits) is cancelled, and the waiting code turns that
@@ -505,7 +509,7 @@ cdef class Deadline(Ticked):
     """
 
     cdef public double at
-    cdef public double connect_at
+    cdef double _connect_at
     cdef public double idle
     cdef double _last
     cdef object _time
@@ -521,12 +525,23 @@ cdef class Deadline(Ticked):
     # resets its HTTP/2 stream.
     cdef double _unread_after
     cdef double _unread_at
+    # The timer for a deadline before the next tick (None: the tick will
+    # do), the loop time it fires at, and the next tick's loop time (0: not
+    # watched).
+    cdef object _loop
+    cdef object _timer
+    cdef double _timer_at
+    cdef double _next_tick
 
     def __init__(self, double at=0.0, double idle=0.0, object loop=None):
         self.at = at
-        self.connect_at = 0.0
+        self._connect_at = 0.0
         self.idle = idle
         self._last = 0.0
+        self._loop = loop
+        self._timer = None
+        self._timer_at = 0.0
+        self._next_tick = 0.0
         self._time = loop.time if loop is not None else None
         self.task = None
         self.fired = FIRED_NONE
@@ -534,6 +549,16 @@ cdef class Deadline(Ticked):
         self.idle_on = True
         self._unread_after = 0.0
         self._unread_at = 0.0
+
+    @property
+    def connect_at(self):
+        return self._connect_at
+
+    @connect_at.setter
+    def connect_at(self, double value):
+        self._connect_at = value
+        if value > 0.0:
+            self._arm_due()
 
     @property
     def unread_after(self):
@@ -557,19 +582,71 @@ cdef class Deadline(Ticked):
                 return
         if self.at > 0.0 and now >= self.at:
             kind = FIRED_EXCHANGE
-        elif self.connect_at > 0.0 and now >= self.connect_at:
+        elif self._connect_at > 0.0 and now >= self._connect_at:
             kind = FIRED_CONNECT
         elif (
             self.idle > 0.0
             and self.idle_on
             and self.task is not None
             and self._last > 0.0
-            and now - self._last >= self.idle
+            and now >= self._last + self.idle  # the sum ``_due_at`` arms a timer at
         ):
             kind = FIRED_IDLE
         else:
             return
         self._fire(kind)
+
+    cdef void due(self, double next_tick):
+        self._next_tick = next_tick
+        self._arm_due()
+
+    cdef void unwatched(self):
+        self._next_tick = 0.0
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    cdef double _due_at(self):
+        """The loop time of the nearest deadline that can fire (0: none)."""
+        cdef double when = 0.0
+        if self.at > 0.0:
+            when = self.at
+        if self._connect_at > 0.0 and (when == 0.0 or self._connect_at < when):
+            when = self._connect_at
+        if (
+            self.idle > 0.0
+            and self.idle_on
+            and self.task is not None
+            and self._last > 0.0
+            and (when == 0.0 or self._last + self.idle < when)
+        ):
+            when = self._last + self.idle
+        return when
+
+    cdef void _arm_due(self, double after=0.0):
+        """Arm a timer for a deadline that falls before the next tick (and
+        after ``after``: a timer never re-arms for the moment it ran at)."""
+        cdef double when
+        if self.fired != FIRED_NONE or self._loop is None or self._next_tick == 0.0:
+            return
+        when = self._due_at()
+        if when == 0.0 or when >= self._next_tick or when <= after:
+            return
+        if self._timer is not None:
+            if self._timer_at <= when:
+                return
+            self._timer.cancel()
+        self._timer_at = when
+        self._timer = self._loop.call_at(when, self._on_timer)
+
+    def _on_timer(self):
+        cdef double now = self._time()
+        self._timer = None
+        if now < self._timer_at:
+            # asyncio runs a timer up to one clock resolution early.
+            now = self._timer_at
+        self.tick(now)
+        self._arm_due(now)  # progress moved the idle gap: its new end
 
     cdef void _fire(self, int kind):
         cdef object on_expire
@@ -614,6 +691,7 @@ cdef class Deadline(Ticked):
         """A wait starts: the idle gap is measured from now."""
         if self.idle > 0.0 and self._time is not None:
             self._last = self._time()
+            self._arm_due()
 
 
 cdef class ClientProtocol(Ticked):

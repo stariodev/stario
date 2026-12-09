@@ -807,6 +807,8 @@ cdef class Connections:
     cdef object _tick_handle
     cdef object _loop
     cdef double _interval
+    # Loop time of the next scheduled tick (``_tick_handle.when()``).
+    cdef double _next_at
     # ``loop.time()`` at the last tick, for anything that wants a cheap,
     # slightly stale clock.
     cdef public double now
@@ -829,6 +831,7 @@ cdef class Connections:
         self._tick_handle = None
         self._loop = None
         self._interval = 1.0
+        self._next_at = 0.0
         self.now = 0.0
         self._date_second = -1
         self._date_line = b""
@@ -921,6 +924,7 @@ cdef class Connections:
             self._loop = loop
         if self._tick_handle is None:
             self._schedule()
+        entry.due(self._next_at)
 
     def unwatch(self, Ticked entry not None):
         cdef Py_ssize_t i = entry._tick_index
@@ -928,6 +932,7 @@ cdef class Connections:
         if i < 0 or i >= len(self._ticked) or self._ticked[i] is not entry:
             return
         entry._tick_index = -1
+        entry.unwatched()
         last = <Ticked>self._ticked[len(self._ticked) - 1]
         if last is not entry:
             self._ticked[i] = last
@@ -958,11 +963,14 @@ cdef class Connections:
         cdef list ticked = self._ticked
         cdef CHttpProtocol proto
         cdef Ticked entry
+        cdef double next_tick = now + self._interval
         self.now = now
         while i < len(ticked):
             entry = <Ticked>ticked[i]
             try:
                 entry.tick(now)
+                if entry._tick_index >= 0:
+                    entry.due(next_tick)
             except Exception:
                 _log.exception("Timeout sweep failed for a client entry")
             if i < len(ticked) and ticked[i] is entry:
@@ -991,6 +999,7 @@ cdef class Connections:
 
     cdef void _schedule(self):
         self._tick_handle = self._loop.call_later(self._interval, self._tick)
+        self._next_at = self._tick_handle.when()
 
     cdef void _bind_task_kwargs(self, object loop):
         """Build the task kwargs for ``loop`` once; later protocols reuse them."""

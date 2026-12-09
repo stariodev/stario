@@ -260,6 +260,15 @@ cdef class Ticked:
     cdef void drain(self):
         pass
 
+    cdef void due(self, double next_tick):
+        """The tick after this one runs at ``next_tick`` (loop time): an entry
+        with a deadline before it may arm its own timer for that deadline."""
+        pass
+
+    cdef void unwatched(self):
+        """The tick no longer holds this entry: drop any timer of its own."""
+        pass
+
 cdef int LOW_WATER = 128 * 1024
 cdef int HIGH_WATER = 512 * 1024
 cdef int BODY_HIGH_WATER = 64 * 1024

@@ -634,3 +634,100 @@ async def test_h2_a_large_window_flushed_steadily_is_not_a_stall() -> None:
         async with Client(timeout=60, stall_timeout=2, transport=transport) as api:
             response = await api.post(server.base + "/up", content=b"x" * _UPLOAD)
             assert response.content == str(_UPLOAD).encode()
+
+
+# -- deadlines fire on time, not at the next 1 s tick ----------------------------
+
+
+async def _silent(
+    raw: Raw, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
+    await reader.read(65536)
+    await asyncio.sleep(60)
+
+
+@pytest.mark.parametrize("timeout", [0.2, 1.5, 2.7])
+async def test_timeout_fires_on_time(timeout: float) -> None:
+    """5.10.0: `Client(timeout=0.2)` fired at 1.0 s, on the loop's tick."""
+    loop = asyncio.get_running_loop()
+    async with serve_raw(_silent) as raw, Client(timeout=timeout) as api:
+        started = loop.time()
+        with pytest.raises(TimeoutError, match="No complete response"):
+            await api.get(raw.base + "/")
+        assert timeout - 1e-6 <= loop.time() - started < timeout + 0.05
+
+
+async def test_stall_timeout_fires_on_time() -> None:
+    loop = asyncio.get_running_loop()
+    async with (
+        serve_raw(_silent) as raw,
+        Client(timeout=None, stall_timeout=0.1) as api,
+    ):
+        started = loop.time()
+        with pytest.raises(TimeoutError, match="stall_timeout"):
+            await api.get(raw.base + "/")
+        assert 0.1 - 1e-6 <= loop.time() - started < 0.15
+
+
+async def test_stall_timeout_on_time_after_progress() -> None:
+    """Bytes every 0.3 s, then none: the gap is cut 0.5 s after the last byte."""
+
+    async def trickle(
+        raw: Raw, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.read(65536)
+        writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n")
+        for _ in range(5):
+            await asyncio.sleep(0.3)
+            writer.write(b"x")
+        await asyncio.sleep(60)
+
+    loop = asyncio.get_running_loop()
+    async with (
+        serve_raw(trickle) as raw,
+        Client(timeout=None, stall_timeout=0.5) as api,
+    ):
+        started = loop.time()
+        with pytest.raises(TimeoutError, match="stall_timeout"):
+            await api.get(raw.base + "/")
+        assert 2.0 - 1e-6 <= loop.time() - started < 2.05
+
+
+async def test_connect_timeout_fires_on_time() -> None:
+    from stario_cython.client import Deadline
+    from stario_cython.protocol import Connections
+
+    loop = asyncio.get_running_loop()
+    connections = Connections()
+    deadline = Deadline(0.0, 0.0, loop)
+    connections.watch(deadline, loop)
+    deadline.task = asyncio.current_task()
+    started = loop.time()
+    deadline.connect_at = started + 0.3
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.sleep(5)
+    finally:
+        asyncio.current_task().uncancel()  # type: ignore[union-attr]
+        connections.unwatch(deadline)
+    assert deadline.fired == 3  # FIRED_CONNECT
+    assert 0.3 - 1e-6 <= loop.time() - started < 0.35
+
+
+async def test_a_long_deadline_costs_no_timer_until_its_last_second() -> None:
+    from stario_cython.client import Deadline
+    from stario_cython.protocol import Connections
+
+    loop = asyncio.get_running_loop()
+    scheduled = loop._scheduled  # type: ignore[attr-defined]
+    connections = Connections()
+    before = len(scheduled)
+    far = Deadline(loop.time() + 30, 0.0, loop)
+    connections.watch(far, loop)
+    assert len(scheduled) == before + 1  # the tick only
+    near = Deadline(loop.time() + 0.2, 0.0, loop)
+    connections.watch(near, loop)
+    assert len(scheduled) == before + 2  # the tick and the near deadline's timer
+    connections.unwatch(near)
+    connections.unwatch(far)
+    assert sum(1 for h in scheduled if not h.cancelled()) == before
