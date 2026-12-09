@@ -1,6 +1,6 @@
 """Does one shared `Client` scale with the event loops that call it?
 
-Backs stage 4 of docs/client-plan.md and section 7 of docs/client-design.md:
+Backs section 7 of docs/client-design.md:
 N loops in N threads calling out through one client must do close to N times
 the work of one. Run it on a free-threaded build:
 
@@ -28,7 +28,7 @@ a short warm-up; the best of `--rounds` rounds is kept. `cpu us/req` is the
 loop threads' own CPU time per request (`time.thread_time`), which leaves
 the servers out.
 
-The bar (docs/client-plan.md, stage 4): for every N, `shared` does at least
+The bar (docs/client-design.md, section 7, "Proof"): for every N, `shared` does at least
 90% of the work of `procs`, and with 2 loops `shared` does at least 1.7 times
 the work of 1 loop (the markup check's bar). The exit code is 1 when a bar
 is missed or a response was wrong. `--micro` measures the request path
