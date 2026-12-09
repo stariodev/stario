@@ -525,3 +525,112 @@ async def test_h2_an_early_answer_ends_the_upload_with_no_error() -> None:
                     break
                 await asyncio.sleep(0.01)
     assert codes == [0]  # NO_ERROR
+
+
+# -- stall_timeout during a steady large upload ----------------------------------
+
+_UPLOAD = 12 << 20  # about 5 s at 2.6 MB/s
+
+
+def _small_buffer(writer: asyncio.StreamWriter) -> None:
+    """A 64 KiB receive buffer (macOS grows it to 4 MiB): the kernel hides less
+    of the body, so the client sees about how fast the server reads."""
+    sock = writer.get_extra_info("socket")
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+
+
+async def _slow_reader(
+    raw: Raw, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
+    """Reads about 2.6 MB/s, all the time: bytes never stop moving for 2 s."""
+    _small_buffer(writer)
+    head = await reader.readuntil(b"\r\n\r\n")
+    length = next(
+        int(line.split(b":")[1])
+        for line in head.split(b"\r\n")
+        if line.lower().startswith(b"content-length")
+    )
+    received = 0
+    while received < length:
+        chunk = await reader.read(256 * 1024)
+        if not chunk:
+            return
+        received += len(chunk)
+        await asyncio.sleep(0.1)
+    writer.write(ok(str(received).encode()))
+    await writer.drain()
+
+
+async def test_h1_a_large_bytes_body_moving_steadily_is_not_a_stall() -> None:
+    """5.10.0 wrote the body at once and saw no progress until the end: a stall."""
+    async with (
+        serve_raw(_slow_reader) as raw,
+        Client(timeout=60, stall_timeout=2) as api,
+    ):
+        response = await api.post(raw.base + "/up", content=b"x" * _UPLOAD)
+        assert response.content == str(_UPLOAD).encode()
+
+
+async def test_h1_one_large_streamed_piece_moving_steadily_is_not_a_stall() -> None:
+    async def body() -> AsyncIterator[bytes]:
+        yield b"x" * _UPLOAD
+
+    async with (
+        serve_raw(_slow_reader) as raw,
+        Client(timeout=60, stall_timeout=2) as api,
+    ):
+        response = await api.post(
+            raw.base + "/up", content=body(), headers={"content-length": str(_UPLOAD)}
+        )
+        assert response.content == str(_UPLOAD).encode()
+
+
+async def test_h1_a_large_bytes_body_still_stalls_when_bytes_stop() -> None:
+    async def stuck(
+        raw: Raw, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        await asyncio.sleep(60)  # reads nothing more
+
+    loop = asyncio.get_running_loop()
+    async with serve_raw(stuck) as raw, Client(timeout=60, stall_timeout=2) as api:
+        started = loop.time()
+        with pytest.raises(TimeoutError, match="stall_timeout"):
+            await api.post(raw.base + "/up", content=b"x" * _UPLOAD)
+        assert loop.time() - started < 4
+
+
+async def test_h2_a_large_window_flushed_steadily_is_not_a_stall() -> None:
+    """The server grants a 32 MiB window and reads at about 2.6 MB/s.
+
+    5.10.0 flushed the whole window in one write; nghttp2 took the body
+    bytes (the progress marks) at once, and the 2 s stall_timeout fired.
+    """
+
+    async def script(server: Any, conn: Any) -> None:
+        _small_buffer(conn.writer)
+        await conn.preface((h2.S_INITIAL_WINDOW, 32 << 20))
+        conn.send(h2.window_update(0, 32 << 20))
+        stream, received, frames = None, 0, 0
+        while True:
+            f = await conn.next()
+            if f.kind == h2.SETTINGS and not f.flags & h2.ACK:
+                conn.send(h2.settings(ack=True))
+            if f.kind == h2.HEADERS:
+                stream = f.stream
+            if f.kind == h2.DATA:
+                received += len(f.payload)
+                if f.flags & h2.END_STREAM:
+                    break
+                frames += 1
+                if frames % 16 == 0:
+                    await asyncio.sleep(0.1)  # 256 KiB of 16 KiB frames
+        assert stream is not None
+        conn.respond(stream, str(received).encode())
+        await asyncio.sleep(60)
+
+    async with h2.serve_h2(script) as server:
+        transport = Transport(cleartext_http2=True)
+        async with Client(timeout=60, stall_timeout=2, transport=transport) as api:
+            response = await api.post(server.base + "/up", content=b"x" * _UPLOAD)
+            assert response.content == str(_UPLOAD).encode()

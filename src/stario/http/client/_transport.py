@@ -39,7 +39,7 @@ from stario.http.client._errors import (
     ProtocolError,
     foreign_loop_error,
 )
-from stario.http.client._h1 import H1Body, send_chunks, start_request
+from stario.http.client._h1 import SEND_PIECE, H1Body, send_chunks, start_request
 from stario.http.client._h2 import H2Body, send_h2_body, start_h2_request
 from stario.http.client._models import Request, Response
 from stario.http.client._pool import Key, LoopState, timeout_error, waiting
@@ -621,6 +621,7 @@ class Transport(metaclass=Shared):
                         request,
                         proxy_authorization=proxy_authorization,
                         absolute=destination.absolute_form,
+                        pieces=True,
                     )
                 except RuntimeError as exc:  # closed under us: nothing was sent
                     unwritten = True
@@ -633,6 +634,7 @@ class Transport(metaclass=Shared):
                         None,
                         None,
                         lambda aw, _d, _i: waiting(deadline, aw),
+                        SEND_PIECE,
                     )
                 await body.head(None, None)
             except ProtocolError:

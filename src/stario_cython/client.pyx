@@ -1385,6 +1385,8 @@ cdef enum:
     # its stream (the server's window, or a full socket), until below LOW.
     H2_SEND_HIGH = 256 * 1024
     H2_SEND_LOW = 64 * 1024
+    # One write of queued frames holds at most about this much.
+    H2_FLUSH_PIECE = 64 * 1024
     # The HPACK size of a header field (RFC 9113 section 6.5.2).
     H2_FIELD_OVERHEAD = 32
     H2_HEADER_TABLE = 4096
@@ -2213,27 +2215,39 @@ cdef class H2Connection(Ticked):
         cdef const uint8_t* data = NULL
         cdef Py_ssize_t n
         cdef bytearray out
+        cdef bint more = True
         cdef object transport = self.transport
         if self._session == NULL or transport is None or self._writing_paused:
             return
         if self._in_send:
             return
-        out = bytearray()
-        self._in_send = True
-        try:
-            while True:
-                n = nghttp2_session_mem_send(self._session, &data)
-                if n < 0:
-                    self._in_send = False
-                    self._fail("HTTP/2 connection error: " + (self._last_error or _lib_error(<int>n)))
-                    return
-                if n == 0:
-                    break
-                out += (<const char*>data)[:n]
-        finally:
-            self._in_send = False
-        if out:
-            self._write(bytes(out))
+        while more:
+            # At most H2_FLUSH_PIECE per write, and none once the socket is
+            # full: nghttp2 then takes request body bytes (and marks
+            # progress) only as the socket drains, so a large window is not
+            # flushed in one write that stall_timeout cannot see move.
+            more = False
+            out = bytearray()
+            self._in_send = True
+            try:
+                while True:
+                    n = nghttp2_session_mem_send(self._session, &data)
+                    if n < 0:
+                        self._in_send = False
+                        self._fail("HTTP/2 connection error: " + (self._last_error or _lib_error(<int>n)))
+                        return
+                    if n == 0:
+                        break
+                    out += (<const char*>data)[:n]
+                    if PyByteArray_GET_SIZE(out) >= H2_FLUSH_PIECE:
+                        more = True
+                        break
+            finally:
+                self._in_send = False
+            if out:
+                self._write(bytes(out))
+            if self._session == NULL or self._writing_paused or transport.is_closing():
+                return
         if (
             self._session != NULL
             and nghttp2_session_want_read(self._session) == 0

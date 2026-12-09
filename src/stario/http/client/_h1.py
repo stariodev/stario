@@ -9,7 +9,7 @@ what `finish` and `close` do with the connection.
 from __future__ import annotations
 
 from asyncio import get_running_loop, shield, wait, wait_for
-from collections.abc import AsyncIterable, Awaitable, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -22,6 +22,13 @@ from stario_cython.exchange import freeze, freeze_code
 
 # Methods whose empty body is still announced with `Content-Length: 0`.
 _BODY_METHODS = freeze(frozenset({"POST", "PUT", "PATCH", "QUERY"}))
+
+# On a socket, a body is written at most this much at a time, each piece
+# after the socket took the one before: `stall_timeout` sees the bytes move,
+# and an answer that arrives meanwhile stops the upload. A bytes body up to
+# LARGE_BODY goes out in one write with the head, as before.
+SEND_PIECE = freeze(64 * 1024)
+LARGE_BODY = freeze(256 * 1024)
 
 
 class Declared:
@@ -77,6 +84,10 @@ def wire_target(url: str) -> tuple[bytes, bytes]:
         ) from None
 
 
+async def _whole(data: bytes) -> AsyncIterator[bytes]:
+    yield data
+
+
 def start_request(
     protocol: ClientProtocol,
     request: Request,
@@ -84,6 +95,7 @@ def start_request(
     host: str | None = None,
     proxy_authorization: bytes | None = None,
     absolute: bool = False,
+    pieces: bool = False,
 ) -> AsyncIterable[bytes] | None:
     """Write the head and a bytes body; return an async body still to send.
 
@@ -91,7 +103,9 @@ def start_request(
     passes one (a test's own `host` header). `absolute` writes the target in
     absolute form, for a request to an HTTP proxy, with `proxy_authorization`
     (if any) as that hop's `Proxy-Authorization`; the request's own headers
-    are not changed.
+    are not changed. `pieces` (a socket): a bytes body over `LARGE_BODY` is
+    returned to be sent by `send_chunks` in pieces, with its length in the
+    head.
     """
     target, authority = wire_target(request.url)
     if absolute:
@@ -106,6 +120,9 @@ def start_request(
         body = content
     else:
         body, stream = None, content
+    sized = None
+    if pieces and body is not None and len(body) > LARGE_BODY:
+        sized, body = body, None
     headers = request.headers
     if not isinstance(headers, Headers):
         raise TypeError("Request.headers must be a stario Headers object.")
@@ -121,7 +138,16 @@ def start_request(
             if name != b"proxy-authorization":
                 headers.unsafe_add(name, value)
         headers.unsafe_add(b"proxy-authorization", proxy_authorization)
-    length = None if stream is None else declared_length(request, stream)
+    if sized is not None:
+        if headers is request.headers:
+            headers = Headers()
+            for name, value in request.headers.unsafe_items():
+                headers.unsafe_add(name, value)
+        headers.unsafe_add(b"content-length", b"%d" % len(sized))
+        stream = Declared(_whole(sized), len(sized))
+        length = len(sized)
+    else:
+        length = None if stream is None else declared_length(request, stream)
     protocol.send_request(
         request.method.encode("latin-1"),
         target,
@@ -134,6 +160,8 @@ def start_request(
         absolute,
         length is not None,
     )
+    if sized is not None:
+        return stream
     if stream is not None and length is not None:
         return Declared(stream, length)
     return stream
@@ -196,13 +224,16 @@ async def send_chunks(
     deadline: float | None,
     idle: float | None,
     within: Within = within,
+    piece_size: int = 0,
 ) -> None:
     """Send an async body chunked, under the exchange deadline and the idle limit.
 
     Stops early when the server answered (`answered`): a wait for the socket
     also ends at the response's progress, so a server that answers and
     stops reading never hides its response. `within` waits under the
-    deadlines (the network transport's waits on the tick).
+    deadlines (the network transport's waits on the tick). `piece_size`
+    (a socket: `SEND_PIECE`) cuts a larger piece, each part written once
+    the socket took the one before.
     """
     declared = stream.length if type(stream) is Declared else -1
     sent = 0
@@ -223,22 +254,44 @@ async def send_chunks(
             if sent > declared:  # never a byte past the declared length
                 protocol.close()
                 raise length_error(declared, sent, over=True)
-        while (drain := protocol.drain_waiter()) is not None:
-            await within(shield(drain), deadline, idle)
-            if answered(protocol):
-                return
-        if declared >= 0:
-            protocol.send_body(bytes(piece))
-        else:
-            protocol.send_chunk(bytes(piece))
-        if protocol.deadline is not None:
-            protocol.deadline.progress()
+        if piece_size and len(piece) > piece_size:
+            view = memoryview(piece).cast("B")
+            for start in range(0, len(view), piece_size):
+                if start and answered(protocol):
+                    return
+                if not await _room(protocol, deadline, idle, within):
+                    return
+                _send(protocol, bytes(view[start : start + piece_size]), declared)
+            continue
+        if not await _room(protocol, deadline, idle, within):
+            return
+        _send(protocol, bytes(piece), declared)
     if declared >= 0:
         if sent != declared:
             protocol.close()
             raise length_error(declared, sent, over=False)
         return
     protocol.end_chunks()
+
+
+async def _room(
+    protocol: ClientProtocol, deadline: float | None, idle: float | None, within: Within
+) -> bool:
+    """Wait until the socket takes more; False when the upload stops instead."""
+    while (drain := protocol.drain_waiter()) is not None:
+        await within(shield(drain), deadline, idle)
+        if answered(protocol):
+            return False
+    return True
+
+
+def _send(protocol: ClientProtocol, data: bytes, declared: int) -> None:
+    if declared >= 0:
+        protocol.send_body(data)
+    else:
+        protocol.send_chunk(data)
+    if protocol.deadline is not None:
+        protocol.deadline.progress()
 
 
 async def wait_progress(
