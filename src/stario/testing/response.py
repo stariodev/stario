@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Literal, Self
 from uuid import UUID
 
+from stario.http.client.cookies import parse_set_cookie_headers
 from stario.http.client.errors import ClientError
 from stario.http.client.models import MAX_EVENT_BYTES, Response, StatusError
 from stario.testing._deprecated import warn_deprecated
@@ -47,6 +48,11 @@ class TestResponse(Response):
     ) -> Self:
         return _copy(cls, response, body, request)
 
+    @property
+    def cookies(self) -> dict[str, str]:
+        """Cookies this response set, read with `http.cookies` as in 5.9."""
+        return parse_set_cookie_headers(self.headers.getlist("set-cookie"))
+
     def raise_for_status(self) -> Self:
         """Raise `StatusError` (a `RuntimeError`) on a 4xx or 5xx.
 
@@ -84,6 +90,11 @@ class TestStreamResponse(Response):
         new = _copy(cls, response, body, request)
         new._compat = None
         return new
+
+    @property
+    def cookies(self) -> dict[str, str]:
+        """Cookies this response set, read with `http.cookies` as in 5.9."""
+        return parse_set_cookie_headers(self.headers.getlist("set-cookie"))
 
     async def iter_events(  # pyrefly: ignore[bad-override]
         self,
