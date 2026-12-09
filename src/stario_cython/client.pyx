@@ -81,9 +81,11 @@ cdef enum:
     MAX_CHUNK_LINE = 16 * 1024
     # Status line bytes besides the reason phrase ("HTTP/1.1 200 " and CRLF).
     STATUS_LINE = 15
-    # Why the parser paused: a chunk-size line starts, or one ended.
+    # Why the parser paused: a chunk-size line starts, or one ended, or
+    # the response ended.
     LINE_STARTS = 1
     LINE_ENDS = 2
+    MESSAGE_ENDS = 3
 
 DEFAULT_MAX_HEADER_BYTES = 64 * 1024
 
@@ -903,6 +905,14 @@ cdef class ClientProtocol(Ticked):
             # Paused where a chunk-size line starts or ends: exact offsets,
             # so the outcome never depends on how the bytes were split.
             offset = <Py_ssize_t>(llhttp_get_error_pos(self._parser) - base)
+            if self._pause_kind == MESSAGE_ENDS:
+                # The response ended at `offset`. Any byte after it is a byte
+                # nobody asked for, in this piece as in a later one (llhttp
+                # itself would skip a CR or LF here without a word).
+                if offset < n:
+                    self._stray = True
+                err = HPE_OK
+                break
             llhttp_resume(self._parser)
             if self._pause_kind == LINE_STARTS:
                 self._line_start = self._fed + offset
@@ -1150,7 +1160,9 @@ cdef class ClientProtocol(Ticked):
         self._line_open = False
         self._state = ST_DONE
         self._wake()
-        return 0
+        # Stop here, so the bytes after the response are seen, not parsed.
+        self._pause_kind = MESSAGE_ENDS
+        return HPE_PAUSED
 
     cdef void _pause_reading(self):
         if self.transport is None:
