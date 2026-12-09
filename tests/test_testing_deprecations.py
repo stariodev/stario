@@ -228,7 +228,7 @@ def test_the_warnings_name_the_replacement() -> None:
     assert "AppTransport" in str(wire[0].message)
     assert "TestClient" in str(wire[0].message)
     assert "build_request" in str(request[0].message)
-    assert "merge_headers" in str(request[0].message)
+    assert "request.headers.set(name, value)" in str(request[0].message)
 
 
 def test_the_package_attribute_warns_at_the_callers_line() -> None:

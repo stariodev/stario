@@ -35,7 +35,10 @@ REPLACEMENTS = {
     ),
     "parse_set_cookie_headers": (
         "read `response.cookies` of a TestResponse, a TestStreamResponse or a "
-        "stario.http.client.Response. Removed in 6.0."
+        "stario.http.client.Response. With no response, only `Set-Cookie` lines "
+        "(a stub Writer's headers): use stario.cookies.morsels_from_lines, as in "
+        "`{name: m.value for name, m in morsels_from_lines(lines) if m.value}`. "
+        "Removed in 6.0."
     ),
     "FileData": "a type alias with no public replacement. Removed in 6.0.",
     "FormData": "a type alias with no public replacement. Removed in 6.0.",

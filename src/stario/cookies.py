@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Any, Literal
 
-from stario._cookie_wire import cookie_pair
+from stario._cookie_wire import cookie_pair as _cookie_pair
 from stario._cookie_wire import morsels_from_lines as morsels_from_lines
 from stario.exceptions import StarioError
 from stario.http.request import Request
@@ -43,7 +43,7 @@ def _cookie_line(
 ) -> str:
     """`SimpleCookie` output for one cookie; `CookieError` where it raises one."""
     text = str(value)
-    parts = [cookie_pair(name, text)]
+    parts = [_cookie_pair(name, text)]
     # Morsel writes its attributes sorted by key and skips empty ones.
     if domain:
         parts.append(f"Domain={domain}")

@@ -16,7 +16,7 @@ from uuid import UUID
 from stario._cookie_wire import morsels_from_lines
 from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
-from stario.http.client._client import Client, merge_headers
+from stario.http.client._client import Client, _merge_headers
 from stario.http.client._encode import (
     CookieMap,
     FileData,
@@ -76,9 +76,10 @@ class _TestTransport(AppTransport):
     def _host(self, request: Request) -> str | None:
         return request.headers.get("host")
 
+    _keep_encoding = True  # 5.9 showed the server's headers
+
     async def __call__(self, request: Request) -> Response:
         response = await super().__call__(request)
-        response._keep_encoding = True  # 5.9 showed the server's headers
         body = response._body
         if isinstance(body, AppBody) and body.span_id is None:
             # A streamed body with a declared length: the server opens the
@@ -189,7 +190,7 @@ class _TestClientCore(Client):
             headers=headers,
             content=content,
             timeout=request.timeout,
-            idle_timeout=request.idle_timeout,
+            stall_timeout=request.stall_timeout,
             deadline=request.deadline,
             span=request.span,
         )
@@ -336,7 +337,7 @@ class TestClient:
         self.cookies: dict[str, str] = dict(cookies or {})
         self.default_follow_redirects = follow_redirects
         self.default_headers = Headers()
-        merge_headers(self.default_headers, headers)
+        _merge_headers(self.default_headers, headers)
         self.default_headers.setdefault("user-agent", "stario-testclient")
         self.default_headers.setdefault("accept", "*/*")
         self.exchanges: list[TestExchange] = []
@@ -579,9 +580,13 @@ class TestClient:
                 "TestClient must be used as an async context manager. "
                 "Use `async with TestClient(...) as client:` before calling request helpers."
             )
+        # 5.9 read these on every request, so an assignment between calls
+        # counts. The client is frozen once open: set them under its guard.
+        object.__setattr__(client, "base_url", self.base_url)
+        object.__setattr__(client, "max_redirects", self.max_redirects)
         merged = Headers()
-        merge_headers(merged, self.default_headers)
-        merge_headers(merged, headers)
+        _merge_headers(merged, self.default_headers)
+        _merge_headers(merged, headers)
         return client, url, merged
 
     @asynccontextmanager
