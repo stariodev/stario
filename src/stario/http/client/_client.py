@@ -32,7 +32,7 @@ from stario.http.client._encode import (
     encode_request_body,
     expand_pairs,
 )
-from stario.http.client._errors import ClientError
+from stario.http.client._errors import ClientError, ProtocolError
 from stario.http.client._models import Request, Response, origin_of
 from stario.http.client._transport import ClientMiddleware, Send, Transport, _keep
 from stario.http.client._url import (
@@ -574,21 +574,30 @@ class Client(metaclass=Shared):
         """Read a hop's body if it ends within 2 KiB; else close the hop.
 
         HTTP/1.1 closes the connection, HTTP/2 resets the stream. The hop's
-        content in `history` is then empty.
+        content in `history` is then empty. A read that fails (`ProtocolError`)
+        is ignored the same way.
         """
         pieces: Any = response.iter_bytes()  # an async generator
         parts: list[bytes] = []
         size = 0
         try:
-            async for piece in pieces:
-                size += len(piece)
-                if size > HOP_BODY_BYTES:
-                    response._content = b""
-                    await response.aclose()
-                    return
-                parts.append(piece)
-        finally:
-            await pieces.aclose()
+            try:
+                async for piece in pieces:
+                    size += len(piece)
+                    if size > HOP_BODY_BYTES:
+                        response._content = b""
+                        await response.aclose()
+                        return
+                    parts.append(piece)
+            finally:
+                await pieces.aclose()
+        except ProtocolError:
+            # As in Go, a hop body that is corrupt, cut short or not closed
+            # with close_notify does not fail the call; only its connection
+            # (or HTTP/2 stream) ends, never to be used again.
+            response._content = b""
+            await response._abort()
+            return
         response._content = b"".join(parts)
         await response._finish()
 

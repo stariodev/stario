@@ -15,7 +15,7 @@ from stario import App, Context, Route, Writer
 from stario.http.client import Client, ProtocolError, Request, Transport
 from stario.http.client._models import Response
 from stario.http.headers import Headers
-from tests.client.net import connect_proxy, serve_app
+from tests.client.net import Raw, connect_proxy, ok, read_request, serve_app, serve_raw
 
 # -- repr --------------------------------------------------------------------
 
@@ -142,3 +142,44 @@ async def test_a_fragment_never_reaches_an_http_proxy(
         await transport.aclose()
     head = proxy.heads[0].decode()
     assert head.startswith("GET http://api.example.test:8080/show?q=1 HTTP/1.1\r\n")
+
+
+# -- redirect hops: the 2 KiB read ignores errors --------------------------------
+
+_HOP_BODIES = {
+    "corrupt gzip": b"content-encoding: gzip\r\ncontent-length: 5\r\n\r\nxxxxx",
+    "cut short": b"content-length: 100\r\n\r\nonly ten b",
+    "chunked framing broken": b"transfer-encoding: chunked\r\n\r\nzz\r\n",
+}
+
+
+@pytest.mark.parametrize("hop", list(_HOP_BODIES))
+async def test_a_broken_redirect_hop_body_does_not_fail_the_call(hop: str) -> None:
+    """Go ignores errors while it drains a hop; 5.10.0 failed the whole call."""
+
+    async def handler(
+        raw: Raw, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        while True:
+            head = await read_request(reader)
+            raw.requests.append(head)
+            if head.startswith(b"GET /a "):
+                writer.write(
+                    b"HTTP/1.1 302 Found\r\nlocation: /b\r\n" + _HOP_BODIES[hop]
+                )
+                await writer.drain()
+                if hop == "cut short":
+                    writer.close()
+                    return
+            else:
+                writer.write(ok(b"final"))
+                await writer.drain()
+
+    async with serve_raw(handler) as raw, Client(follow_redirects=True) as api:
+        response = await api.get(raw.base + "/a")
+        assert response.status_code == 200
+        assert response.content == b"final"
+        assert [hop.status_code for hop in response.history] == [302]
+        assert response.history[0].content == b""
+    # The broken hop's connection was not used again.
+    assert raw.connections == 2
