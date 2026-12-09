@@ -476,7 +476,8 @@ async def test_compressed_bodies_are_decoded_over_http2() -> None:
             r = await api.get(
                 "/big", params={"n": "300000"}, headers={"accept-encoding": coding}
             )
-            assert r.headers.get("content-encoding") == coding
+            assert r.decoded_from == coding
+            assert "content-encoding" not in r.headers
             assert r.text == "x" * 300000
 
 

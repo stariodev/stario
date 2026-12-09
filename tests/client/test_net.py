@@ -104,13 +104,15 @@ async def test_compressed_bodies_are_decoded() -> None:
         Client(base_url=served.base) as api,
     ):
         r = await api.get("/big", params={"n": "200000"})
-        assert r.headers.get("content-encoding") in ("zstd", "br", "gzip")
+        assert r.decoded_from in ("zstd", "br", "gzip")
+        assert "content-encoding" not in r.headers
         assert r.text == "x" * 200000
         for coding in ("gzip", "br", "zstd"):
             r = await api.get(
                 "/big", params={"n": "50000"}, headers={"accept-encoding": coding}
             )
-            assert r.headers.get("content-encoding") == coding
+            assert r.decoded_from == coding
+            assert "content-encoding" not in r.headers
             assert r.text == "x" * 50000
 
 

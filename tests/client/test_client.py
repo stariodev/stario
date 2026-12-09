@@ -362,7 +362,9 @@ async def test_known_encodings_are_decoded(encoding: str) -> None:
         async with api.stream("GET", "/") as streamed:
             pieces = [p async for p in streamed.iter_bytes()]
     assert whole.content == body
-    assert whole.headers.get("content-encoding") == encoding
+    assert whole.decoded_from == encoding
+    assert "content-encoding" not in whole.headers
+    assert "content-length" not in whole.headers
     assert b"".join(pieces) == body
 
 
@@ -375,7 +377,7 @@ async def test_compression_from_the_app_is_decoded() -> None:
     transport = AppTransport(app, compression=CompressionConfig(min_size=1))
     async with Client(base_url="http://app.test", transport=transport) as api:
         response = await api.get("/", headers={"accept-encoding": "zstd"})
-    assert response.headers.get("content-encoding") == "zstd"
+    assert response.decoded_from == "zstd"
     assert response.text == "x" * 4096
 
 
@@ -486,7 +488,7 @@ async def test_max_redirects() -> None:
         (303, "PUT", "GET"),
         (301, "POST", "GET"),
         (302, "POST", "GET"),
-        (302, "PUT", "PUT"),
+        (302, "PUT", "GET"),
         (307, "POST", "POST"),
         (308, "PUT", "PUT"),
     ],
