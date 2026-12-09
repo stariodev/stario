@@ -581,7 +581,7 @@ async def test_abandoned_large_read_drains_only_up_to_256_kib() -> None:
         assert response_status(transport.writes) == 200
         assert b"connection: close" not in b"".join(transport.writes)
         assert not transport.is_closing()
-        proto.data_received(chunk(256 * 1024))
+        proto.data_received(chunk(256 * 1024 - 64))
         await _drain(app)
         assert not transport.eof
         assert not transport.is_closing()

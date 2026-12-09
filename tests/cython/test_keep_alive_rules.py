@@ -914,13 +914,208 @@ async def test_chunk_extensions_under_the_limit_are_ignored() -> None:
             b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
             b'3;name=value;quoted="a b";flag\r\nabc\r\n'
             # Each line has its own budget: two lines near it both pass.
-            b"2;e=" + near + b"\r\nde\r\n"
-            b"1;e=" + near + b"\r\nf\r\n"
+            # Their chunks carry enough data to pay for the framing (Go's
+            # excess rule: 16 bytes plus twice the data per chunk).
+            b"2008;e=" + near + b"\r\n" + b"d" * 0x2008 + b"\r\n"
+            b"2008;e=" + near + b"\r\n" + b"f" * 0x2008 + b"\r\n"
             b"0\r\n\r\n"
         )
         await _settle(app)
-        assert got == {"body": b"abcdef"}
+        assert got == {"body": b"abc" + b"d" * 0x2008 + b"f" * 0x2008}
         assert response_statuses(transport.writes) == [200]
         assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+# --- The drain deadline --------------------------------------------------------
+
+
+def _drain_app() -> App:
+    app = App()
+
+    async def first(c, w) -> None:
+        async for _ in c.req.stream(max_chunk=1):
+            break
+        w.text("ok")
+
+    app.add(Route("POST /"), first)
+    return app
+
+
+async def _drain_until_closed(proto, transport, piece: bytes, seconds: int) -> float:
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    for _ in range(seconds):
+        if transport.is_closing() or transport.eof:
+            break
+        proto.data_received(piece)
+        await asyncio.sleep(1)
+    return loop.time() - start
+
+
+@pytest.mark.parametrize("piece", [b"1\r\nx\r\n", b"0"], ids=["trickle", "zeros"])
+@pytest.mark.parametrize(
+    ("keep_alive", "bound"), [(5.0, 5.0), (0.0, 8.0)], ids=["idle", "body"]
+)
+async def test_a_drain_after_the_handler_has_one_deadline(
+    piece: bytes, keep_alive: float, bound: float
+) -> None:
+    """A client that trickles the body (or leading zeros) after the handler
+    returned: closed at keep_alive_timeout (body_timeout when that is off),
+    however often it sends."""
+    app = _drain_app()
+    proto, transport = _attach(app, keep_alive_timeout=keep_alive, body_timeout=8.0)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _chunk(1)
+        )
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200]
+        took = await _drain_until_closed(proto, transport, piece, 100)
+        assert transport.is_closing()
+        assert bound <= took <= bound + 2.5
+    finally:
+        await _finish(app, transport)
+
+
+async def test_a_drain_with_timeouts_off_waits_as_other_timeouts_do() -> None:
+    """``timeout_cleanup="off"`` (the test client): no deadline, as for the
+    header and idle timeouts there."""
+    from stario.http.compression import CompressionConfig
+    from stario.telemetry.noop import NoOpTracer
+    from stario_cython.protocol import HttpProtocol
+    from tests.cython.http import connection_set
+
+    app = _drain_app()
+    proto = HttpProtocol(
+        asyncio.get_running_loop(),
+        app,
+        NoOpTracer(),
+        CompressionConfig(),
+        connection_set(),
+        timeout_cleanup="off",
+    )
+    transport = RecordingTransport(proto)
+    proto.connection_made(transport)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _chunk(1)
+        )
+        await _settle(app)
+        await _drain_until_closed(proto, transport, b"1\r\nx\r\n", 40)
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+# --- Chunk overhead (Go's CVE-2023-39326 rule) ---------------------------------
+
+
+def _pieces(data: bytes, split: str) -> list[bytes]:
+    if split == "whole":
+        return [data]
+    if split == "parts":
+        return [data[i : i + 1000] for i in range(0, len(data), 1000)]
+    return [data[i : i + 1] for i in range(len(data))]
+
+
+SPLITS = ["whole", "parts", "bytes"]
+
+
+@pytest.mark.parametrize("split", SPLITS)
+@pytest.mark.parametrize("reading", [True, False], ids=["reading", "drain"])
+async def test_tiny_chunks_with_long_extensions_are_refused(
+    split: str, reading: bool
+) -> None:
+    """1-byte chunks, each with 200 bytes of extensions: the framing outgrows
+    16 bytes plus twice the data by 16 KiB within about 90 chunks."""
+    got: dict[str, object] = {}
+    app = _ext_app(got) if reading else _drain_app()
+    proto, transport = _attach(app)
+    line = b"1;e=" + b"v" * 200 + b"\r\nx\r\n"
+    body = line * 1000
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + (b"" if reading else _chunk(1))
+        )
+        await _settle(app, wait=False)
+        fed = 0
+        for piece in _pieces(body, split):
+            if transport.is_closing() or transport.eof:
+                break
+            proto.data_received(piece)
+            fed += len(piece)
+        await _settle(app)
+        assert transport.is_closing()
+        if split != "whole":
+            # Refused after about 90 chunks, not after all 1000.
+            assert fed <= 100 * len(line) + 1000
+        if reading:
+            assert response_statuses(transport.writes) == [400]
+            assert got.get("err") == "ClientDisconnected"
+        else:
+            # The response was out: only the close.
+            assert response_statuses(transport.writes) == [200]
+    finally:
+        await _finish(app, transport)
+
+
+def _upload(chunk_size: int, total: int) -> bytes:
+    full, rest = divmod(total, chunk_size)
+    one = b"%x\r\n" % chunk_size + b"u" * chunk_size + b"\r\n"
+    tail = b"%x\r\n" % rest + b"u" * rest + b"\r\n" if rest else b""
+    return one * full + tail + b"0\r\n\r\n"
+
+
+@pytest.mark.parametrize("split", SPLITS)
+@pytest.mark.parametrize(
+    ("chunk_size", "total"), [(1, 4 * KIB), (8 * KIB, 3 << 20)], ids=["1B", "8KiB"]
+)
+async def test_real_chunked_uploads_still_pass(
+    split: str, chunk_size: int, total: int
+) -> None:
+    if split == "bytes" and total > (1 << 20):
+        total = 1 << 20  # one call per byte: keep the test fast
+    got: dict[str, object] = {}
+    app = _ext_app(got)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        for piece in _pieces(_upload(chunk_size, total), split):
+            proto.data_received(piece)
+            if split != "bytes":
+                await asyncio.sleep(0)
+        await _settle(app)
+        assert got == {"body": b"u" * total}
+        assert response_statuses(transport.writes) == [200]
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
+async def test_the_drain_cap_counts_wire_bytes() -> None:
+    """1-byte chunks after the handler: 6 wire bytes per data byte. The
+    drain stops near 256 KiB of wire, long before 256 KiB of data."""
+    app = _drain_app()
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _chunk(1)
+        )
+        await _settle(app)
+        fed = 0
+        block = b"1\r\nx\r\n" * 1000
+        while fed < (2 << 20) and not transport.eof and not transport.is_closing():
+            proto.data_received(block)
+            fed += len(block)
+        assert transport.eof or transport.is_closing()
+        assert 250 * KIB <= fed <= 256 * KIB + len(block)
     finally:
         await _finish(app, transport)
