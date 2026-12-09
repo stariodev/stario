@@ -75,6 +75,13 @@ buffer.
   request ends with 400 and the connection closes. 5.9 read them without a
   limit: one line of `1;` and 1 GiB of extension bytes was parsed in full
   for a 1-byte body, outside `max_body_bytes` and the body timeout.
+- **The server refuses chunked bodies that are mostly framing**, with Go's
+  rule for CVE-2023-39326: each chunk may carry 16 bytes of framing (size
+  line, leading zeros, extensions, CRLFs) plus twice its data, and the
+  excess may not pass 16 KiB. Past it: 400 and close, or only the close
+  once the response has started. The rule holds while a handler reads and
+  while the server drains. Real uploads (1-byte chunks, 8 KiB chunks)
+  pass.
 
 The rules hold whatever a redirect function says. Each rule has a test. The
 full rules are at https://stario.dev/reference/client.
@@ -219,7 +226,10 @@ What the client does not do, so an app has to:
     can still read the body after that response: the connection closes
     (a lingering close) when the handler returns. After the handler
     returns, the server drains at most 256 KiB of an unread body on a
-    kept connection (5.9 drained up to `max_body_bytes`).
+    kept connection (5.9 drained up to `max_body_bytes`), counted in wire
+    bytes, chunk framing included. The drain has one deadline,
+    `keep_alive_timeout` (`body_timeout` when that is off), which drained
+    bytes do not move.
   - `w.server_closed` is True when the server, not the client, ended the
     connection (a malformed body, trailers past the limit). A handler that
     then ends with `ClientDisconnected` is not marked

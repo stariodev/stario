@@ -263,7 +263,13 @@ put a process-global increment on that path.
   body is unsent, a chunked body is unfinished and unread, or a read of it
   failed. As in Go, the handler can still read the body after that head:
   the lingering close starts when the handler returns. On a kept
-  connection at most 256 KiB more is drained after the handler returns. The head also says `close` while the app drains, and
+  connection at most 256 KiB more is drained after the handler returns
+  (wire bytes, chunk framing included), within one deadline
+  (`TIMEOUT_DRAIN`: `keep_alive_timeout`, or `body_timeout` when that is
+  off) that drained bytes do not move. Chunked bodies follow Go's
+  CVE-2023-39326 rule: 16 bytes of framing plus twice the data per chunk,
+  at most 16 KiB of excess (llhttp pauses at each chunk-size line so the
+  framing is measured on the wire). The head also says `close` while the app drains, and
   `keep-alive` to an HTTP/1.0 keep-alive request when the length is known
   (`RequestExchange._h1_connection_field`, off the fast path). Chunked
   trailers share the head's `max_header_bytes` budget: past it, 431 and
