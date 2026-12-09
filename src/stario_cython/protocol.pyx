@@ -402,6 +402,10 @@ cdef int TIMEOUT_HEADER = 1
 cdef int TIMEOUT_IDLE = 2
 # Deferred small request bodies: body_timeout with progress resets.
 cdef int TIMEOUT_BODY = 3
+# A request body drained after its handler returned: one deadline from the
+# first drained read, not refreshed by drained bytes (keep_alive_timeout, or
+# body_timeout when that is off).
+cdef int TIMEOUT_DRAIN = 4
 
 cdef bytes H1_OVERLOADED = (
     b"HTTP/1.1 503 Service Unavailable\r\n"
@@ -1648,6 +1652,12 @@ cdef class CHttpProtocol(HttpConnection):
                     seconds = self.header_timeout
                 elif self.timeout_kind == TIMEOUT_BODY:
                     seconds = self.body_timeout
+                elif self.timeout_kind == TIMEOUT_DRAIN:
+                    seconds = (
+                        self.keep_alive_timeout
+                        if self.keep_alive_timeout > 0
+                        else self.body_timeout
+                    )
                 else:
                     seconds = self.keep_alive_timeout
                 if seconds <= 0.0:
@@ -1838,13 +1848,19 @@ cdef class CHttpProtocol(HttpConnection):
         if (
             self.parse_mode == PARSE_H1
             and self.reading_exchange is not None
-            and (
-                self.reading_exchange._discard_body
-                or self.h1_headers_too_large
-            )
             and not self.reading_exchange._body_complete
         ):
-            self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
+            if self.reading_exchange._discard_body:
+                # A drain after the handler: one deadline, which drained
+                # bytes (a trickle, leading zeros) do not move.
+                self._arm_timeout(
+                    TIMEOUT_DRAIN,
+                    self.keep_alive_timeout
+                    if self.keep_alive_timeout > 0
+                    else self.body_timeout,
+                )
+            elif self.h1_headers_too_large:
+                self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
 
     cdef void _pump_data(self, object data, Py_ssize_t offset) noexcept:
         cdef const char* ptr = NULL
