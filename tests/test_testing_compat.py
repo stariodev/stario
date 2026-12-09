@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import sys
+import warnings
 
 import pytest
 
@@ -56,11 +58,25 @@ FIVE_NINE = {
 }
 
 
+# Deprecated in 5.10, removed in 6.0: they import and work, and warn.
+DEPRECATED = {"stario.testing.request", "stario.testing.wire"}
+
+
 @pytest.mark.parametrize(("module", "names"), sorted(FIVE_NINE.items()))
 def test_every_5_9_module_path_still_imports(module: str, names: list[str]) -> None:
-    loaded = importlib.import_module(module)
-    for name in names:
-        assert hasattr(loaded, name), f"{module}.{name}"
+    if module in DEPRECATED:
+        sys.modules.pop(module, None)  # its import warns each time it runs
+        with pytest.deprecated_call():
+            loaded = importlib.import_module(module)
+        for name in names:
+            with pytest.deprecated_call(match=module.replace(".", r"\.")):
+                assert hasattr(loaded, name), f"{module}.{name}"
+        return
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        loaded = importlib.import_module(module)
+        for name in names:
+            assert hasattr(loaded, name), f"{module}.{name}"
 
 
 def test_cookie_helpers_behave_as_in_5_9() -> None:

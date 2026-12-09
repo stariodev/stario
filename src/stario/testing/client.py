@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from email.utils import format_datetime
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 from uuid import UUID
 
 from stario._cookie_lines import morsels_from_lines
@@ -18,6 +18,8 @@ from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
 from stario.http.client.app import AppBody, AppTransport
 from stario.http.client.client import Client, absolute_url, merge_headers
+from stario.http.client.encode import expand_pairs
+from stario.http.client.errors import ClientError
 from stario.http.client.models import Request, Response
 from stario.http.client.types import (
     CookieMap,
@@ -83,20 +85,46 @@ class _TestTransport(AppTransport):
         body.span_id = span_id
 
 
-class _TestCookies(dict[str, str]):
-    """The 5.x flat jar: every cookie on every request, `Set-Cookie` stored by name."""
+class _TestCookies:
+    """The 5.x flat jar: every cookie on every request, `Set-Cookie` stored by name.
 
-    __test__ = False
+    It reads `TestClient.cookies` on every hop, so a test that replaces that
+    dict (`client.cookies = {...}`) changes what the next request sends, as
+    in 5.9.
+    """
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: TestClient) -> None:
+        self._owner = owner
 
     def cookies_for(self, host: str, path: str, secure: bool) -> list[tuple[str, str]]:
-        return list(self.items())
+        return list(self._owner.cookies.items())
 
     def store(self, host: str, path: str, secure: bool, lines: Iterable[str]) -> None:
+        jar = self._owner.cookies
         for name, morsel in morsels_from_lines(lines):
             if morsel["max-age"] == "0" or morsel.value == "":
-                self.pop(name, None)
+                jar.pop(name, None)
             else:
-                self[name] = morsel.value
+                jar[name] = morsel.value
+
+
+def _test_url(base_url: str, url: str, params: Sequence[QueryParamInput | None]) -> str:
+    """The URL as 5.x wrote it: joined to `base_url`, the query re-encoded.
+
+    A path is joined to `base_url` (a leading "/" is dropped). The query is
+    parsed and written again with `urlencode`, so `?q=a b` goes as `q=a+b`
+    and `?flag` as `flag=`, as `TestClient` sent them in 5.9.
+    """
+    parts = urlsplit(urljoin(base_url.rstrip("/") + "/", url.lstrip("/")))
+    path = quote(parts.path or "/", safe="/%!$&'()*+,;=:@~")
+    items = parse_qsl(parts.query, keep_blank_values=True)
+    for extra in params:
+        if extra is not None:
+            items.extend(expand_pairs(extra))
+    query = urlencode(items, doseq=True)
+    return absolute_url(urlunsplit((parts.scheme, parts.netloc, path, query, "")))
 
 
 class _TestClientCore(Client):
@@ -109,10 +137,7 @@ class _TestClientCore(Client):
     _keep_caller_cookie = False
 
     def _url(self, url: str, params: Sequence[QueryParamInput | None]) -> str:
-        # 5.x join: a path is joined to base_url (a leading "/" is dropped).
-        return absolute_url(
-            urljoin(self.base_url.rstrip("/") + "/", url.lstrip("/")), params
-        )
+        return _test_url(self.base_url, url, params)
 
     def _leaves_origin(self, url: str, target: str) -> bool:
         return False
@@ -121,8 +146,10 @@ class _TestClientCore(Client):
         self, request: Request, response: Response, call_headers: Headers
     ) -> Request | None:
         try:
-            target = absolute_url(
-                urljoin(response.url, response.headers.get("location") or "")
+            target = _test_url(
+                self.base_url,
+                urljoin(response.url, response.headers.get("location") or ""),
+                (),
             )
         except ValueError:
             return None
@@ -152,6 +179,11 @@ class _TestClientCore(Client):
             message = str(exc)
             if message.startswith("No complete response"):
                 raise TimeoutError(f"TestClient: no{message[2:]}") from None
+            raise
+        except ClientError as exc:
+            if exc.message.startswith("Too many redirects"):
+                # The 5.9 message, without the client's context and help.
+                raise ClientError(exc.message) from None
             raise
 
 
@@ -279,7 +311,7 @@ class TestClient:
             self._app_factory = app_factory
             self._owns_shutdown = False
         self.base_url = base_url.rstrip("/") or "http://testserver"
-        self.cookies = _TestCookies(cookies or {})
+        self.cookies: dict[str, str] = dict(cookies or {})
         self.default_follow_redirects = follow_redirects
         self.default_headers = Headers()
         merge_headers(self.default_headers, headers)
@@ -321,7 +353,7 @@ class TestClient:
             assert self._app is not None
             self._client = _TestClientCore(
                 base_url=self.base_url,
-                cookies=self.cookies,
+                cookies=_TestCookies(self),
                 follow_redirects=self.default_follow_redirects,
                 max_redirects=self.max_redirects,
                 timeout=self.request_timeout,

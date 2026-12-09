@@ -28,12 +28,17 @@ if TYPE_CHECKING:
 
     from . import (  # noqa: F401  (submodules, as attributes)
         client,
+        cookies,
+        encode,
         load,
         models,
         pages,
+        request,
         response,
         tracer,
+        types,
         vtime,
+        wire,
     )
 
 # Every name loads on first use, and the package imports none of its
@@ -53,7 +58,23 @@ install(
         "TestTracer": "stario.testing.tracer",
         "VirtualTimeLoop": "stario.testing.vtime",
     },
-    ("client", "load", "models", "pages", "response", "tracer", "vtime"),
+    # The submodules that read as attributes, as they did in 5.9 (its init
+    # imported them all through `client`). `request` and `wire` warn when
+    # they load: they are deprecated.
+    (
+        "client",
+        "cookies",
+        "encode",
+        "load",
+        "models",
+        "pages",
+        "request",
+        "response",
+        "tracer",
+        "types",
+        "vtime",
+        "wire",
+    ),
 )
 
 __all__ = [
