@@ -204,6 +204,7 @@ class LoopState:
             kind = self.kinds.get(key)
             if kind != "h1":
                 pending: asyncio.Future[None] | None = None
+                own = False  # `pending` is this request's own waiter
                 for conn in self.h2.get(key, ()):
                     if conn.can_take and (conn.settings_received or not conn.active):
                         return conn, conn.streams_opened > 0
@@ -219,11 +220,17 @@ class LoopState:
                         # Until its first SETTINGS the server's stream limit is
                         # unknown: one stream goes at once, the rest wait for
                         # the real limit rather than open another connection.
-                        pending = pending or self._key_waiter(key)
+                        if pending is None:
+                            pending, own = self._key_waiter(key), True
                 if pending is None:
                     pending = self.dialing.get(key)
                 if pending is not None:
-                    await waiting(deadline, shield(pending), idle=False)
+                    try:
+                        await waiting(deadline, shield(pending), idle=False)
+                    except BaseException:
+                        if own:
+                            self._waiter_left(key, pending)
+                        raise
                     continue
             else:
                 stack = self.idle.get(key)
@@ -315,17 +322,23 @@ class LoopState:
         return conn
 
     async def _wait_for_slot(self, key: Key, deadline: Deadline) -> None:
-        future: asyncio.Future[None] = self.loop.create_future()
-        queue = self.waiters.setdefault(key, deque())
-        queue.append(future)
+        future = self._key_waiter(key)
         try:
             await waiting(deadline, future, idle=False)
         except BaseException:
-            if future in queue:
-                queue.remove(future)
-            elif future.done() and not future.cancelled():
-                self._wake_one(key)  # the wake meant for this request goes on
+            self._waiter_left(key, future)
             raise
+
+    def _waiter_left(self, key: Key, future: asyncio.Future[None]) -> None:
+        """A request stopped waiting (cancelled, timed out): its waiter must
+        not stay queued, where it would take a wake meant for another."""
+        queue = self.waiters.get(key)
+        if queue is not None and future in queue:
+            queue.remove(future)
+            if not queue:
+                del self.waiters[key]
+        elif future.done() and not future.cancelled():
+            self._wake_one(key)  # the wake meant for this request goes on
 
     def _wake_one(self, key: Key) -> None:
         queue = self.waiters.get(key)

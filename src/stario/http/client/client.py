@@ -218,8 +218,8 @@ def build_url(
 
     With a `base_url`, `url` is a path (and query) joined to the base path as
     text: the result always has the base's scheme, host and port. A scheme,
-    a leading `//`, a backslash, or a `.` / `..` segment (also as `%2e`) is
-    refused, so no path can move a request, with the client's default
+    a leading `//`, a backslash, or a `.` / `..` segment (also as `%2e`,
+    behind an encoded slash, or with `;` parameters) is refused, so no path can move a request, with the client's default
     headers, to another host.
     """
     if not base_url:
@@ -248,7 +248,7 @@ def join_url(
         _has_scheme(url)
         or "\\" in url
         or relative.startswith("/")
-        or any(unquote(segment) in (".", "..") for segment in relative.split("/"))
+        or any(_dot_segment(segment) for segment in relative.split("/"))
     ):
         raise ValueError(
             f"{shown_url(url)!r} is not a path under base_url {base_url!r}. For another "
@@ -256,6 +256,17 @@ def join_url(
         )
     joined = f"{prefix}/{relative}" + (f"?{query}" if sep else "")
     return absolute_url(joined, params)
+
+
+def _dot_segment(segment: str) -> bool:
+    """A path segment some server would read as `.` or `..`.
+
+    Also inside the segment once it is decoded (`a%2f..%2fb`: a server that
+    decodes `%2F` before it routes), and with path parameters (`..;x`,
+    which Tomcat and others read as `..`).
+    """
+    decoded = unquote(segment).replace("\\", "/")
+    return any(part.partition(";")[0] in (".", "..") for part in decoded.split("/"))
 
 
 def origin_of(url: str) -> tuple[str, str, int | None]:

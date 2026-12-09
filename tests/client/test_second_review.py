@@ -11,7 +11,7 @@ import tracemalloc
 
 import pytest
 
-from stario.http.client.client import absolute_url
+from stario.http.client.client import absolute_url, build_url
 from stario.http.client.cookies import CookieJar, apply_set_cookie
 from stario.http.client.h2 import H2Body
 from stario.http.client.proxy import ProxyRules
@@ -260,3 +260,73 @@ async def test_a_request_that_cannot_be_sent_takes_no_connection() -> None:
                 await api.send(request)
         assert transport.stats()[1:] == (1, 1)  # the pooled connection stayed
         await transport.aclose()
+
+
+# -- the pool -----------------------------------------------------------------
+
+
+async def test_a_request_that_stops_waiting_leaves_no_waiter_behind() -> None:
+    """A cancelled wait for an HTTP/2 connection's first SETTINGS."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from stario.http.client.dial import ALPN, Route
+    from stario.http.client.pool import LoopState
+    from stario_cython.client import Deadline
+
+    loop = asyncio.get_running_loop()
+    state = LoopState(
+        loop,
+        limit=1,
+        connect_timeout=None,
+        idle_connection_timeout=None,
+        max_header_bytes=65536,
+        forget=lambda _loop: None,
+    )
+    key = ("https", "example.com", 443)
+    route = Route("https", "example.com", 443, None, None, ALPN)
+    # One connection that waits for its first SETTINGS, with a stream open.
+    state.h2[key] = [
+        SimpleNamespace(
+            can_take=True, settings_received=False, active=True, usable=True
+        )
+    ]
+    state.open[key] = 1
+    try:
+        first = asyncio.ensure_future(
+            state.acquire(key, route, Deadline(0.0, 0.0, loop), None)
+        )
+        second = asyncio.ensure_future(
+            state.acquire(key, route, Deadline(0.0, 0.0, loop), None)
+        )
+        await asyncio.sleep(0)
+        assert len(state.waiters[key]) == 2
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        assert len(state.waiters[key]) == 1  # only the request still waiting
+        state._wake_one(key)  # one wake reaches it
+        await asyncio.sleep(0)
+        assert key not in state.waiters or not state.waiters[key]
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)
+    finally:
+        state.h2.clear()
+        state.open.clear()
+        state.close()
+
+
+# -- paths under base_url -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["a%2f..%2fadmin", "a%2F%2e%2e%2Fadmin", "..;/admin", "a/..;x=1/admin", "a%5c..%5cb"],
+)
+def test_a_dot_segment_behind_an_encoding_is_refused(path: str) -> None:
+    with pytest.raises(ValueError):
+        build_url("https://api.example.com/v1", path)
+
+
+@pytest.mark.parametrize("path", ["a%2Fb", "a;v=1/b", "files/..hidden", "a.b/c..d"])
+def test_ordinary_segments_still_pass(path: str) -> None:
+    assert build_url("https://api.example.com/v1", path).endswith("/v1/" + path)
