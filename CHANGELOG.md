@@ -259,6 +259,22 @@ What the client does not do, so an app has to:
 
 ### Changed
 
+- **`xxh64` is part of `stario_cython.codecs`.** The separate
+  `stario_cython.xxh64` extension is gone. Asset and file fingerprints are
+  byte-identical to 5.9.0 (a test pins digests recorded from 5.9.0), so no
+  cached asset URL changes. A process that serves files loads one
+  extension module fewer: about 100 KB of RSS.
+- **One cookie wire format for the server and the client.** `Set-Cookie`
+  lines are byte-identical to 5.9.0 (recorded lines and property tests
+  against `SimpleCookie`), and the client's `Cookie` header no longer
+  builds a `SimpleCookie` for each cookie.
+- **The free-threading helpers (`freeze`, `freeze_owned`, `freeze_code`,
+  `new_shared`, `Shared`, `FREE_THREADED`) are in `stario_cython.exchange`,**
+  which the server and the client both load, so server code can use them
+  without loading the client. The HTTP client checks request methods and
+  header names with the server's own table.
+- **`stario.datastar` exports `string_literal` and `SignalValue`.** The
+  `stario.datastar.format` paths keep working.
 - **`TestClient` runs on the client.** It is a `Client` whose transport
   is the app (`AppTransport`); its own request writer and response reader
   are gone. What a 5.9 test observes stays, each checked against 5.9.0:
