@@ -242,6 +242,8 @@ class LoopState:
                 try:
                     conn = await self._open(key, route, deadline, span)
                 except BaseException:
+                    if dialed is not None and self.dialing.get(key) is dialed:
+                        del self.dialing[key]  # first, so the origin can be forgotten
                     self._slot_freed(key)
                     raise
                 finally:

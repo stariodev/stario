@@ -6,12 +6,21 @@ the pool forgot, addresses that do not answer). The second holds Hypothesis
 properties over the parts a hostile peer or a careless caller reaches: the
 response parser on any split, the request writer, URLs, cookies and
 redirects, and HTTP/2 frames.
+
+`STARIO_FUZZ=50` multiplies the examples of every property, for a long run
+(for example under AddressSanitizer, built as `docs/free-threading.md` builds
+for the thread sanitizer):
+
+```bash
+STARIO_FUZZ=50 uv run pytest --timeout 0 tests/client/test_audit.py
+```
 """
 
 from __future__ import annotations
 
 import asyncio
 import atexit
+import os
 import socket
 import time
 from typing import Any, cast
@@ -47,8 +56,15 @@ from tests.client.h2peer import Peer
 from tests.client.helpers import Canned
 from tests.client.net import Raw, free_port, serve_raw
 
+FUZZ = max(1, int(os.environ.get("STARIO_FUZZ", "1")))
+
+
+def examples(count: int) -> int:
+    return count * FUZZ
+
+
 PROPERTY = settings(
-    max_examples=300,
+    max_examples=examples(300),
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow],
 )
@@ -251,11 +267,13 @@ async def test_an_origin_with_no_connection_left_is_forgotten(no_leaks: None) ->
     transport = Transport(trust_env=False, idle_connection_timeout=1.0)
     client = Client(transport=transport)
     try:
-        for _ in range(5):
+        for scheme in ("http", "https", "http", "https"):
             with pytest.raises(ConnectError):
-                await client.get(f"http://127.0.0.1:{free_port()}/")
+                await client.get(f"{scheme}://127.0.0.1:{free_port()}/")
         state = transport._state()
         assert (len(state.routes), len(state.kinds), len(state.open)) == (0, 0, 0)
+        assert not state.dialing
+        assert not state.waiters
         async with serve_raw(_answer_ok) as raw, serve_raw(_answer_ok) as other:
             for port in (raw.port, other.port):
                 assert (await client.get(f"http://127.0.0.1:{port}/")).text == "ok"
@@ -596,7 +614,7 @@ def _cut(data: bytes, cuts: list[int]) -> list[bytes]:
     return [data[a:b] for a, b in zip([0, *points], [*points, len(data)], strict=True)]
 
 
-@settings(PROPERTY, max_examples=1500)
+@settings(PROPERTY, max_examples=examples(1500))
 @given(
     data=st.one_of(_responses(), st.binary(max_size=200)),
     cuts=st.lists(st.integers(0, 4000), max_size=12),
@@ -633,7 +651,7 @@ def test_a_response_reads_the_same_on_every_split(
             assert b"\x00" not in value
 
 
-@settings(PROPERTY, max_examples=400)
+@settings(PROPERTY, max_examples=examples(400))
 @given(
     declared=st.integers(0, 40),
     sent=st.integers(0, 40),
@@ -790,7 +808,7 @@ _URL_TEXT = st.text(
 )
 
 
-@settings(PROPERTY, max_examples=1500)
+@settings(PROPERTY, max_examples=examples(1500))
 @given(
     scheme=st.sampled_from(["http://", "https://", "HTTP://", "http:/", "ftp://", ""]),
     rest=_URL_TEXT,
@@ -827,7 +845,7 @@ def test_an_absolute_url_is_refused_or_safe_and_stable(scheme: str, rest: str) -
         assert (authority_, target_) == (authority, target)
 
 
-@settings(PROPERTY, max_examples=1500)
+@settings(PROPERTY, max_examples=examples(1500))
 @given(
     base=st.sampled_from(
         [
@@ -938,7 +956,7 @@ def _reaches(setter: str, domain: str, reader: str) -> bool:
     )
 
 
-@settings(PROPERTY, max_examples=1500)
+@settings(PROPERTY, max_examples=examples(1500))
 @given(
     stored=st.lists(
         st.tuples(_HOSTS, st.sampled_from(["/", "/a/b"]), st.booleans(), _SET_COOKIES),
@@ -991,7 +1009,7 @@ def test_the_jar_sends_a_cookie_only_where_it_belongs(
     Headers().set("cookie", header) if header.isascii() else None
 
 
-@settings(PROPERTY, max_examples=1000)
+@settings(PROPERTY, max_examples=examples(1000))
 @given(line=st.text(max_size=40))
 def test_any_set_cookie_line_is_read_without_an_error(line: str) -> None:
     parsed = parse_set_cookie(line)
@@ -1050,7 +1068,7 @@ _LOCATIONS = st.builds(
 )
 
 
-@settings(PROPERTY, max_examples=600)
+@settings(PROPERTY, max_examples=examples(600))
 @given(
     location=_LOCATIONS,
     status=st.sampled_from([301, 302, 303, 307, 308]),
@@ -1153,7 +1171,7 @@ _FRAMES = st.one_of(
 )
 
 
-@settings(PROPERTY, max_examples=500)
+@settings(PROPERTY, max_examples=examples(500))
 @given(frames=st.lists(_FRAMES, max_size=12), split=st.integers(1, 50))
 def test_any_frames_leave_the_connection_in_a_defined_state(
     frames: list[bytes], split: int
@@ -1194,7 +1212,7 @@ def test_any_frames_leave_the_connection_in_a_defined_state(
 # -- whole exchanges -------------------------------------------------------------
 
 
-@settings(PROPERTY, max_examples=150)
+@settings(PROPERTY, max_examples=examples(150))
 @given(
     body=st.binary(max_size=3000),
     limit=st.integers(0, 3200),
