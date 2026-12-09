@@ -7,6 +7,7 @@ Each test failed on the reviewed commit. The HTTP/1.1 tests feed
 from __future__ import annotations
 
 import struct
+import sys
 import tracemalloc
 
 import pytest
@@ -765,29 +766,66 @@ async def test_default_headers_come_back_with_the_call_on_its_first_origin() -> 
 _CLOSE_DELIMITED = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n"
 
 
+def _tls_server(certs, close: str, payload: bytes):
+    """A one-connection TLS server in a thread: reads a request head, sends
+    `payload`, then ends with `close`. Returns (port, thread).
+
+    Blocking sockets, so every byte is in the kernel before the close on
+    every OS: an asyncio server's `abort()` right after a write throws the
+    write away on Windows' proactor loop (the client then saw nothing at
+    all, not a cut body). "tcp" is a FIN with no close_notify, what anyone
+    on the path can send.
+    """
+    import socket
+    import ssl
+    import threading
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(10)
+    context = certs.server_context(alpn=["http/1.1"])
+
+    def serve() -> None:
+        with listener:
+            try:
+                raw, _ = listener.accept()
+            except OSError:
+                return
+        raw.settimeout(10)
+        try:
+            tls = context.wrap_socket(raw, server_side=True)
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = tls.recv(65536)
+                if not chunk:
+                    return
+                head += chunk
+            tls.sendall(payload)
+            if close == "close_notify":
+                tls.unwrap()  # close_notify, and the client's in return
+                raw.shutdown(socket.SHUT_WR)
+            else:
+                # SSLSocket.shutdown drops the TLS layer first: a bare FIN.
+                tls.shutdown(socket.SHUT_WR)
+            while raw.recv(65536):  # until the client closes its side
+                pass
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            raw.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return listener.getsockname()[1], thread
+
+
 async def _tls_case(certs, close: str, head: bytes, body: bytes, read: str):
     """One response over TLS (HTTP/1.1), ended by `close`; what the client saw."""
     import asyncio
 
     from stario.http.client import Client, ProtocolError, Transport
     from stario.http.client import tls_context as client_tls
-    from tests.client.net import read_request
 
-    async def handle(
-        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        await read_request(reader)
-        writer.write(head + body)
-        await writer.drain()
-        if close == "close_notify":
-            writer.close()  # TLS close_notify, then TCP
-        else:
-            writer.transport.abort()  # TCP only: what an attacker can do
-
-    server = await asyncio.start_server(
-        handle, "127.0.0.1", 0, ssl=certs.server_context(alpn=["http/1.1"])
-    )
-    port = server.sockets[0].getsockname()[1]
+    port, thread = _tls_server(certs, close, head + body)
     transport = Transport(tls=client_tls(cafile=certs.ca, http2=False))
     got: list[bytes] = []
     try:
@@ -804,8 +842,7 @@ async def _tls_case(certs, close: str, head: bytes, body: bytes, read: str):
         return ("error", str(exc), b"".join(got))
     finally:
         await transport.aclose()
-        server.close()
-        await server.wait_closed()
+        await asyncio.to_thread(thread.join, 10)
 
 
 def _run_on(loop: str, coro):
@@ -818,7 +855,18 @@ def _run_on(loop: str, coro):
     return asyncio.run(coro)
 
 
-@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])
+LOOPS = [
+    "asyncio",
+    pytest.param(
+        "uvloop",
+        marks=pytest.mark.skipif(
+            sys.platform == "win32", reason="uvloop does not run on Windows"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("loop", LOOPS)
 def test_a_body_that_ends_with_close_notify_is_whole(certs, loop: str) -> None:
     outcome = _run_on(
         loop, _tls_case(certs, "close_notify", _CLOSE_DELIMITED, b"all of it", "whole")
@@ -826,7 +874,7 @@ def test_a_body_that_ends_with_close_notify_is_whole(certs, loop: str) -> None:
     assert outcome == ("ok", b"all of it")
 
 
-@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])
+@pytest.mark.parametrize("loop", LOOPS)
 def test_a_body_cut_by_a_bare_tcp_close_over_tls_fails(certs, loop: str) -> None:
     outcome = _run_on(
         loop, _tls_case(certs, "tcp", _CLOSE_DELIMITED, b"partial bo", "whole")
@@ -835,7 +883,7 @@ def test_a_body_cut_by_a_bare_tcp_close_over_tls_fails(certs, loop: str) -> None
     assert "close_notify" in outcome[1]
 
 
-@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])
+@pytest.mark.parametrize("loop", LOOPS)
 def test_a_stream_keeps_what_it_read_before_a_bare_tcp_close(certs, loop: str) -> None:
     outcome = _run_on(
         loop, _tls_case(certs, "tcp", _CLOSE_DELIMITED, b"partial bo", "stream")
@@ -844,7 +892,7 @@ def test_a_stream_keeps_what_it_read_before_a_bare_tcp_close(certs, loop: str) -
     assert outcome[2] == b"partial bo"  # the caller keeps the bytes it read
 
 
-@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])
+@pytest.mark.parametrize("loop", LOOPS)
 def test_a_body_with_a_length_does_not_need_close_notify(certs, loop: str) -> None:
     head = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\n"
     outcome = _run_on(loop, _tls_case(certs, "tcp", head, b"hello", "whole"))
