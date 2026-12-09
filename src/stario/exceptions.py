@@ -146,8 +146,10 @@ class RedirectException(Exception):
 class ClientDisconnected(Exception):
     """
     The client left: raised by a request body read that cannot finish, and
-    by `w.write()` or `w.drain()` more than 5 s after the client left (an
-    HTTP/2 reset or a lost connection).
+    by `w.write()` or `w.drain()` in the handler's own task more than 5 s
+    after the client left (an HTTP/2 reset or a lost connection). In another
+    task (a broadcaster) such a write does nothing and warns; 6.0 raises
+    there too. After `end()` neither raises.
 
     A handler that ends with it is a quiet end: the server aborts the
     response and marks the span `request.client_left`, with no error. For

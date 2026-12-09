@@ -8,7 +8,8 @@ connected. A client that already left is not: abort, mark the span with
 `request.client_left`, and do not fail or log. The same holds for a handler
 that ends with `ClientDisconnected` because its client left. When the server
 closed the connection itself (`w.server_closed`), the span gets
-`request.server_closed` instead (or an info log line without a span).
+`request.server_closed` instead: a clean return is quiet, and a
+`ClientDisconnected` gets an info log line when there is no span.
 Without a recording span the failure falls back to the `stario.http` logger —
 otherwise the crash would leave no trace at all.
 """
@@ -135,7 +136,14 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
                 # Streamed body, clean return: finish the frame the handler left open.
                 w.end()
             elif not w.completed:
-                if _client_left(c, w):
+                if _server_closed(w):
+                    # The server closed the connection (bad framing, a limit)
+                    # and its protocol error was the answer: a quiet end,
+                    # as for a client that left. Not a handler bug to log.
+                    if record:
+                        span.attr("request.server_closed", True)
+                    w.abort()
+                elif _client_left(c, w):
                     # A 500 here is text/plain. Datastar retries that, so a
                     # client that already left becomes a request storm.
                     if record:

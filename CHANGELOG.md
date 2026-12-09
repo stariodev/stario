@@ -82,6 +82,17 @@ buffer.
   once the response has started. The rule holds while a handler reads and
   while the server drains. Real uploads (1-byte chunks, 8 KiB chunks)
   pass.
+- **The server counts header whitespace against `max_header_bytes`.** The
+  whitespace before a field value was outside the count: 1000 fields of
+  `a:`, 15 KB of spaces and `x` (15 MB) passed the 64 KiB default, in the
+  head and in chunked trailers. The head is now also measured on the wire,
+  from the request target on, and trailers are counted in wire bytes. A
+  head over `max_header_bytes` on the wire gets the 431 of an over-long
+  head. One more than 16 KiB over it ends with 431 and a close at once, and
+  the rest is not read; 5.9 read an over-long head to its end, however
+  long, to answer a keep-alive 431. Ordinary heads are smaller on the wire
+  than in the count (each field is charged 32 bytes), so they are not
+  affected.
 
 The rules hold whatever a redirect function says. Each rule has a test. The
 full rules are at https://stario.dev/reference/client.
@@ -198,13 +209,20 @@ What the client does not do, so an app has to:
   CVE-2025-8671) and its GOAWAY stay. When the connection closes, its reset
   handlers still running are cancelled 5 s later.
 - **A write more than 5 s after the client left raises
-  `ClientDisconnected`,** on both protocols. Before that, writes to a client
-  that left do nothing. `await w.drain()` to a client that left yields to
-  the event loop once, and after 5 s raises `ClientDisconnected` too. So a
+  `ClientDisconnected` in the handler's own task,** on both protocols.
+  Before that, writes to a client that left do nothing. `await w.drain()`
+  to a client that left yields to the event loop once, and after 5 s raises
+  `ClientDisconnected` too, by the same rule. So a
   `while True: w.write(...); await w.drain()` loop can no longer hold the
   event loop, and a handler that streams on without checking ends. A
   handler that ends with `ClientDisconnected` while its client is gone is a
-  quiet end: no error is logged. `respond()` and `end()` never raise for it.
+  quiet end: no error is logged. `respond()` and `end()` never raise for
+  it, and neither do `write()` and `drain()` after `end()`. The exact rule:
+  - the caller is the handler's task (`asyncio.current_task()`): it raises;
+  - any other task, such as a broadcaster that writes to the writers of
+    parked handlers: nothing is sent and nothing raises, as in 5.9, and a
+    `DeprecationWarning` (once per request) says 6.0 raises there too (see
+    Deprecated).
   The rule for streaming handlers: check `c.disconnected` or use
   `c.alive()`. HTTP/1.1 otherwise keeps 5.9's behaviour: no cancel.
 - **At an HTTP/2 reset, `except asyncio.CancelledError` in a handler no
@@ -229,16 +247,23 @@ What the client does not do, so an app has to:
     kept connection (5.9 drained up to `max_body_bytes`), counted in wire
     bytes, chunk framing included. The drain has one deadline,
     `keep_alive_timeout` (`body_timeout` when that is off), which drained
-    bytes do not move.
+    bytes do not move. It starts when the handler returns, so a client that
+    sends nothing more after that is closed at it too (5.9 could leave such
+    a connection with no deadline at all).
   - `w.server_closed` is True when the server, not the client, ended the
     connection (a malformed body, trailers past the limit). A handler that
     then ends with `ClientDisconnected` is not marked
-    `request.client_left`.
+    `request.client_left`. A handler that then returns without a response
+    is not logged as an error: the server's 400 or 431 was the answer, and
+    the span gets `request.server_closed`. A protocol error behind
+    pipelined requests marks only the failing request; the requests before
+    it are answered normally and their `w.server_closed` stays False.
   - While the app shuts down, every HTTP/1 response head says
     `Connection: close` (5.9 closed without saying so).
   - Chunked trailers count against `max_header_bytes` together with the
-    head. Past it the request ends with 431 and a close, or only a close
-    if the response has started (5.9 read trailers without a limit).
+    head, in wire bytes. Past it the request ends with 431 and a close, or
+    only a close if the response has started (5.9 read trailers without a
+    limit).
   - An HTTP/1.0 request with `Connection: keep-alive` gets
     `Connection: keep-alive` on a response of known length (RFC 9112
     C.2.2), so the client reuses the connection. A streamed HTTP/1.0
@@ -248,6 +273,16 @@ What the client does not do, so an app has to:
 
 Each name keeps its 5.9 behaviour, warns with the replacement at your line,
 and is removed in 6.0. `TestClient` used the normal way does not warn.
+
+The server:
+
+- **A write or drain more than 5 s after the client left, from a task
+  other than the handler's,** does nothing, as in 5.9, and warns once per
+  request at your line. In 6.0 it raises `ClientDisconnected`, as it does
+  in the handler's own task now. Check `c.disconnected` (or use
+  `c.alive()`) and stop writing to that writer once it is True: a
+  broadcaster keeps the handler's `c` beside its `w`, or the handler
+  removes its `w` from the broadcaster's list when it ends.
 
 `stario_cython`:
 

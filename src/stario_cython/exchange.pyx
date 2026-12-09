@@ -96,6 +96,7 @@ include "router.pxi"
 # handler, telemetry and redirect code. `router.pxi` binds its names the
 # same way.
 cdef object _asyncio_sleep = asyncio.sleep
+cdef object _current_task = asyncio.current_task
 cdef object EMPTY_MATCH = None
 cdef object _Alive = None
 cdef object on_handler_done = None
@@ -233,6 +234,9 @@ cdef class HttpConnection:
         raise NotImplementedError("h2_abort")
 
     cdef void h2_handler_finished(self, RequestExchange ex):
+        pass
+
+    cdef void h1_drain_started(self, RequestExchange ex):
         pass
 
     cdef void h2_handler_ended(self, RequestExchange ex):
@@ -1000,6 +1004,7 @@ cdef class RequestExchange:
         self._stream_disc = None
         self._client_gone = False
         self._gone_at = 0.0
+        self._gone_warned = False
         self._h2_abandoned = False
         self._h2_date_line = None
         self._h2_date_bare = None
@@ -1643,6 +1648,7 @@ cdef class RequestExchange:
         self.handler_done = False
         self.handler_started = False
         self._client_gone = False
+        self._gone_warned = False
         self._h2_abandoned = False
         # A connection is H1 or H2 for life. Skip the H2 block on H1 reuse.
         # An H2 exchange recycled onto this thread still has _http2 set.
@@ -2006,6 +2012,9 @@ cdef class RequestExchange:
             self._connection.set_body_paused(self, False)
             if self._http2:
                 self._connection.h2_handler_finished(self)
+            else:
+                # The drain's one deadline starts now, not at the next read.
+                self._connection.h1_drain_started(self)
         if self._close_on_return:
             # The head said close; the handler may read the body until here.
             self._close_on_return = False
@@ -2779,7 +2788,7 @@ cdef class RequestExchange:
                 # Streaming on to a client that left, past the grace: the
                 # handler does not check c.disconnected. Raised here, at the
                 # call, so the code around it can still clean up.
-                raise ClientDisconnected()
+                self._gone_past_grace()
             return self
         if self._completed:
             if self._head_request:
@@ -3390,6 +3399,29 @@ cdef class RequestExchange:
                 return -1
         self._wake()
         self._maybe_recycle()
+        return 0
+
+    cdef int _gone_past_grace(self) except -1:
+        """A write or drain more than ``GONE_WRITE_GRACE`` after the client left.
+
+        In the handler's own task it raises ``ClientDisconnected``. In any
+        other task (a broadcaster that writes to parked handlers' writers)
+        it keeps 5.9's no-op and warns once per request: 6.0 raises there
+        too. Runs only past the grace, so the write path pays nothing.
+        """
+        cdef object own = self._handler_task
+        if own is None or _current_task() is own:
+            raise ClientDisconnected()
+        if not self._gone_warned:
+            self._gone_warned = True
+            from stario._deprecate import warn_deprecated
+
+            warn_deprecated(
+                "A write or drain to a client that left more than 5 s ago, "
+                "from a task other than its handler's, does nothing; in 6.0 "
+                "it raises ClientDisconnected. Check c.disconnected (or use "
+                "c.alive()) and stop writing to that writer when it is True."
+            )
         return 0
 
     cdef void c_client_gone(self, double now):
@@ -4235,9 +4267,11 @@ cdef class RequestHandle:
                 if (
                     ex is not None
                     and ex._client_gone
+                    and not ex._completed
                     and ex._connection.gone_expired(ex)
                 ):
-                    raise ClientDisconnected()
+                    # As write(): raises in the handler's task, warns in another.
+                    ex._gone_past_grace()
                 return
             await waiter
             ex = self._ex

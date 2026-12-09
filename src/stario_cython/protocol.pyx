@@ -398,6 +398,10 @@ cdef Py_ssize_t MAX_CHUNK_EXTENSIONS = 16 * 1024
 # 16 KiB. Overhead is every wire byte of the body that is not data: size
 # lines with their leading zeros and extensions, and the CRLF after data.
 cdef long long CHUNK_EXCESS_MAX = 16 * 1024
+# A head may be this much longer on the wire than ``max_header_bytes`` (OWS,
+# an over-long target or field that already earned its 431) before the
+# server stops reading it: 431 and close.
+cdef long long HEAD_WIRE_ALLOWANCE = 16 * 1024
 # Where a chunked request paused llhttp (``h1_pause``).
 cdef int PAUSE_AT_BODY = 1
 cdef int PAUSE_AT_CHUNK = 2
@@ -1174,6 +1178,9 @@ cdef class CHttpProtocol(HttpConnection):
     # ``at`` maps to ``h1_wire + (at - h1_exec_ptr)``.
     cdef long long h1_wire
     cdef const char* h1_exec_ptr
+    # Wire position where this request's target starts (-1 before it): the
+    # head's wire size, OWS included, is measured from here.
+    cdef long long h1_head_start
     # Chunked body framing (Go's excess rule): end of the last data, header
     # or trailer span; the excess; the credit of the chunk whose size line
     # just ended (16 + 2 * size, taken at its first data).
@@ -2228,6 +2235,7 @@ cdef class CHttpProtocol(HttpConnection):
             return
         # Seed the header budget: the request line itself costs a field.
         self.head_bytes = 40
+        self.h1_head_start = -1
         self.request_dispatched = False
         self.header_timeout_reset = True
         self.h1_headers_too_large = False
@@ -2238,6 +2246,8 @@ cdef class CHttpProtocol(HttpConnection):
     cdef void _on_url(self, const char* at, size_t length) noexcept:
         if self.rejected or self.reading_exchange is None:
             return
+        if self.h1_head_start < 0:
+            self.h1_head_start = self._wire_at(at)
         if self.h1_headers_too_large or self._header_too_large(length):
             return
         if self.reading_exchange.append_request_url(at, length) != 0:
@@ -2273,6 +2283,44 @@ cdef class CHttpProtocol(HttpConnection):
         ):
             self._protocol_error(400, "Invalid HTTP request")
 
+    cdef inline bint _head_wire_over(self, const char* end) noexcept:
+        """True when the head, in wire bytes up to ``end``, passes the limit.
+
+        Spans alone leave out the whitespace before a value, so a field of
+        ``a:`` plus 15 KB of spaces cost 33 bytes. The wire size from the
+        request target counts it. Normal heads are smaller on the wire than
+        in the budget (each field is charged 32 bytes for about 4 bytes of
+        separators), so only padded heads meet this check.
+        """
+        if (
+            self._wire_at(end) - self.h1_head_start
+            <= <long long>self.max_header_bytes
+        ):
+            return False
+        self._head_wire_refuse(self._wire_at(end))
+        return True
+
+    cdef void _head_wire_refuse(self, long long end) noexcept:
+        """Past ``max_header_bytes`` on the wire: the 431 of an over-long head
+        (keep-alive when it can be). Past ``HEAD_WIRE_ALLOWANCE`` more: 431
+        and close now, so the rest of the head is never read."""
+        self.h1_headers_too_large = True
+        if (
+            end - self.h1_head_start
+            > <long long>self.max_header_bytes + HEAD_WIRE_ALLOWANCE
+        ):
+            self._protocol_error(431, "Request header fields too large")
+
+    cdef void _check_head_pending(self) noexcept:
+        """After a read: an unfinished head (a line of OWS, a target or a
+        field without end) counts in wire bytes too."""
+        if (
+            self.h1_head_start >= 0
+            and self.h1_wire - self.h1_head_start
+            > <long long>self.max_header_bytes + HEAD_WIRE_ALLOWANCE
+        ):
+            self._head_wire_refuse(self.h1_wire)
+
     cdef void _trailer_bytes(self, size_t length) noexcept:
         """Count chunked trailer bytes against ``max_header_bytes``.
 
@@ -2286,15 +2334,28 @@ cdef class CHttpProtocol(HttpConnection):
             self.h1_headers_too_large = False
             self._protocol_error(431, "Request header fields too large")
 
+    cdef void _trailer_wire(self, const char* end) noexcept:
+        """Charge the trailer bytes since the last span (``h1_mark``), OWS
+        and line breaks included, and move the mark to ``end``."""
+        cdef long long wire = self._wire_at(end)
+        cdef long long gap = wire - self.h1_mark
+        self.h1_mark = wire
+        if gap > 0:
+            self._trailer_bytes(<size_t>gap)
+
     cdef void _on_header_field(self, const char* at, size_t length) noexcept:
         if self.rejected or self.reading_exchange is None:
             return
         if self.h1_in_trailers:
-            # Trailer bytes are counted against max_header_bytes, not as framing.
-            self.h1_mark = self._wire_at(at + length)
-            self._trailer_bytes(length)
+            # Trailer bytes are counted against max_header_bytes, not as
+            # framing, in wire bytes: the line break before the field too.
+            self._trailer_wire(at + length)
             return
-        if self.h1_headers_too_large or self._header_too_large(length):
+        if (
+            self._head_wire_over(at + length)
+            or self.h1_headers_too_large
+            or self._header_too_large(length)
+        ):
             return
         if self.reading_exchange.append_request_header_name(at, length) != 0:
             self._protocol_error(400, "Invalid HTTP request")
@@ -2303,10 +2364,14 @@ cdef class CHttpProtocol(HttpConnection):
         if self.rejected or self.reading_exchange is None:
             return
         if self.h1_in_trailers:
-            self.h1_mark = self._wire_at(at + length)
-            self._trailer_bytes(length)
+            # The colon and the whitespace before the value count too.
+            self._trailer_wire(at + length)
             return
-        if self.h1_headers_too_large or self._header_too_large(length):
+        if (
+            self._head_wire_over(at + length)
+            or self.h1_headers_too_large
+            or self._header_too_large(length)
+        ):
             return
         if self.reading_exchange.append_request_header_value(at, length) != 0:
             self._protocol_error(400, "Invalid HTTP request")
@@ -3134,10 +3199,10 @@ cdef class CHttpProtocol(HttpConnection):
         # handler's ClientDisconnected apart from a client that left.
         if exchange is not None:
             exchange._server_closed = True
-        if self.active_exchange is not None:
-            self.active_exchange._server_closed = True
         try:
             if transport is None or transport.is_closing():
+                if self.active_exchange is not None:
+                    self.active_exchange._server_closed = True
                 self._abort_reading_and_pending()
                 return
 
@@ -3157,6 +3222,11 @@ cdef class CHttpProtocol(HttpConnection):
                 self._finish_protocol_span(status, span, method, path)
                 self._set_pause_reason(PAUSE_REJECTED, True)
                 return
+            # Not deferred: the connection closes now, under the active
+            # handler too. (A deferred error leaves the earlier responses
+            # to go out normally, so their handlers are not marked.)
+            if self.active_exchange is not None:
+                self.active_exchange._server_closed = True
 
             if exchange is not None and (
                 exchange._status_code >= 0 or exchange._completed
@@ -3917,6 +3987,30 @@ cdef class CHttpProtocol(HttpConnection):
         self._h2_reset_if_half_open(ex)
         self._h2_send()
 
+    cdef void h1_drain_started(self, RequestExchange ex):
+        """The handler returned with the body unfinished: arm TIMEOUT_DRAIN.
+
+        Armed here, not by the next read, so a client that goes silent
+        once the handler is done still meets the deadline. It replaces an
+        idle deadline from ``response_completed`` (a read while the handler
+        ran may have cleared that one). A head that said close skips it:
+        the lingering close has its own deadline.
+        """
+        if (
+            self.reading_exchange is not ex
+            or self.close_on_return is ex
+            or self.rejected
+            or self.lingering
+        ):
+            return
+        if self.timeout_kind == TIMEOUT_NONE or self.timeout_kind == TIMEOUT_IDLE:
+            self._arm_timeout(
+                TIMEOUT_DRAIN,
+                self.keep_alive_timeout
+                if self.keep_alive_timeout > 0
+                else self.body_timeout,
+            )
+
     cdef void _h2_fail_stream(self, int32_t stream_id) noexcept:
         """Reset one stream after a server-side failure; others keep going."""
         self._h2_reject_stream(stream_id, NGHTTP2_INTERNAL_ERROR)
@@ -4466,6 +4560,8 @@ cdef class CHttpProtocol(HttpConnection):
                 self._protocol_error(400, "Invalid HTTP request")
             elif self.h1_chunked:
                 self._check_chunk_pending()
+            elif self.reading_exchange is not None and not self.h1_in_trailers:
+                self._check_head_pending()
             return
         # Bound each execute so a pause flag set by a callback can stop the
         # rest of a large read; the remainder is held, not lost.
@@ -4481,6 +4577,10 @@ cdef class CHttpProtocol(HttpConnection):
                 return
             if self.h1_chunked:
                 self._check_chunk_pending()
+                if self.rejected:
+                    return
+            elif self.reading_exchange is not None and not self.h1_in_trailers:
+                self._check_head_pending()
                 if self.rejected:
                     return
             offset = end

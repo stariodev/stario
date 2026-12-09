@@ -257,6 +257,9 @@ put a process-global increment on that path.
 
 - A connection-closing protocol error behind in-flight pipelined requests is
   deferred: parsing stops, earlier responses go out, then the error and close.
+  Only the failing request gets `w.server_closed`; the earlier ones are
+  answered normally. A handler that returns without a response after a
+  server close is a quiet end (span `request.server_closed`), not an error.
   Keep-alive 413/431 go through `_dispatch` like any request.
 - An unread HTTP/1 body (Go's `maxPostHandlerReadBytes`): a response head
   says `Connection: close` when more than 256 KiB (`SMALL_BODY`) of the
@@ -266,14 +269,25 @@ put a process-global increment on that path.
   connection at most 256 KiB more is drained after the handler returns
   (wire bytes, chunk framing included), within one deadline
   (`TIMEOUT_DRAIN`: `keep_alive_timeout`, or `body_timeout` when that is
-  off) that drained bytes do not move. Chunked bodies follow Go's
+  off) that drained bytes do not move. `handler_finished` arms it through
+  `h1_drain_started` when the drain begins, replacing the idle deadline of
+  the response, so a client that sends nothing more still meets it. Chunked bodies follow Go's
   CVE-2023-39326 rule: 16 bytes of framing plus twice the data per chunk,
   at most 16 KiB of excess (llhttp pauses at each chunk-size line so the
   framing is measured on the wire). The head also says `close` while the app drains, and
   `keep-alive` to an HTTP/1.0 keep-alive request when the length is known
   (`RequestExchange._h1_connection_field`, off the fast path). Chunked
-  trailers share the head's `max_header_bytes` budget: past it, 431 and
-  close, or only the close once a response has started. The extensions of
+  trailers share the head's `max_header_bytes` budget, in wire bytes
+  (whitespace and line breaks between spans count): past it, 431 and
+  close, or only the close once a response has started. The head itself
+  is counted by spans (plus 32 per field), and also measured on the wire
+  from the request target (`h1_head_start`): whitespace before a value is
+  in no span. Over `max_header_bytes` on the wire it is an over-long head
+  (keep-alive 431 when it can be); over it by `HEAD_WIRE_ALLOWANCE`
+  (16 KiB), 431 and close at once, checked at each header span and after
+  each read (`_check_head_pending`), so neither a padded head nor an
+  endless line is read to its end. On the fast path this is one subtract
+  and compare per header span. The extensions of
   one chunk-size line may take 16 KiB (`MAX_CHUNK_EXTENSIONS`): past it,
   400 and close.
 - Body backpressure: HTTP/1 pauses the socket (bodies not yet read pause after
@@ -288,8 +302,11 @@ put a process-global increment on that path.
   refused for them. When the connection closes they are cancelled
   `GONE_WRITE_GRACE` (5 s) later by an `_AbandonedAfterClose` entry on the
   loop's tick, and the idle timeout waits while any run. A `w.write()` or
-  `w.drain()` more than `GONE_WRITE_GRACE` after the client left raises
-  `ClientDisconnected` (one clock read in that call, no timer), and
+  `w.drain()` more than `GONE_WRITE_GRACE` after the client left, before
+  `end()`, raises `ClientDisconnected` in the handler's own task
+  (`_gone_past_grace`: one clock read, then one `current_task()` compare,
+  only on a write to a gone client; no timer). In another task it does
+  nothing and warns once per request (`DeprecationWarning`; 6.0 raises).
   `w.drain()` to a gone client always yields once.
 - `close_if_idle()` on HTTP/2 sends GOAWAY(last processed stream); the socket
   closes when `nghttp2_session_want_read/write` both return 0.

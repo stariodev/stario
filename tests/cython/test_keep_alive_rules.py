@@ -701,6 +701,104 @@ async def test_trailer_flood_is_bounded_and_split_independent(split: str) -> Non
         await _finish(app, transport)
 
 
+HEAD_WIRE_ALLOWANCE = 16 * KIB  # protocol.pyx
+OWS_LINE = b"a:" + b" " * 15000 + b"x\r\n"
+
+
+def _feed_until_closed(proto, transport, pieces) -> int:
+    fed = 0
+    for piece in pieces:
+        if transport.is_closing() or transport.eof:
+            break
+        proto.data_received(piece)
+        fed += len(piece)
+    return fed
+
+
+@pytest.mark.parametrize("split", ["whole", "lines", "parts"])
+@pytest.mark.parametrize("where", ["head", "trailers"])
+async def test_whitespace_before_values_counts_against_the_budget(
+    split: str, where: str
+) -> None:
+    """Fields of ``a:``, 15 KB of spaces and ``x``: the spans are 2 bytes
+    each, the wire 15 KB. The budget counts the wire: 431 and close once
+    the head (or the trailers) pass ``max_header_bytes`` by 16 KiB."""
+    app = await _upload_app()
+
+    async def page(_c, w) -> None:
+        w.text("ran")
+
+    app.add(Route("GET /"), page)
+    proto, transport = _attach(app)
+    if where == "head":
+        start = b"GET / HTTP/1.1\r\nHost: t\r\n"
+    else:
+        start = (
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"3\r\nabc\r\n0\r\n"
+        )
+    flood = OWS_LINE * 100 + b"\r\n"
+    if split == "whole":
+        pieces = [start + flood]
+    elif split == "lines":
+        pieces = [start] + [OWS_LINE] * 100 + [b"\r\n"]
+    else:
+        pieces = [start] + [flood[i : i + 1000] for i in range(0, len(flood), 1000)]
+    try:
+        fed = _feed_until_closed(proto, transport, pieces)
+        await _settle(app)
+        assert response_statuses(transport.writes) == [431]
+        assert transport.is_closing()
+        if split != "whole":
+            assert fed <= 64 * KIB + HEAD_WIRE_ALLOWANCE + len(start) + len(OWS_LINE)
+    finally:
+        await _finish(app, transport)
+
+
+@pytest.mark.parametrize("where", ["head", "trailers"])
+async def test_one_endless_line_of_whitespace_is_bounded(where: str) -> None:
+    """``a:`` and spaces with no value and no line end: no span callback
+    comes, so the check after each read ends it."""
+    app = await _upload_app()
+    proto, transport = _attach(app)
+    if where == "head":
+        start = b"GET / HTTP/1.1\r\nHost: t\r\na:"
+    else:
+        start = (
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"3\r\nabc\r\n0\r\na:"
+        )
+    try:
+        fed = _feed_until_closed(proto, transport, [start] + [b" " * 1000] * 1000)
+        await _settle(app)
+        assert transport.is_closing()
+        assert fed <= 64 * KIB + HEAD_WIRE_ALLOWANCE + 2000
+    finally:
+        await _finish(app, transport)
+
+
+async def test_a_head_with_ordinary_whitespace_still_passes() -> None:
+    """Padding inside the budget is fine: 40 fields with 200 spaces each,
+    and a head whose spans fill most of the budget."""
+    app = App()
+
+    async def page(_c, w) -> None:
+        w.text("ok")
+
+    app.add(Route("GET /"), page)
+    proto, transport = _attach(app, max_header_bytes=16 * KIB)
+    try:
+        padded = b"".join(b"x-%d:" % i + b" " * 200 + b"v\r\n" for i in range(40))
+        proto.data_received(b"GET / HTTP/1.1\r\nHost: t\r\n" + padded + b"\r\n")
+        full = b"".join(b"x-%d: " % i + b"v" * 200 + b"\r\n" for i in range(60))
+        proto.data_received(b"GET / HTTP/1.1\r\nHost: t\r\n" + full + b"\r\n")
+        await _settle(app)
+        assert response_statuses(transport.writes) == [200, 200]
+        assert not transport.is_closing()
+    finally:
+        await _finish(app, transport)
+
+
 # --- 4. HTTP/1.0 keep-alive ---------------------------------------------------
 
 
@@ -854,6 +952,84 @@ async def test_server_close_during_a_read_is_logged_not_called_a_client_leaving(
         await _finish(app, transport)
 
 
+@pytest.mark.parametrize("traced", [False, True], ids=["log", "span"])
+async def test_a_quiet_return_after_a_server_close_is_not_an_error(
+    caplog: pytest.LogCaptureFixture, traced: bool
+) -> None:
+    """The handler catches the ClientDisconnected of a malformed body and
+    returns: the server's 400 was the answer, so no error log and no failed
+    span."""
+    from stario.testing.tracer import TestTracer
+
+    app = App()
+
+    async def read(c, w) -> None:
+        try:
+            await c.req.body()
+        except Exception:
+            return
+        w.text("ok")
+
+    app.add(Route("POST /"), read)
+    with TestTracer() as tracer:
+        proto, transport = _attach(app, **({"tracer": tracer} if traced else {}))
+        try:
+            with caplog.at_level(logging.INFO, logger="stario.http"):
+                proto.data_received(
+                    b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    b"3\r\nabcX"
+                )
+                await _settle(app)
+            assert response_statuses(transport.writes) == [400]
+            assert transport.is_closing()
+            assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+            assert "without sending a response" not in caplog.text
+            if traced:
+                # The protocol error ended the span with its 400; the return
+                # adds no failure to it.
+                assert_status_span(tracer, 400)
+                assert not any(sp.status == "error" for sp in tracer.finished_spans())
+        finally:
+            await _finish(app, transport)
+
+
+async def test_a_deferred_protocol_error_does_not_mark_the_earlier_request() -> None:
+    """A malformed request behind a pipelined one: the earlier response goes
+    out normally, so its handler does not see ``w.server_closed``."""
+    app = App()
+    release = asyncio.Event()
+    seen: dict[str, object] = {}
+
+    async def slow(c, w) -> None:
+        await release.wait()
+        seen["server_closed"] = w.server_closed
+        w.text("slow")
+
+    async def read(c, w) -> None:
+        await c.req.body()
+        w.text("read")
+
+    app.add(Route("GET /slow"), slow)
+    app.add(Route("POST /"), read)
+    proto, transport = _attach(app)
+    try:
+        proto.data_received(
+            b"GET /slow HTTP/1.1\r\nHost: t\r\n\r\n"
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"3\r\nabcX"
+        )
+        await _settle(app, wait=False)
+        assert not transport.is_closing()
+        release.set()
+        await _settle(app)
+        assert seen == {"server_closed": False}
+        assert response_statuses(transport.writes) == [200, 400]
+        assert transport.is_closing()
+    finally:
+        release.set()
+        await _finish(app, transport)
+
+
 # --- Chunk extensions (CVE-2024-22019 class) ----------------------------------
 
 MAX_CHUNK_EXTENSIONS = 16 * KIB  # protocol.pyx
@@ -976,6 +1152,44 @@ async def test_a_drain_after_the_handler_has_one_deadline(
         took = await _drain_until_closed(proto, transport, piece, 100)
         assert transport.is_closing()
         assert bound <= took <= bound + 2.5
+    finally:
+        await _finish(app, transport)
+
+
+@pytest.mark.parametrize("trickle", [True, False], ids=["trickle", "silent"])
+async def test_a_drain_that_starts_silent_still_has_its_deadline(trickle: bool) -> None:
+    """The handler answers, runs on while the client sends a few body bytes
+    (they clear the idle deadline of the response), then returns. The
+    client sends nothing more: the drain deadline closes it all the same."""
+    app = App()
+
+    async def answer_then_wait(c, w) -> None:
+        async for _ in c.req.stream(max_chunk=1):
+            break
+        w.text("ok")
+        await asyncio.sleep(0.5)
+
+    app.add(Route("POST /"), answer_then_wait)
+    proto, transport = _attach(app, keep_alive_timeout=1.0, body_timeout=1.0)
+    loop = asyncio.get_running_loop()
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _chunk(1)
+        )
+        await _settle(app, wait=False)
+        assert response_statuses(transport.writes) == [200]
+        if trickle:
+            proto.data_received(b"100\r\n")
+            for _ in range(3):
+                await asyncio.sleep(0.1)
+                proto.data_received(b"z")
+        await app.drain_tasks()
+        start = loop.time()
+        while not transport.is_closing() and loop.time() - start < 30:
+            await asyncio.sleep(0.25)
+        assert transport.is_closing()
+        assert loop.time() - start <= 1.0 + 1.5
     finally:
         await _finish(app, transport)
 
