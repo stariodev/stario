@@ -409,6 +409,8 @@ cdef class RequestExchange:
     # ``loop.time()`` when the client left; a ``write()`` or ``drain()``
     # past ``GONE_WRITE_GRACE`` after it raises ``ClientDisconnected``.
     cdef double _gone_at
+    # A write or drain past the grace came from another task: warned once.
+    cdef bint _gone_warned
     # The stream was reset while the handler runs: the connection holds it
     # in ``h2_abandoned`` (capped) until the handler task ends.
     cdef bint _h2_abandoned
@@ -498,6 +500,7 @@ cdef class RequestExchange:
     cdef int c_feed(self, const char* at, size_t length) noexcept
     cdef int c_complete(self) noexcept
     cdef void c_abort(self)
+    cdef int _gone_past_grace(self) except -1
     cdef void c_client_gone(self, double now)
     cdef void _clear_body_storage(self) noexcept
     cdef char* _body_ptr(self) noexcept
