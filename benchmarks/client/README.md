@@ -77,13 +77,16 @@ All times are measured on the client side of loopback.
   *New connection*: a fresh client for every sample, so it includes TCP, TLS
   and, for HTTP/2, the settings exchange. Client construction is not timed.
   *Reused*: the same warm client, connection already open.
-- **events/s.** One `GET /events/10000`. The client reads all 10,000 events
-  and counts them. The figure is events divided by the time of the whole
-  stream (median of 3 repetitions in a round). `httpx` and `aiohttp` have no
-  server-sent events parser: their lanes read lines and count the events (a
-  `data:` line followed by a blank line). That is a minimal parse. `stario`
-  uses `iter_events()`, which parses every field. So a Stario win here is a
-  win over a minimal parser, and a Stario loss is a loss against less work.
+- **events/s.** One `GET /events/10000`. The client parses all 10,000
+  events to the same result, (event, data, id), and the harness checks the
+  count and the last event. The figure is events divided by the time of the
+  whole stream (median of 3 repetitions in a round). `httpx` and `aiohttp`
+  have no server-sent events parser, so their lanes feed their library's
+  own lines (`aiter_lines()`, `async for line in response.content`) to
+  `EventDecoder` in `lanes.py`: the WHATWG decoder of `httpx-sse`, written
+  out so the run needs no extra package. `stario` uses `iter_events()`.
+  Until client stage 6 the two other lanes only counted lines, so the
+  lanes did not do equal work.
 - **Memory.** Each lane runs in its own fresh process, in plain `asyncio`, so
   lanes do not pollute each other.
   - *peak after import*: `ru_maxrss` right after importing the library, and

@@ -9,7 +9,7 @@ library type:
     await lane.open(base_url, ca_file)       build the client (no connection yet)
     await lane.get(path)        -> (status, body_bytes)
     await lane.first_byte(path) -> (seconds until the response head, status, body_bytes)
-    await lane.events(path)     -> (status, number_of_events)
+    await lane.events(path)     -> (status, number_of_events, last (event, data, id))
     await lane.hold(path)       -> async close function; returns once the first event arrived
     await lane.close()
 
@@ -53,6 +53,44 @@ class Lane:
 def tls_context(ca_file: str | None) -> ssl.SSLContext | None:
     """Verification stays on: the throwaway certificate is the only CA."""
     return ssl.create_default_context(cafile=ca_file) if ca_file else None
+
+
+class EventDecoder:
+    """Server-sent events from text lines, by the WHATWG rules.
+
+    The decoder of httpx-sse (`SSEDecoder`), written out so the run needs no
+    extra package. The httpx and aiohttp lanes feed it their library's own
+    lines; each event comes out as (event, data, id), the same result the
+    Stario lane takes from `iter_events()`.
+    """
+
+    __slots__ = ("data", "event", "last_id")
+
+    def __init__(self) -> None:
+        self.event = ""
+        self.data: list[str] = []
+        self.last_id = ""
+
+    def decode(self, line: str) -> tuple[str, str, str] | None:
+        if not line:
+            if not self.event and not self.data:
+                return None
+            event = (self.event, "\n".join(self.data), self.last_id)
+            self.event = ""
+            self.data = []
+            return event
+        if line.startswith(":"):
+            return None
+        name, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if name == "data":
+            self.data.append(value)
+        elif name == "event":
+            self.event = value
+        elif name == "id" and "\0" not in value:
+            self.last_id = value
+        return None
 
 
 # The headers every lane sends, so the server's work is the same for all.
@@ -106,18 +144,15 @@ class HttpxLane(Lane):
             return dt, r.status_code, n
 
     async def events(self, path):
-        # Neither httpx nor aiohttp parses SSE: read lines, count the events (the
-        # same minimal parse in both lanes; httpx-sse does about this much).
-        n = 0
+        # httpx has no SSE parser: its lines go through EventDecoder, the
+        # decoder httpx-sse puts on `aiter_lines()`.
+        n, last, decoder = 0, None, EventDecoder()
         async with self.client.stream("GET", path) as r:
-            pending = False
             async for line in r.aiter_lines():
-                if line.startswith("data:"):
-                    pending = True
-                elif not line and pending:  # a blank line ends an event
+                if (event := decoder.decode(line)) is not None:
                     n += 1
-                    pending = False
-            return r.status_code, n
+                    last = event
+            return r.status_code, n, last
 
     async def hold(self, path):
         cm = self.client.stream("GET", path)
@@ -177,16 +212,16 @@ class AiohttpLane(Lane):
             return dt, r.status, len(body)
 
     async def events(self, path):
-        n = 0
+        # aiohttp has no SSE parser either: its lines (bytes, with the line
+        # end) are decoded and go through the same EventDecoder.
+        n, last, decoder = 0, None, EventDecoder()
         async with self.session.get(path) as r:
-            pending = False
-            async for line in r.content:
-                if line.startswith(b"data:"):
-                    pending = True
-                elif line == b"\n" and pending:  # a blank line ends an event
+            async for raw in r.content:
+                line = raw.decode().removesuffix("\n").removesuffix("\r")
+                if (event := decoder.decode(line)) is not None:
                     n += 1
-                    pending = False
-            return r.status, n
+                    last = event
+            return r.status, n, last
 
     async def hold(self, path):
         r = await self.session.get(path)
@@ -264,11 +299,12 @@ class StarioLane(Lane):
             return dt, r.status_code, n
 
     async def events(self, path):
-        n = 0
+        n, last = 0, None
         async with self.client.stream("GET", path) as r:
-            async for _ in r.iter_events():
+            async for ev in r.iter_events():
                 n += 1
-            return r.status_code, n
+                last = (ev.get("event", ""), ev.get("data", ""), ev.get("id", ""))
+            return r.status_code, n, last
 
     async def hold(self, path):
         cm = self.client.stream("GET", path)

@@ -198,12 +198,14 @@ def hot_path_findings(
     ours_only: bool = True,
     base_url: bool = True,
     shared: bool = False,
+    events: bool = False,
 ) -> dict[str, list[str]]:
     """Run requests to a loopback app; what the last one touched, by function.
 
     `shared`: a shared client (`shared=True`) with default params and two
     middleware layers, whose attribute loads are checked too (`self.<name>`
-    in `Client` and `Transport` methods).
+    in `Client` and `Transport` methods). `events`: each request is a
+    stream of server-sent events read with `iter_events()`.
     """
     from stario import App, Client, Route
     from stario.http.client import Transport
@@ -221,7 +223,16 @@ def hot_path_findings(
         async def hello(c: Any, w: Any) -> None:
             w.text("hello")
 
+        async def feed(c: Any, w: Any) -> None:
+            w.headers.set("content-type", "text/event-stream")
+            w.write_headers(200)
+            w.write(b"event: e\nid: 1\ndata: one\n\n")
+            await w.drain()
+            w.write(b"data: two\ndata: lines\n\n")
+            w.end()
+
         app.add(Route("GET", "/hello"), hello)
+        app.add(Route("GET", "/events"), feed)
         connections = Connections()
 
         def factory() -> HttpProtocol:
@@ -244,9 +255,19 @@ def hot_path_findings(
         ) as client:
             if shared:
                 instances["Client"], instances["Transport"] = client, transport
-            path = "/hello" if base_url else f"{origin}/hello"
+            name = "/events" if events else "/hello"
+            path = name if base_url else f"{origin}{name}"
+
+            async def one() -> None:
+                if not events:
+                    (await client.get(path)).raise_for_status()
+                    return
+                async with client.stream("GET", path) as response:
+                    got = [event async for event in response.iter_events()]
+                assert len(got) == 2, got
+
             for _ in range(20):
-                (await client.get(path)).raise_for_status()
+                await one()
             mon = sys.monitoring
             ours: list[types.CodeType] = []
             mon.use_tool_id(_TOOL, "stario-hotpath")
@@ -262,7 +283,7 @@ def hot_path_findings(
                         mon.set_local_events(_TOOL, code, mon.events.LINE)
                 else:
                     mon.set_events(_TOOL, mon.events.LINE)
-                (await client.get(path)).raise_for_status()
+                await one()
             finally:
                 for code in ours:
                     mon.set_local_events(_TOOL, code, 0)
@@ -287,22 +308,30 @@ def main() -> int:
     )
     p = ap.parse_args()
     total = 0
-    for http2 in (False, True):
-        for base_url, shared in ((True, False), (False, False), (True, True)):
-            found = hot_path_findings(
-                http2=http2, ours_only=not p.all, base_url=base_url, shared=shared
-            )
-            label = (
-                f"{'h2' if http2 else 'h1'}, "
-                f"{'base_url' if base_url else 'absolute URL'}"
-                + (", shared client with params and middleware" if shared else "")
-            )
-            print(f"\n{label}: {sum(map(len, found.values()))} loads of shared objects")
-            for where, what in found.items():
-                print(f"  {where}")
-                for item in what:
-                    print(f"      {item}")
-            total += len(found)
+    for events in (False, True):
+        for http2 in (False, True):
+            for base_url, shared in ((True, False), (False, False), (True, True)):
+                found = hot_path_findings(
+                    http2=http2,
+                    ours_only=not p.all,
+                    base_url=base_url,
+                    shared=shared,
+                    events=events,
+                )
+                label = (
+                    f"{'h2' if http2 else 'h1'}, "
+                    f"{'base_url' if base_url else 'absolute URL'}"
+                    + (", shared client with params and middleware" if shared else "")
+                    + (", server-sent events (iter_events)" if events else "")
+                )
+                print(
+                    f"\n{label}: {sum(map(len, found.values()))} loads of shared objects"
+                )
+                for where, what in found.items():
+                    print(f"  {where}")
+                    for item in what:
+                        print(f"      {item}")
+                total += len(found)
     return 1 if total else 0
 
 

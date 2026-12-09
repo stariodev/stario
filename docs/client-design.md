@@ -130,7 +130,24 @@ async with api.stream(
 ```
 
 `stream` returns as soon as the headers arrive. `iter_bytes`, `iter_lines`,
-`iter_events` and `body` read the rest. Leaving the block ends the exchange:
+`iter_events` and `body` read the rest.
+
+`iter_events` reads the stream by the WHATWG event-stream rules (HTML,
+"Server-sent events"): CRLF, LF or CR ends a line, a blank line dispatches,
+one leading BOM is dropped, one space after the colon is dropped, an event
+with no data is not dispatched, an `id` with a NUL is ignored, and the last
+event ID carries over. Each event is a dict: `data` always, `event` when the
+server set a type, `id` when the last event ID is not empty; `retry` is not
+exposed. `iter_events(max_event_bytes=1 MiB)` caps what one unfinished
+event holds; past it the response ends with `ProtocolError`, and a limit
+below 1 raises `ValueError`. The count is: the event type's bytes; for each
+data line, its bytes, its line feed and 64 for the `str` it becomes (so
+many short lines cannot hold far more memory than the limit: measured at
+0.8 to 1.0 times it); and every byte of the line being read, its field name
+and colon included. So an event's data can be at most the limit minus that
+prefix (`data: `) and 65 bytes. The cap is an argument of the call, not
+client policy: it bounds one reader, as `max_response_bytes` bounds one
+whole body, and streams are otherwise not limited. Leaving the block ends the exchange:
 on HTTP/2 the stream is reset and the connection stays; on HTTP/1.1 the
 connection closes. Cancelling the task does the same.
 
@@ -804,6 +821,49 @@ per open `aiohttp` connection.
 So the gate has two parts. On speed the client must beat `httpx` on every
 line and be at least level with `aiohttp` over HTTP/1.1. On memory it must
 use no more than `httpx`.
+
+### What stage 6 measured
+
+Stage 6 (9 December) ran the full harness before and after, over TLS, 5
+rounds of 3 seconds, on the same M1 (load 2). The table is in
+`docs/client-plan.md`. The result:
+
+- **Speed: met on every line.** Every request line and both first-byte
+  lines beat `httpx` (10 to 61 times on requests), and `stario h1` beats
+  `aiohttp` on each of them (1.19 to 1.48 times).
+- **Server-sent events: met, after two changes.** The lanes did not do
+  equal work: `httpx` and `aiohttp` only counted lines. Now each lane
+  parses every event to (event, data, id): the two others feed their
+  library's own lines to the WHATWG decoder of `httpx-sse`, and the
+  harness checks the last event. Then `iter_events` moved to C
+  (`EventReader` in `stario_cython.client`). The Python reader searched the
+  whole buffer for `\r\n\r\n` once per event and copied the rest of the
+  buffer each time, so most of its time went to `bytes.find`. Events per
+  second now: 2.16 M over HTTP/1.1 and 1.93 M over HTTP/2, against 1.01 M
+  and 655 k for `httpx` and 411 k for `aiohttp`.
+- **Memory: met for import, not for the three other lines.** An open
+  HTTP/1.1 stream is a TLS connection, and Stario's costs about twice what
+  `httpx`'s does (127 KB against 58). The cause is asyncio's TLS layer,
+  not the client's own objects. Measured per connection on plain asyncio
+  (64 connections, RSS): asyncio's `SSLProtocol` as stage 5 left it 90 KB;
+  the `ssl.SSLObject` and `MemoryBIO` stream that `httpx` runs on (anyio)
+  46 KB. A smaller read buffer (16 KiB in place of 256 KiB) saved 10 KB of
+  126 and was dropped. Meeting this line needs a TLS layer of the
+  client's own on `ssl.SSLObject`, as anyio has: a security-sensitive
+  change for its own stage and review. An open HTTP/2 stream reads 9 KB
+  against 7: the same allocations are kept as before (tracemalloc, malloc
+  in use), and the 1 to 2 KB is heap layout. An idle connection (+0.06 MB
+  against +0.03 to +0.05) is inside the noise of `ps` on macOS.
+
+The review of stage 6 changed the rules to WHATWG's exactly, with a limit
+(section 3). The rules the readers had until then were inherited from the
+first `TestClient` and never written down: an event ended at `\n\n` or
+`\r\n\r\n` only, a CR alone ended nothing, a line that started with a
+space continued the last data line (and joining those lines was
+quadratic), all spaces after the colon were dropped, field names were
+stripped, events with no data were yielded as `{}` or `{"event": ...}`,
+and `id` was not carried over. Stario 5.9's `TestClient` shipped those
+rules in `TestStreamResponse.iter_events` (`TestClient.stream`).
 
 ## 10. Left out, and what sits on top
 

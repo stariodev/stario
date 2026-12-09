@@ -2,8 +2,11 @@
 
 Drives the request path and the markup builder through the in-process
 benchmarks (the fast paths in `inproc.py`, everything else in
-`inproc_paths.py`), so the compiler sees which branches a server takes. Runs
-against the instrumented extensions setup.py puts first on PYTHONPATH.
+`inproc_paths.py`), so the compiler sees which branches a server takes, and
+the client through `benchmarks/client/inproc.py` (HTTP/1.1 and HTTP/2 in
+memory and over loopback, JSON, a page, a streamed body, server-sent events,
+compressed bodies, TLS). Runs against the instrumented extensions setup.py
+puts first on PYTHONPATH; the loopback server inherits that path.
 """
 
 from __future__ import annotations
@@ -41,6 +44,13 @@ def main() -> None:
     paths.REPEAT = 2
     asyncio.run(paths.main(None))
     _load("benchmarks/html/micro.py", "_pgo_micro").main()
+    # The client's extension: its request writer, response parser, HTTP/2
+    # session, deadlines and event reader. Without it a wheel's client
+    # would run on the branch guesses of a server profile.
+    client = _load("benchmarks/client/inproc.py", "_pgo_client")
+    client.N = 600
+    client.REPEAT = 2
+    asyncio.run(client.main(None))
 
 
 if __name__ == "__main__":

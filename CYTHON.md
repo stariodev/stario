@@ -70,6 +70,28 @@ socket the framework is a tenth to a fifth of a small request, so expect a
 few percent end to end. When a new kind of request path is added, add a
 case to `inproc_paths.py` so the profile covers it.
 
+Since client stage 6 the training also runs `benchmarks/client/inproc.py`:
+the client on `AppTransport` over HTTP/1.1 and HTTP/2 (JSON, a 50 KiB page,
+a streamed body, gzip, Brotli and zstd bodies, server-sent events) and the
+network `Transport` over loopback, cleartext and TLS. The whole training
+run takes about 20 seconds on an M1. Measured on macOS with Homebrew GCC 16
+(PGO needs GCC; on macOS set `CC=gcc-16 LDSHARED="gcc-16 -bundle -undefined
+dynamic_lookup"`), best of four or five interleaved rounds:
+
+| | profile without the client | profile with the client |
+| --- | ---: | ---: |
+| client cases against a plain build, 28 cases (geometric mean) | -1.3% | -2.9% |
+| best client case against a plain build | -4.5% | -7.7% (HTTP/2 page over loopback) |
+| worst client case against a plain build | +0.6% | 0.0% |
+| server cases against the profile without the client | | -2.4% to +2.2% |
+
+A plain build was 5% to 13% slower than either profile on the steady
+server cases.
+
+The client gains less than the server because most of a client call is
+Python (the pool, the deadlines, `Response`) and asyncio. The server cases
+did not move beyond the noise when the client was added to the training.
+
 ```bash
 STARIO_PGO=1 uv run python setup.py build_ext --inplace --force
 ```
@@ -134,7 +156,7 @@ the allocator alone.
 | `cookies.pxi` | `ParsedCookies` |
 | `headers.pxi` | `Headers` (response, `w.headers`), name interning |
 | `router.pxi` | `CRouter` trie compiled from the Python `Router` |
-| `client.pyx` | `ClientProtocol`: the HTTP/1.1 client side, request writer and llhttp response parser (`stario.http.client` drives it) |
+| `client.pyx` | The client side (`stario.http.client` drives it): `ClientProtocol` (HTTP/1.1 request writer and llhttp response parser), `H2Connection` / `H2Stream` (nghttp2 client session), `Deadline`, and `EventReader` (server-sent events for `iter_events`) |
 | `codecs.pyx` | Brotli / zstd / gzip for Python callers (`Assets`, `Files`) |
 | `markup.pyx` | `Tag.__call__` (element builder), the render walk, `escape_text` / `escape_attribute_value`; `stario.markup` re-exports them |
 | `vendor/compression_buf.c` | Encoder pools (thread-local), one-shot Brotli, decoders |

@@ -32,6 +32,8 @@ from lanes import Lane, all_lanes  # noqa: E402
 JSON_SIZE = 56
 PAGE_SIZE = 50 * 1024
 EVENTS = 10_000
+# Every lane parses each event to (event, data, id); the last one must be this.
+LAST_EVENT = ("", '{"i":%d,"text":"hello from the benchmark"}' % (EVENTS - 1), "")
 CASES = [  # (name, path, expected body size, concurrency)
     ("json c=1", "/json", JSON_SIZE, 1),
     ("json c=100", "/json", JSON_SIZE, 100),
@@ -60,29 +62,59 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def start_server(tls: tuple[Path, Path] | None, log: Path) -> tuple[subprocess.Popen, int]:
+def stop_server(proc: subprocess.Popen) -> None:
+    """Stop a server child and wait for it; kill it if it does not stop."""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def start_server(
+    tls: tuple[Path, Path] | None,
+    log: Path,
+    *,
+    script: Path = HERE / "server_app.py",
+    ready_timeout: float = 20.0,
+    new_session: bool = True,
+) -> tuple[subprocess.Popen, int]:
+    """Start the origin as a child process and wait until it answers.
+
+    On any failure the child is stopped before the error is raised.
+    `new_session=False` keeps the child in the caller's process group, so
+    killing that group (as setup.py does when a PGO training run times
+    out) also kills the server.
+    """
     port = free_port()
     env = dict(os.environ, STARIO_HOST="127.0.0.1", STARIO_PORT=str(port), STARIO_TRACER="noop",
                STARIO_THREADS="1", STARIO_COMPRESS_GZIP_LEVEL="-1",
                STARIO_COMPRESS_ZSTD_LEVEL="-1", STARIO_COMPRESS_BROTLI_LEVEL="-1")
     if tls:
         env.update(STARIO_SSL_CERTFILE=str(tls[0]), STARIO_SSL_KEYFILE=str(tls[1]))
-    proc = subprocess.Popen([sys.executable, str(HERE / "server_app.py")], env=env,
-                            stdout=log.open("w"), stderr=subprocess.STDOUT, start_new_session=True)
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"server exited:\n{log.read_text()}")
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                break
-        except OSError:
-            time.sleep(0.1)
-    else:
-        raise RuntimeError(f"server not ready:\n{log.read_text()}")
-    if not tls:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/ready", timeout=5) as r:
-            assert r.status == 200
+    with log.open("w") as out:  # the child keeps its own copy of the handle
+        proc = subprocess.Popen([sys.executable, str(script)], env=env, stdout=out,
+                                stderr=subprocess.STDOUT, start_new_session=new_session)
+    try:
+        deadline = time.monotonic() + ready_timeout
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited:\n{log.read_text()}")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError(f"server not ready:\n{log.read_text()}")
+        if not tls:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/ready", timeout=5) as r:
+                assert r.status == 200
+    except BaseException:
+        stop_server(proc)
+        raise
     return proc, port
 
 
@@ -157,10 +189,13 @@ async def sse(lane: Lane, reps: int) -> dict:
     rates = []
     for _ in range(reps):
         t0 = time.perf_counter()
-        status, n = await lane.events(f"/events/{EVENTS}")
+        status, n, last = await lane.events(f"/events/{EVENTS}")
         dt = time.perf_counter() - t0
-        if status != 200 or n != EVENTS:
-            raise RuntimeError(f"stream gave status {status}, {n} events (want 200, {EVENTS})")
+        if status != 200 or n != EVENTS or last != LAST_EVENT:
+            raise RuntimeError(
+                f"stream gave status {status}, {n} events, last {last!r} "
+                f"(want 200, {EVENTS}, {LAST_EVENT!r})"
+            )
         rates.append(n / dt)
     return {"events_per_s": statistics.median(rates)}
 
@@ -435,11 +470,7 @@ def main():
                         res[n] = memory_run(n, base, ca, p.streams)
                     memory.append(res)
         finally:
-            proc.terminate()
-            try:
-                proc.wait(5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            stop_server(proc)
 
     bad = [(n, c, r["error"]) for res in runs for n, ls in res["lanes"].items()
            for c, r in ls.items() if isinstance(r, dict) and r.get("errors")]

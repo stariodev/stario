@@ -16,7 +16,13 @@ from stario.http.client.cookies import parse_set_cookie_headers
 from stario.http.client.errors import ClientError, ProtocolError, ResponseTooLarge
 from stario.http.headers import Headers
 from stario.json import loads as json_loads
-from stario_cython.client import freeze, freeze_code
+from stario_cython.client import (
+    DEFAULT_MAX_EVENT_BYTES,
+    EventReader,
+    EventTooLarge,
+    freeze,
+    freeze_code,
+)
 from stario_cython.codecs import BrotliDecoder, ZstdDecoder
 
 # Decoding that needs no input yields to the loop after this many bytes.
@@ -26,6 +32,9 @@ YIELD_EVERY = freeze(1024 * 1024)
 # is checked before the next, so a small body that inflates holds at most
 # the limit plus one piece in memory.
 DECODE_PIECE = freeze(64 * 1024)
+
+# The bytes one unfinished server-sent event may hold (`iter_events`).
+MAX_EVENT_BYTES = freeze(DEFAULT_MAX_EVENT_BYTES)
 
 REDIRECT_STATUSES = freeze(frozenset({301, 302, 303, 307, 308}))
 
@@ -273,7 +282,7 @@ class Response:
         self._closed = body is None
         # Read but not yet handed out: a reader that stops and starts again
         # loses nothing (input the decoder holds, a partial event or line).
-        self._events = b""
+        self._events: EventReader | None = None
         self._lines = ""
         self._lines_decoder: codecs.IncrementalDecoder | None = None
 
@@ -402,22 +411,52 @@ class Response:
                 return
             self._lines += self._lines_decoder.decode(chunk)
 
-    async def iter_events(self) -> AsyncIterator[dict[str, str]]:
-        """Parse `text/event-stream` into dicts (keys such as `event`, `id`, `data`)."""
+    async def iter_events(
+        self, *, max_event_bytes: int = MAX_EVENT_BYTES
+    ) -> AsyncIterator[dict[str, str]]:
+        """Parse `text/event-stream` by the WHATWG rules, one dict per event.
+
+        A dispatched event always has `data`; `event` when the server set an
+        event type, and `id` when the last event ID is not empty (it carries
+        over to later events). Events with no data, comments and `retry`
+        are not yielded. The rules are in `stario_cython.client`
+        (`EventReader`). An unfinished event that holds more than
+        `max_event_bytes` ends the response with `ProtocolError`: its type,
+        each data line with 65 bytes for its line feed and its `str`, and
+        the line not yet ended. A limit below 1 raises `ValueError`.
+        """
+        if max_event_bytes <= 0:
+            raise ValueError("max_event_bytes must be positive")
         if self._content is not None:
-            for raw in _split_events(self._content)[0]:
-                yield _parse_event(raw)
-            return
+            reader = EventReader(max_event_bytes)
+            reader.feed(self._content)
+            while True:
+                try:
+                    event = reader.next()
+                except EventTooLarge:
+                    raise _too_large(max_event_bytes) from None
+                if event is None:
+                    return
+                yield event
         while True:
             self._check_loop()  # before the buffered events are touched
-            events, self._events = _split_events(self._events, first_only=True)
-            if events:
-                yield _parse_event(events[0])
+            reader = self._events
+            if reader is None:
+                self._events = reader = EventReader(max_event_bytes)
+            else:
+                reader.limit = max_event_bytes
+            try:
+                event = reader.next()
+            except EventTooLarge:
+                await self._abort()
+                raise _too_large(max_event_bytes) from None
+            if event is not None:
+                yield event
                 continue
             chunk = await self._next_piece()
             if chunk is None:
                 return
-            self._events += chunk
+            reader.feed(chunk)
 
     def _owned_body(self, closing: bool) -> Body | None:
         """The body, if this loop may end the exchange; checked before anything changes.
@@ -520,49 +559,12 @@ class Response:
         return f"<{type(self).__name__} [{self.status_code}] {self.url}>"
 
 
-def _split_events(
-    buffer: bytes, *, first_only: bool = False
-) -> tuple[list[bytes], bytes]:
-    """Complete events at the front of `buffer` (blank-line separated), and the rest."""
-    events: list[bytes] = []
-    while True:
-        idx = buffer.find(b"\r\n\r\n")
-        sep_len = 4
-        if idx < 0:
-            idx = buffer.find(b"\n\n")
-            sep_len = 2
-        if idx < 0:
-            return events, buffer
-        events.append(buffer[:idx])
-        buffer = buffer[idx + sep_len :]
-        if first_only:
-            return events, buffer
-
-
-def _parse_event(raw: bytes) -> dict[str, str]:
-    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
-    data_lines: list[str] = []
-    ev: dict[str, str] = {}
-    for line in text.split("\n"):
-        if not line or line.startswith(":"):
-            continue
-        if line.startswith(" "):
-            if data_lines:
-                data_lines[-1] += line[1:]
-            continue
-        if ":" in line:
-            fld, _, rest = line.partition(":")
-            rest = rest.lstrip(" ")
-        else:
-            fld, rest = line, ""
-        fld = fld.strip()
-        if fld == "data":
-            data_lines.append(rest)
-        elif fld in ("event", "id"):
-            ev[fld] = rest
-    if data_lines:
-        ev["data"] = "\n".join(data_lines)
-    return ev
+def _too_large(limit: int) -> ProtocolError:
+    return ProtocolError(
+        f"A server-sent event is larger than max_event_bytes ({limit} bytes); "
+        "the response was ended.",
+        help_text="Raise it with response.iter_events(max_event_bytes=...).",
+    )
 
 
 freeze_code(globals())

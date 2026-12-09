@@ -21,10 +21,12 @@ goes on without a profile. ``STARIO_PGO=require`` fails the build instead
 training run that crashes is a bug in the build it ran).
 """
 
+import contextlib
 import glob
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -270,16 +272,32 @@ class native_build_ext(build_ext):
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join([train_lib, "src"])
         env["STARIO_TRACER"] = "noop"
+        # Its own process group: on a timeout the whole group is killed,
+        # with the loopback server the client cases start.
+        group = hasattr(os, "killpg")
         try:
-            subprocess.run(
+            proc = subprocess.Popen(
                 [sys.executable, script],
-                check=True,
                 env=env,
-                timeout=900,
                 stdout=subprocess.DEVNULL,
+                start_new_session=group,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
+        except OSError as exc:
             print(f"stario: PGO training run: {exc}", file=sys.stderr)
+            return False
+        try:
+            code = proc.wait(timeout=900)
+        except subprocess.TimeoutExpired:
+            if group:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+            proc.wait()
+            print("stario: PGO training run timed out after 900 s", file=sys.stderr)
+            return False
+        if code:
+            print(f"stario: PGO training run exited with {code}", file=sys.stderr)
             return False
         return True
 

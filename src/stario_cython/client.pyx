@@ -26,9 +26,10 @@ passes; a pooled ``ClientProtocol`` closes itself after
 from abc import ABCMeta
 from collections import deque
 
+cimport cython
 from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc
-from libc.string cimport memcmp, memcpy, strlen
+from libc.string cimport memchr, memcmp, memcpy, strlen
 from cpython.bytearray cimport PyByteArray_FromStringAndSize
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
 from cpython.object cimport PyObject
@@ -2557,6 +2558,328 @@ cdef class H2Connection(Ticked):
             f"<H2Connection streams={len(self._streams)} opened={self.streams_opened} "
             f"goaway={self.goaway} closed={self.closed}>"
         )
+
+
+# -- server-sent events ----------------------------------------------------------
+#
+# `Response.iter_events` hands its body pieces to an `EventReader` and asks
+# it for one event at a time. The rules are WHATWG's event-stream rules
+# (HTML, "Server-sent events", "Event stream interpretation"):
+#
+# - One leading UTF-8 byte order mark is dropped. Bytes are decoded as
+#   UTF-8 with replacement characters.
+# - CRLF, LF or CR ends a line, also when a CR ends one piece and the LF
+#   starts the next. A blank line dispatches the event.
+# - A line that starts with `:` is a comment. Otherwise the field is what
+#   comes before the first `:` (the whole line when there is none), and the
+#   value is what follows, without one leading space. `data` appends the
+#   value and a line feed to the data buffer, `event` sets the event type,
+#   `id` sets the last event ID unless the value holds a NUL. `retry` and
+#   other fields are ignored.
+# - Dispatching does nothing when the data buffer is empty. Else the event
+#   is a dict: `event` when an event type was set, `data` always (the
+#   buffer without its last line feed), and `id` when the last event ID is
+#   not empty. The last event ID carries over to later events.
+# - Bytes after the last blank line are not an event.
+#
+# The result is the same however the stream is cut into pieces. Each byte
+# is read once. A reader holds only what an unfinished event needs: its
+# data and type, and the unfinished line. Those are counted (a data line
+# with LINE_OVERHEAD more for the str it becomes), and more than `limit`
+# raise `EventTooLarge` (the response ends with a protocol error). The
+# line buffer is freed as soon as its line ends.
+
+cdef extern from "Python.h":
+    object PyUnicode_DecodeUTF8(const char* s, Py_ssize_t size, const char* errors)
+
+from cpython.mem cimport PyMem_Free, PyMem_Realloc
+
+cdef str _EV_DATA = "data"
+cdef str _EV_EVENT = "event"
+cdef str _EV_ID = "id"
+cdef str _EV_NL = "\n"
+
+cdef enum:
+    # What one held data line costs besides its bytes, counted against the
+    # limit: the str object's header (56 bytes for a non-ASCII str on 64-bit
+    # CPython, rounded up by the allocator) and its list slot.
+    LINE_OVERHEAD = 64
+
+DEFAULT_MAX_EVENT_BYTES = 1024 * 1024
+
+
+class EventTooLarge(ValueError):
+    """An unfinished server-sent event holds more bytes than the reader's limit."""
+
+
+cdef inline str _utf8(const char* s, Py_ssize_t n):
+    if n <= 0:
+        return ""
+    return <str>PyUnicode_DecodeUTF8(s, n, "replace")
+
+
+@cython.final
+@cython.no_gc
+cdef class EventReader:
+    """Server-sent events from body pieces: `feed` bytes, `next` an event or None.
+
+    `limit` caps what one unfinished event holds (its type, its data lines
+    with LINE_OVERHEAD each, and the line not yet ended); `next` raises
+    `EventTooLarge` past it. Every method and property takes the object's
+    critical section, so two threads at once are serialized.
+    """
+
+    cdef object _piece         # the bytes being read, or None
+    cdef Py_ssize_t _pos       # the next byte of _piece to read
+    cdef object _more          # pieces fed while _piece was unread (a deque), or None
+    cdef char* _line           # the line not yet ended, copied from earlier pieces
+    cdef Py_ssize_t _line_len
+    cdef Py_ssize_t _line_cap
+    cdef bint _after_cr        # the last byte read was a CR: one LF that follows belongs to it
+    cdef int _bom              # bytes of a leading BOM matched so far; -1 once decided
+    cdef str _first            # the first data line of the event
+    cdef list _rest            # the data lines after it
+    cdef str _event            # the event type buffer
+    cdef str _last_id          # the last event ID
+    cdef Py_ssize_t _held      # bytes held for the event: data, type (not the open line)
+    cdef Py_ssize_t _event_len
+    cdef Py_ssize_t _limit
+
+    def __cinit__(self, Py_ssize_t limit=DEFAULT_MAX_EVENT_BYTES):
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        self._limit = limit
+        self._piece = None
+        self._more = None
+        self._line = NULL
+        self._bom = 0
+        self._event = ""
+        self._last_id = ""
+
+    def __dealloc__(self):
+        PyMem_Free(self._line)
+
+    def feed(self, data):
+        """Add body bytes: bytes, bytearray or memoryview (copied unless bytes)."""
+        if type(data) is not bytes:
+            if not isinstance(data, (bytes, bytearray, memoryview)):
+                raise TypeError(
+                    f"EventReader.feed takes bytes, not {type(data).__name__}"
+                )
+            data = bytes(data)
+        if PyBytes_GET_SIZE(data) == 0:
+            return
+        with cython.critical_section(self):
+            if self._piece is None:
+                self._piece = data
+                self._pos = 0
+            else:
+                if self._more is None:
+                    self._more = _new_deque()
+                self._more.append(data)
+
+    def next(self):
+        """The next event as a dict, or None until more bytes arrive."""
+        with cython.critical_section(self):
+            return self._next()
+
+    @property
+    def buffered(self):
+        """Bytes held: pieces not read yet, the open line, the event's data and type."""
+        cdef Py_ssize_t n
+        with cython.critical_section(self):
+            n = self._line_len + self._held
+            if self._piece is not None:
+                n += PyBytes_GET_SIZE(self._piece) - self._pos
+            if self._more is not None:
+                for piece in self._more:
+                    n += PyBytes_GET_SIZE(piece)
+            return n
+
+    @property
+    def last_event_id(self):
+        with cython.critical_section(self):
+            return self._last_id
+
+    @property
+    def limit(self):
+        """The most bytes one unfinished event may hold."""
+        with cython.critical_section(self):
+            return self._limit
+
+    @limit.setter
+    def limit(self, Py_ssize_t value):
+        if value <= 0:
+            raise ValueError("limit must be positive")
+        with cython.critical_section(self):
+            self._limit = value
+
+    cdef object _next(self):
+        cdef object piece
+        cdef const char* p
+        cdef Py_ssize_t n, pos, i, after
+        cdef unsigned char c
+        cdef object event
+        while self._piece is not None:
+            piece = self._piece  # holds the bytes while `p` points into them
+            p = PyBytes_AS_STRING(piece)
+            n = PyBytes_GET_SIZE(piece)
+            pos = self._pos
+            if self._bom >= 0:
+                pos = self._skip_bom(p, n, pos)
+            if self._after_cr and pos < n:
+                self._after_cr = False
+                if p[pos] == 10:
+                    pos += 1
+            while pos < n:
+                i = pos
+                while i < n:
+                    c = <unsigned char>p[i]
+                    if c == 10 or c == 13:
+                        break
+                    i += 1
+                if i == n:
+                    # The line goes on in the next piece: keep its bytes.
+                    self._keep(p + pos, n - pos)
+                    pos = n
+                    break
+                if p[i] == 13:
+                    if i + 1 < n:
+                        after = i + 2 if p[i + 1] == 10 else i + 1
+                    else:
+                        after = i + 1
+                        self._after_cr = True
+                else:
+                    after = i + 1
+                if self._line_len:
+                    self._keep(p + pos, i - pos)
+                    event = self._line_done(self._line, self._line_len)
+                    self._line_len = 0
+                    # The line is done: keep a buffer only while one is open.
+                    PyMem_Free(self._line)
+                    self._line = NULL
+                    self._line_cap = 0
+                else:
+                    self._check(i - pos)
+                    event = self._line_done(p + pos, i - pos)
+                pos = after
+                if event is not None:
+                    self._advance(pos, n)
+                    return event
+            self._advance(pos, n)
+        return None
+
+    cdef inline void _advance(self, Py_ssize_t pos, Py_ssize_t n):
+        # Done with the current piece at `pos`: move on, or let it go.
+        if pos < n:
+            self._pos = pos
+            return
+        self._pos = 0
+        if self._more:
+            self._piece = self._more.popleft()
+        else:
+            self._piece = None
+
+    cdef Py_ssize_t _skip_bom(self, const char* p, Py_ssize_t n, Py_ssize_t pos) except -1:
+        cdef const char* bom = b"\xef\xbb\xbf"
+        while self._bom >= 0 and pos < n:
+            if p[pos] == bom[self._bom]:
+                pos += 1
+                self._bom += 1
+                if self._bom == 3:
+                    self._bom = -1
+            else:
+                # Not a BOM: the bytes matched so far start the first line.
+                self._keep(bom, self._bom)
+                self._bom = -1
+        return pos
+
+    cdef int _check(self, Py_ssize_t more) except -1:
+        if self._held + self._line_len + more > self._limit:
+            raise EventTooLarge(
+                f"A server-sent event is larger than {self._limit} bytes"
+            )
+        return 0
+
+    cdef int _keep(self, const char* s, Py_ssize_t n) except -1:
+        cdef Py_ssize_t cap
+        cdef char* grown
+        if n <= 0:
+            return 0
+        self._check(n)
+        if self._line_len + n > self._line_cap:
+            cap = self._line_cap * 2 if self._line_cap else 64
+            while cap < self._line_len + n:
+                cap *= 2
+            grown = <char*>PyMem_Realloc(self._line, <size_t>cap)
+            if grown == NULL:
+                raise MemoryError()
+            self._line = grown
+            self._line_cap = cap
+        memcpy(self._line + self._line_len, s, <size_t>n)
+        self._line_len += n
+        return 0
+
+    cdef object _line_done(self, const char* s, Py_ssize_t n):
+        cdef const char* colon
+        cdef Py_ssize_t name_len, start, size
+        cdef str value
+        if n == 0:
+            return self._dispatch()
+        if s[0] == 58:  # a comment
+            return None
+        colon = <const char*>memchr(s, 58, <size_t>n)
+        if colon == NULL:
+            name_len = n
+            start = n
+        else:
+            name_len = colon - s
+            start = name_len + 1
+            if start < n and s[start] == 32:
+                start += 1
+        size = n - start
+        if name_len == 4 and memcmp(s, b"data", 4) == 0:
+            value = _utf8(s + start, size)
+            if self._first is None:
+                self._first = value
+            elif self._rest is None:
+                self._rest = [value]
+            else:
+                self._rest.append(value)
+            # A held line costs a str and a list slot besides its bytes.
+            self._held += size + 1 + LINE_OVERHEAD
+        elif name_len == 5 and memcmp(s, b"event", 5) == 0:
+            self._event = _utf8(s + start, size)
+            self._held += size - self._event_len
+            self._event_len = size
+        elif name_len == 2 and memcmp(s, b"id", 2) == 0:
+            if memchr(s + start, 0, <size_t>size) == NULL:
+                self._last_id = _utf8(s + start, size)
+        return None
+
+    cdef object _dispatch(self):
+        cdef dict event
+        cdef str first = self._first
+        cdef list rest = self._rest
+        cdef str kind = self._event
+        self._first = None
+        self._rest = None
+        self._event = ""
+        self._held = 0
+        self._event_len = 0
+        if first is None:
+            return None  # an empty data buffer dispatches nothing
+        event = {}
+        if kind:
+            event[_EV_EVENT] = kind
+        if rest is None:
+            event[_EV_DATA] = first
+        else:
+            rest.insert(0, first)
+            event[_EV_DATA] = _EV_NL.join(rest)
+        if self._last_id:
+            event[_EV_ID] = self._last_id
+        return event
 
 
 # -- last: this module's functions that the request path calls from Python --

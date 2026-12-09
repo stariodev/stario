@@ -51,7 +51,7 @@ bodies through every coding.
 | 3 | HTTP/2 | nghttp2 client session, multiplexing, flow control, pings, `GOAWAY` and refused streams, `cleartext_http2`, `TestClient(http2=True)`. | The HTTP/2 rows of section 3. The existing suite also passes with `TestClient(http2=True)` wherever a test does not depend on HTTP/1.1 framing. Done, 8 December. |
 | 4 | Free threading | State on the loop, immortal types, both closing paths, the gated test module. | The gated module passes on 3.14t. N loops through one client do close to N times the work of one. A thread-sanitizer run is clean. Done, 9 December, except the scaling bar: not resolved on a busy machine, to be run on idle cores (ideally Linux) before release. The sanitizer is clean for the client; the two server races it found are fixed. |
 | 5 | Imports and memory | Untangle the import graph so the client and the server load separately. | The three budgets of the design's section 8, each as a test. Done, 9 December: budgets 1 and 3 met; budget 2 measured at 4.2 MB (3.14t 5.0) over `asyncio`, not 3 MB, and set at 5 MB (5.8 MB) with the reason in the design. No package imports its own submodules (no import cycle, so first use from many threads cannot deadlock). An idle TLS connection went from 0.32 to about 0.1 MB. |
-| 6 | Speed | Tuning against the harness; client cases added to the PGO training run. | Faster than `httpx` on every line, at least level with `aiohttp` over HTTP/1.1, and no more memory than `httpx`. |
+| 6 | Speed | Tuning against the harness; client cases added to the PGO training run. | Faster than `httpx` on every line, at least level with `aiohttp` over HTTP/1.1, and no more memory than `httpx`. Done, 9 December, for speed: every line beats `httpx`, and `stario h1` beats `aiohttp` on every line. Server-sent events needed equal lanes and `iter_events` in C (`EventReader`). Client cases are in the PGO training. Memory is not met for three lines: an open HTTP/1.1 stream over TLS (127 KB against 58; asyncio's TLS layer), an open HTTP/2 stream (9 KB against 7; heap layout, nothing more is kept), and an idle connection (+0.06 MB against +0.03 to +0.05, inside the noise of `ps`). The review found a quadratic join of continuation lines (a 599-byte zstd body blocked the loop for 5 s), no limit on an event, and rules that were not WHATWG's: `iter_events` now follows WHATWG exactly with a 1 MiB limit per event. |
 | 7 | Release | Documentation, changelog, a security review, a fuzz run of the response parser, the `stario-outside-api` skill in `stario-create`. | Adam. |
 
 Stage 0 runs beside stage 1. Stages 1 to 4 are in order. Stage 5 can start
@@ -146,6 +146,78 @@ line within -2% to +4% (first byte -15% to +4%); `benchmarks/server/inproc.py`,
 five interleaved runs, every case within -4% to +3% once the two noisy
 cases were run again (`traced_json` -1%, `await_once` -9%).
 
+Stage 6 (speed), same M1, CPython 3.14, full harness over TLS (`bench.py`,
+5 rounds of 3 s, median; load about 2). "Before" is the branch at stage 5,
+"after" is stage 6, on two runs of the same day. The `httpx` and
+`aiohttp` columns are from the run after; their numbers moved less than
+the spread between the two runs, except the events line, where their
+lanes changed. A ratio above 1 means Stario is ahead (for times and
+memory, the other library's figure over Stario's):
+
+| Line | httpx h1 | httpx h2 | aiohttp h1 | Stario h1 before | Stario h1 after | Stario h2 before | Stario h2 after | h1 / httpx h1 | h2 / httpx h2 | h1 / aiohttp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Small JSON, one at a time (req/s) | 1,542 | 1,572 | 12,063 | 15,043 | 15,621 | 17,033 | 16,883 | 10.1 | 10.7 | 1.30 |
+| Small JSON, 100 at a time (req/s) | 521 | 1,876 | 21,588 | 31,112 | 31,970 | 40,879 | 41,271 | 61.4 | 22.0 | 1.48 |
+| 50 KB page, one at a time (req/s) | 884 | 879 | 8,024 | 9,910 | 10,127 | 9,516 | 9,603 | 11.5 | 10.9 | 1.26 |
+| 50 KB page, 100 at a time (req/s) | 533 | 1,071 | 13,208 | 16,535 | 16,688 | 18,160 | 18,357 | 31.3 | 17.1 | 1.26 |
+| First byte, new connection (ms) | 2.50 | 4.53 | 1.88 | 1.58 | 1.58 | 1.89 | 1.90 | 1.58 | 2.38 | 1.19 |
+| First byte, reused connection (ms) | 0.453 | 0.472 | 0.079 | 0.064 | 0.063 | 0.111 | 0.112 | 7.2 | 4.2 | 1.25 |
+| Server-sent events (events/s) | 1,005,610 | 654,870 | 410,868 | 363,527 | 2,164,814 | 215,710 | 1,933,768 | 2.15 | 2.95 | 5.27 |
+| Import, over a bare process (MB) | 5.7 | 5.6 | 18.1 | 5.0 | 3.1 | 5.1 | 3.0 | 1.8 | 1.9 | 5.8 |
+| One idle connection (MB) | 0.048 | 0.032 | 0.032 | 0.080 | 0.064 | 0.080 | 0.064 | 0.75 | 0.50 | 0.50 |
+| Each open stream (KB) | 58 | 6.9 | 355 | 121 | 127 | 6.4 | 9.1 | 0.46 | 0.75 | 2.8 |
+
+What the lines say:
+
+- **Requests and first byte.** These lines met the gate before stage 6,
+  so the request path was not changed. The moves between the two runs
+  are inside their spread.
+- **Server-sent events.** Before stage 6 the `httpx` and `aiohttp` lanes
+  only counted lines (1.33 M, 778 k and 541 k events/s on the run before).
+  Now every lane parses each event to (event, data, id): the two others
+  feed their library's own lines to the WHATWG decoder of `httpx-sse`
+  (`EventDecoder` in `lanes.py`), and the harness checks the last event.
+  With equal work and the old reader, Stario was 2.8 times behind `httpx`
+  over HTTP/1.1 and 3 times over HTTP/2 (5 interleaved runs: 357 k and
+  216 k against 1.01 M and 658 k). A profile put 40% of the time in
+  `bytes.find`: the Python reader searched the whole buffer for
+  `\r\n\r\n` once per event and copied the rest of the buffer each time.
+  `EventReader` (`stario_cython.client`) searches each byte once, reads a
+  piece in place and holds nothing between events: 2.19 M and 1.97 M
+  events/s on the same interleaved runs, 6 and 9 times the old reader.
+- **Import.** The drop from 5.0 to 3.1 MB is not stage 6's: the run before
+  started on a fresh worktree with no `.pyc` files, so its child compiled
+  the client. With the `.pyc` files, both trees import the client in
+  4.5 MB of peak RSS over `asyncio` and `ssl`.
+- **An open HTTP/1.1 stream** is a TLS connection, and Stario's costs about
+  twice what `httpx`'s does. The cause is asyncio's TLS layer: one bare
+  TLS connection on plain asyncio (64 of them, RSS each) costs 90 KB with
+  the `SSLProtocol` stage 5 left, and 46 KB with the `ssl.SSLObject` and
+  `MemoryBIO` stream that `httpx` runs on (anyio). Malloc in use per
+  stream is 58 KB for Stario (plus the 256 KiB read buffer, mostly never
+  touched) and 47 KB for `httpx`. A 16 KiB read buffer saved 10 KB of 126
+  and was dropped. The fix is a TLS layer of the client's own on
+  `ssl.SSLObject`, as anyio has; that is a security-sensitive change for
+  its own stage and review.
+- **An open HTTP/2 stream** went from 6.4 to 9.1 KB (`httpx` 6.9; its own
+  figure read 0 to 7 KB between rounds). Nothing more is kept: tracemalloc
+  lists the same allocations line by line with the old and the new reader,
+  and malloc in use is the same. The 1 KB is heap layout (100 streams, 4
+  runs each: 8.7 against 7.8 KB with the old reader).
+- **An idle connection** is under 0.1 MB, which the harness reads with
+  `ps` on macOS and calls noise.
+
+The server did not get slower: `benchmarks/server/inproc.py`, 5
+interleaved runs of each tree, best of each, geometric mean -0.1%, every
+case within -2.2% to +1.2% except `sse_patch_elements_identity` (+5.3%,
+with 11% spread between its own runs). No server code changed.
+
+PGO, measured with Homebrew GCC 16 on this M1 (`CYTHON.md` has the
+table): the client cases in the training make the client 2.9% faster than
+a plain build (geometric mean of 28 in-process cases; best -7.7%, none
+slower), against 1.3% with the server-only profile. The server cases did
+not move beyond the noise.
+
 ## Wire behaviour: the list the tests are written from
 
 Each line is one or more tests. "Refuse" means raising before anything is
@@ -196,6 +268,15 @@ sent; "fail" means `ProtocolError` and a closed connection.
   arrives. An unknown `Content-Encoding` is returned as it is. Concatenated
   gzip members are all decoded; bytes after the end of any coding fail.
 - Trailers are read and dropped.
+- Server-sent events (`iter_events`) follow the WHATWG event-stream rules
+  exactly, whatever pieces the body comes in: CRLF, LF or CR ends a line
+  (also split between pieces), one leading BOM is dropped, an event with
+  no data dispatches nothing, an `id` with a NUL is ignored, the last
+  event ID carries over. An unfinished event that holds more than
+  `max_event_bytes` (1 MiB; its type, each data line plus 65 bytes, and
+  the open line with its field name) fails the response; a limit below 1
+  raises `ValueError`. Each byte is read once, and an idle stream holds only the
+  unfinished event.
 
 ### Connections
 
