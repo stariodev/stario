@@ -75,7 +75,9 @@ full rules are at https://stario.dev/reference/client.
 - A redirect to another origin drops the default headers, the params, and
   `Authorization`, `Cookie` and `Proxy-Authorization`.
 - A redirect from `https` to `http` is not followed.
-- TLS is always verified. No flag turns it off.
+- TLS is verified by default, and no flag turns it off. A context that
+  does not check certificates or host names is used as given, with a
+  warning; `tls_context(cafile=...)` is the way for a private CA.
 - The response parser refuses the request-smuggling shapes.
 - The client refuses a URL with a user name, a CR or LF in a header, a
   `Host` header for another host, and an odd host name.
@@ -212,14 +214,18 @@ and is removed in 6.0. `TestClient` used the normal way does not warn.
   - `cookies.merge_cookie_jar`: `TestClient` updates `client.cookies`;
     `Client(cookies=True)` keeps a `CookieJar`;
   - `cookies.serialize_cookie_header`: no replacement;
+  - `cookies.morsels_from_lines`: `stario.cookies.morsels_from_lines`;
   - `encode.encode_request_body`, `encode.expand_pairs`:
     `Client.build_request(method, url, json=..., data=..., files=...)`;
   - `encode.decode_content_encoding`: no replacement;
+  - `encode.parse_set_cookie_headers`: read `response.cookies`;
+  - `encode.FileData`, `FormData`, `QueryParamInput`: no replacement;
   - `encode._encode_multipart`, `encode._quote_disposition`: private, no
     replacement;
   - `types.CookieMap`, `FileData`, `FileValue`, `FormData`, `FormValue`,
     `HeaderMap`, `QueryParamInput`, `QueryScalar`, `QueryValue`: annotate
-    with `Mapping[str, str]` and the like.
+    with `Mapping[str, str]` and the like;
+  - `types.Headers`: import it from `stario.http.headers`.
 
 ## 5.9.0 - 2026-11-24
 

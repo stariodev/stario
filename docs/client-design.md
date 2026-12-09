@@ -356,6 +356,21 @@ twice:
   waiting. A loop opens its state under the lock that the close takes to list
   the states. A client closes a transport only when it made it.
 
+### Cython rules for the new extension
+
+The same ones the server follows, checked before the module is marked
+`freethreading_compatible`:
+
+- No process-global free lists. Pooled client exchanges, parser structs and
+  buffers are per thread (`_Thread_local`, or one spare on the connection).
+- One-time setup (the llhttp settings for response mode) runs once, at
+  import, and is immutable afterwards. (A first build behind a check of the
+  pointer, under a lock, raced: the thread sanitizer saw it.)
+- Decoders come from the codec pools, which are already per thread.
+- The extension imports nothing that turns the GIL back on.
+- Shared objects on the request path are immortal, and the path reaches
+  nothing through a module name (the two rules above).
+
 ### Proof
 
 `TestClient` and the in-memory transport stay single-loop, and the suite does
