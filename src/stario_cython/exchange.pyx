@@ -3419,7 +3419,13 @@ cdef class RequestExchange:
         too. Runs only past the grace, so the write path pays nothing.
         """
         cdef object own = self._handler_task
-        if own is None or _current_task() is own:
+        cdef object caller
+        try:
+            caller = _current_task()
+        except RuntimeError:
+            # No running loop (a plain thread): not the handler's task.
+            caller = None
+        if own is None or caller is own:
             raise ClientDisconnected()
         if not self._gone_warned:
             self._gone_warned = True

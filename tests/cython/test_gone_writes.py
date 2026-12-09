@@ -111,6 +111,36 @@ async def test_a_broadcaster_write_past_the_grace_does_nothing_and_warns_once(
         transport.close()
 
 
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+async def test_a_write_past_the_grace_from_a_plain_thread_does_nothing() -> None:
+    # A thread has no running loop, so asyncio.current_task() raises there:
+    # it is not the handler's task, so 5.9's no-op holds.
+    app = App()
+    subs: list = []
+    forever = asyncio.Event()
+
+    async def sse(_c, w) -> None:
+        w.write_headers(200)
+        subs.append(w)
+        await forever.wait()
+
+    app.add(Route("GET /sse"), sse)
+    proto, transport = _attach(app)
+    try:
+        _open(proto, "http/1.1", b"/sse")
+        await _settle()
+        (w,) = subs
+        _leave(proto, transport, "http/1.1")
+        await _settle()
+        await asyncio.sleep(GRACE + 1)
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, w.write, b"data: tick\n\n")
+    finally:
+        forever.set()
+        await app.drain_tasks()
+        transport.close()
+
+
 @pytest.mark.parametrize("protocol", ["http/1.1", "h2"])
 @pytest.mark.parametrize("call", ["write", "drain"])
 async def test_the_handler_own_write_past_the_grace_raises(
