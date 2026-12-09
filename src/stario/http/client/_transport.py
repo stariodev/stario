@@ -314,8 +314,9 @@ class Transport(metaclass=Shared):
     - `max_connections_per_host`: none by default. When set, counted per
       event loop, and a request over it waits for a free connection.
     - `max_idle_connections_per_host`: how many finished HTTP/1.1
-      connections to one origin stay open for reuse (Go's MaxIdleConnsPerHost
-      and MaxIdleConns; default 100), counted per event loop. A connection
+      connections to one origin stay open for reuse (default 100, counted per
+      origin and per event loop; Go's `MaxIdleConnsPerHost` defaults to 2 per
+      host, and its 100 is `MaxIdleConns`, one total across hosts). A connection
       released over it is closed, so a burst of N parallel calls does not
       leave N connections open for `idle_connection_timeout`. `None` keeps
       all. HTTP/2 is one connection per origin and is not affected.

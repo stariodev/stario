@@ -270,7 +270,11 @@ class TestClient:
     (the handler sees `c.disconnected`) and waits for the handler to finish.
 
     `timeout` / `request_timeout` cap one exchange. Past it the client hangs
-    up, cancels that handler, and raises `TimeoutError`.
+    up, cancels that handler, and raises `TimeoutError`. `timeout=None` on a
+    call means "the default" here (`request_timeout`); on `stario.Client` it
+    means "no limit". `base_url` and `max_redirects` are read on every
+    request. `TestResponse.iter_events()` reads WHATWG only;
+    `TestStreamResponse.iter_events()` defaults to the 5.9 rules.
 
     Exit — open connections close, the `server.shutdown` span opens, the
     app's shutdown is signaled (so `app.shutting_down` work loops wake), and

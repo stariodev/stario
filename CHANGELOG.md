@@ -26,7 +26,9 @@ Documentation:
   on first use, so a server that never calls out does not import them.
   `Client` is policy. `Transport` is connections.
 - **Requests:** `get`, `post`, `put`, `patch`, `delete`, `head`, `options`,
-  `query` and `request`. The method names are the ones httpx uses.
+  `query` and `request`. The names are httpx's, plus `query` (httpx has none).
+  The shortcuts' keywords are typed (`**kwargs: Unpack[...]`), so a type
+  checker refuses a wrong one.
 - **Responses and streams:** `client.stream(...)` returns at the headers.
   `body()`, `iter_bytes()`, `iter_lines()` and `iter_events()` read the
   rest. `iter_events()` reads server-sent events by the WHATWG rules.
@@ -34,8 +36,11 @@ Documentation:
   - `Request`, `Response`, `CookieJar`
   - `ClientMiddleware`, `Send`
   - `ClientError`, `ConnectError`, `ProtocolError`, `ResponseTooLarge`,
-    `StatusError`, `ForeignLoopError`
-  - `tls_context`, `merge_headers`
+    `StatusError` (five, besides the builtin `TimeoutError`)
+  - `tls_context`
+
+  Reading a response on another event loop raises a private `ClientError`
+  subclass: it signals a programming bug, so it is not a public name.
 - **`bearer(token)`:** the middleware for a bearer token. `token` is a
   string or a function. It adds nothing on a hop that left the origin.
 - **`AppTransport(app)`:** a Stario app as the other end of the client, in
@@ -129,12 +134,13 @@ What the client does not do, so an app has to:
 - **`TestClient` runs on the client.** It is a `Client` whose transport is
   the app. What a 5.9 test observes stays, each checked against 5.9.0:
   - `client.cookies` is a plain dict that is read on every request;
-  - 301, 302 and 303 turn any method but HEAD into a GET;
+  - 301, 302 and 303 turn any method into a GET (HEAD included);
   - the query is written again as 5.9 wrote it (`?q=a b&flag` goes as
     `q=a+b&flag=`);
   - a `host` header is sent as given;
-  - `raise_for_status()` says `"404 Not Found: <the whole body>"`, and too
-    many redirects says `"Too many redirects. Exceeded configured limit of
+  - `raise_for_status()` says `"404 Not Found: <the whole body>"` (the
+    client's own says only `"404 Not Found"`, the body stays on
+    `exc.response`), and too many redirects says `"Too many redirects. Exceeded configured limit of
     20."`, as `RuntimeError` subclasses (`StatusError`, `ClientError`);
   - every 5.9 module path under `stario.testing` imports.
 
@@ -266,8 +272,8 @@ and is removed in 6.0. `TestClient` used the normal way does not warn.
   event over 64 MiB ends the stream with `ProtocolError`.
 - **`stario.testing.wire` and `stario.testing.request`:** use `TestClient`,
   or `Client(transport=AppTransport(app))`. `Client.build_request(...)`
-  builds the request of a call. `stario.http.client.merge_headers` merges
-  headers. Removed in 6.0.
+  builds the request of a call; set each field with
+  `request.headers.set(name, value)` to merge headers. Removed in 6.0.
 - **`stario.testing.cookies`, `encode` and `types`:** the import raises
   `ModuleNotFoundError` in 6.0. The warning of a name says what to write.
   - `cookies.parse_set_cookie_headers`, `encode.parse_response_cookies`:
@@ -279,7 +285,9 @@ and is removed in 6.0. `TestClient` used the normal way does not warn.
   - `encode.encode_request_body`, `encode.expand_pairs`:
     `Client.build_request(method, url, json=..., data=..., files=...)`;
   - `encode.decode_content_encoding`: no replacement;
-  - `encode.parse_set_cookie_headers`: read `response.cookies`;
+  - `encode.parse_set_cookie_headers`: read `response.cookies`, or with no
+    response, `{name: m.value for name, m in
+    stario.cookies.morsels_from_lines(lines) if m.value}`;
   - `encode.FileData`, `FormData`, `QueryParamInput`: no replacement;
   - `encode._encode_multipart`, `encode._quote_disposition`: private, no
     replacement;
@@ -296,11 +304,13 @@ for the redirect hop body, the redirect methods and the decoded headers.
 
 Added:
 
-- **`Transport(max_idle_connections_per_host=100)`** (Go's MaxIdleConnsPerHost
-  and MaxIdleConns). A finished HTTP/1.1 connection released over the cap is
-  closed, so a burst of N parallel calls no longer leaves N connections open
-  for 90 s. Counted per event loop and per origin. `None` keeps all, `0`
-  keeps none. HTTP/2 is one connection per origin and is not affected.
+- **`Transport(max_idle_connections_per_host=100)`.** A finished HTTP/1.1
+  connection released over the cap is closed, so a burst of N parallel calls
+  no longer leaves N connections open for 90 s. The cap is 100 per origin
+  per event loop. Go differs: its `MaxIdleConnsPerHost` defaults to 2 per
+  host, and its 100 is `MaxIdleConns`, one total across all hosts. `None`
+  keeps all, `0` keeps none. HTTP/2 is one connection per origin and is not
+  affected.
 - **A streamed upload with a known length.** With `content=` an async
   iterable and a `content-length` header (one value, plain digits), the
   body goes out with that length and no chunked framing, on HTTP/1.1 and
@@ -309,7 +319,7 @@ Added:
   length is sent. `content-length` stays refused with a bytes body, with
   no body, and in `TestClient` the same way; `transfer-encoding` and `host`
   stay refused.
-- **`CookieJar(public_suffix=...)`:** a function `(domain) -> bool`. A
+- **`CookieJar(public_suffix=...)`** (keyword-only): a function `(domain) -> bool`. A
   `Set-Cookie` whose `Domain` is a public suffix is ignored, or host-only
   when it is the request host (RFC 6265 section 5.3, step 5). Stario ships no
   list: build the function from the `publicsuffixlist` package (see the
@@ -326,9 +336,18 @@ Changed:
   `max_response_bytes`, and a large one raised `ResponseTooLarge`.
 - **A decoded response has no `Content-Encoding` and no `Content-Length`**
   in `response.headers` (Go does the same), so that forwarded headers match
-  the body in hand. This happens when the first body byte arrives, as the
-  decoder is chosen. An app that reads these headers after a call reads
-  `response.decoded_from` instead.
+  the body in hand. This is decided when the headers arrive, for any
+  response that can have a body (not HEAD, 204 or 304), even an empty one;
+  the decoder itself is built at the first body byte. An app that reads
+  these headers after a call reads `response.decoded_from` instead.
+- **`idle_timeout` is `stall_timeout`:** `Client(stall_timeout=)`, and the
+  `stall_timeout=` of `request()`, `stream()`, `build_request()` and
+  `Request`. It is the longest gap between bytes. "Idle" now means an idle
+  connection (`idle_connection_timeout`). `TestClient` never had the
+  argument.
+- **`raise_for_status()` of the client says only the status and reason.** A
+  vendor's body can echo a token into logs and spans; it stays on
+  `exc.response`. `TestResponse` keeps the 5.9 message with the body.
 - **Retries:** `X-Idempotency-Key` counts as `Idempotency-Key`. A request
   that failed on a reused connection before any byte was written is retried
   once for any method, when its body is empty or bytes. A stream body is
@@ -338,14 +357,19 @@ Changed:
   (Go's DefaultTransport dialer).
 - **A redirect drops the body on 301, 302 and 303 for every method,** as
   Go does (a GET or HEAD body included). `max_redirects` counts redirects
-  followed (10 by default, as httpx does); Go stops after 10 requests, which
-  is 9 redirects.
+  followed, 10 by default (httpx's default is 20); Go stops after 10
+  requests, which is 9 redirects.
+- **`CookieJar` takes `public_suffix` by keyword only.** Nothing else about
+  the jar changed.
 
 Security:
 
 - **301 and 302 turn any method but GET and HEAD into a GET with no body**
-  (RFC 9110 sections 15.4.2 and 15.4.3, Go's rule). Before, only POST did, so
-  a `PUT` or `DELETE` body went along with a 302 to another origin. 303
+  (Go's rule in client.go; RFC 9110 15.4.2 and 15.4.3 allow it only for POST,
+  so this is a stricter choice). Before, only POST did, so a `PUT` or
+  `DELETE` body went along with a 302 to another origin. `QUERY` is safe and
+  idempotent: on 301 and 302 it keeps its method and a bytes body, and a
+  reused connection that dies is retried for it as for GET. 303
   turns any method but HEAD into a GET; 307 and 308 keep the method and
   resend only a body that can be sent again. `content-type` and
   `content-length` go with the body.

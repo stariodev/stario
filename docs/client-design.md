@@ -29,7 +29,7 @@ structure comes from Go's `net/http`.
 | Go | `RoundTripper`: request in, response out. It must not interpret the response, follow redirects, or touch cookies. An error means "no response". | The same contract, as a function type. Client middleware wraps it, as server middleware wraps a handler. |
 | Go | `Client.Timeout` covers connect, redirects and the body. Zero means none, the best-known mistake in Go clients. | One `timeout` with that meaning. The default is 30 s, never "none". |
 | Go | The caller must close and drain `Response.Body`. | A response is whole by default. A stream is a context manager, so it cannot leak. |
-| Go | Redirects: followed, stopping after 10 requests (so 9 redirects). `Authorization` and `Cookie` are dropped when the redirect leaves the domain. | Off by default (as httpx). When on: at most 10 redirects followed (`max_redirects`, counted as httpx counts), the same header rule, and a function can decide. |
+| Go | Redirects: followed, stopping after 10 requests (so 9 redirects). `Authorization` and `Cookie` are dropped when the redirect leaves the domain. | Off by default (as httpx). When on: at most 10 redirects followed (`max_redirects`, counting redirects followed, as httpx does), the same header rule, and a function can decide. |
 | Go | `Jar == nil` means no cookies. | The same. |
 | Go | A request is retried only on a reused connection, when it is idempotent and its body can be sent again. | The same rule, plus HTTP/2 streams the server did not process. |
 | Go | Proxies come from the environment. | The same, with `trust_env=False` to turn it off. |
@@ -95,7 +95,7 @@ one reader, as `max_response_bytes` bounds one whole body.
 | `timeout` | 30 s | One whole exchange. `None` is allowed and has to be written. |
 | `stall_timeout` | none | The longest gap between bytes, for long streams that must not stall. |
 | `follow_redirects` | `False` | `True`, or a function `(next_request, history) -> bool`. |
-| `max_redirects` | 10 | Redirects followed, as in httpx. Go stops after 10 requests, which is 9 redirects: ours is one more. |
+| `max_redirects` | 10 | Redirects followed (httpx counts the same way, with a default of 20). Go stops after 10 requests, which is 9 redirects: ours is one more. |
 | `cookies` | none | `True` for a jar in memory, or a `CookieJar`. Every loop shares the jar. |
 | `max_response_bytes` | 10 MiB | For whole responses. Streams are not limited. |
 | `middleware` | none | See below. |
@@ -141,7 +141,7 @@ section 5.3 step 5).
 | `idle_connection_timeout` | 90 s | Go's number. |
 | `ping_after`, `ping_timeout` | 15 s, 15 s | HTTP/2: a connection with open streams that hears nothing gets a ping. No answer closes it. |
 | `max_connections_per_host` | none | As in Go. Counted per loop. A request over the limit waits. |
-| `max_idle_connections_per_host` | 100 | Go's MaxIdleConnsPerHost and MaxIdleConns. Counted per loop and origin; a finished HTTP/1.1 connection over it closes. `None` keeps all. HTTP/2 is not affected. |
+| `max_idle_connections_per_host` | 100 | Idle HTTP/1.1 connections kept per origin per loop; a finished one over it closes. `None` keeps all. HTTP/2 is not affected. Go differs: `MaxIdleConnsPerHost` defaults to 2 per host, and its 100 is `MaxIdleConns`, a total across hosts. |
 | `proxy` | environment | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, read once. HTTP proxies with `CONNECT`, no SOCKS. |
 | `max_header_bytes` | 64 KiB | A larger response head fails. |
 
@@ -253,10 +253,15 @@ the client:
 - the module paths under `stario.testing` that 5.9 had still import. `wire`
   and `request` warn (section 11).
 
+`timeout=None` means "the default" in `TestClient` (its `request_timeout`) but
+"no limit" in `Client`. `base_url` and `max_redirects` are read on every request,
+as in 5.9.
+
 The stricter rules of section 3 are for `Client`.
 
-`TestStreamResponse.iter_events()` keeps the 5.9 rules and warns where 6.0
-differs. `rules="whatwg"` reads by section 3's rules now. The WHATWG reader
+`TestResponse.iter_events()` reads WHATWG only (a whole body has no 5.9 reader).
+`TestStreamResponse.iter_events()` defaults to the 5.9 rules and warns where
+6.0 differs. `rules="whatwg"` reads by section 3's rules now. The WHATWG reader
 runs beside the 5.9 one as the source of truth, and the two outputs are
 compared event by event (section 11).
 
@@ -361,7 +366,7 @@ The mechanism (`vendor/stario_immortal.h`; the helpers live in
   types. State that a middleware rebinds stays free to go.
 - **A response on another loop.** Every read path, every close and the exit
   of a `stream()` block run the body's `check_loop()` first, so
-  `ForeignLoopError` raises before anything changes. A body without it is
+  a private `ClientError` subclass (a programming bug, so not one of the five public errors) raises before anything changes. A body without it is
   never read (fail closed) but is still closed. A finished response is plain
   data.
 - **The check.** `benchmarks/client/hotpath.py` lists every load on the
@@ -555,7 +560,7 @@ new, so it has nothing to keep.
 1. **`stario.testing.wire` and `stario.testing.request` are deprecated.**
    `TestClient` does not use them. Importing either, or reading any name
    from it, warns with the replacement (`TestClient`, `Client` with
-   `AppTransport`, `Client.build_request`, `merge_headers`), and both go
+   `AppTransport`, `Client.build_request`), and both go
    in 6.0. Their code moved to `_wire` and `_request`; the public modules
    are shims. No app in Mono imports them. `TestClient` used the normal
    way does not warn.
