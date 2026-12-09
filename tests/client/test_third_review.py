@@ -351,3 +351,65 @@ async def test_stario_client_still_refuses_both() -> None:
         for name in ("content-length", "transfer-encoding"):
             with pytest.raises(ValueError, match=name):
                 await client.post("/echo", headers={name: "5"}, content=b"hello")
+
+
+# -- TestClient: leaving a stream() block waits for the handler ------------------
+
+
+def _slow_cleanup_app(log: list[str]) -> App:
+    app = App()
+
+    async def handler(c: Context, w: Writer) -> None:
+        w.headers.set("content-type", "text/plain")
+        w.write(b"hello\n")
+        try:
+            while not c.disconnected:
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(7)  # slow cleanup after the client left
+            log.append("cleanup done")
+        except asyncio.CancelledError:
+            log.append("cancelled")
+            raise
+
+    app.add(Route("GET /s"), handler)
+    return app
+
+
+async def test_leaving_a_testclient_stream_waits_for_the_handler_as_59_did() -> None:
+    """5.10.0 cancelled the handler 5 s after the block; 5.9 waited until the deadline."""
+    log: list[str] = []
+    loop = asyncio.get_running_loop()
+    async with TestClient(_slow_cleanup_app(log)) as client:
+        started = loop.time()
+        async with client.stream("GET", "/s") as response:
+            async for _ in response.iter_bytes():
+                break
+        assert log == ["cleanup done"]
+        assert 7 <= loop.time() - started < 8
+
+
+async def test_leaving_a_testclient_stream_cancels_the_handler_at_the_deadline() -> (
+    None
+):
+    log: list[str] = []
+    loop = asyncio.get_running_loop()
+    async with TestClient(_slow_cleanup_app(log)) as client:
+        started = loop.time()
+        async with client.stream("GET", "/s", timeout=3) as response:
+            async for _ in response.iter_bytes():
+                break
+        assert log == ["cancelled"]
+        assert 3 <= loop.time() - started < 3.5
+
+
+async def test_apptransport_keeps_its_short_grace() -> None:
+    log: list[str] = []
+    loop = asyncio.get_running_loop()
+    transport = AppTransport(_slow_cleanup_app(log))
+    async with Client(base_url="http://app", transport=transport) as client:
+        started = loop.time()
+        async with client.stream("GET", "/s") as response:
+            async for _ in response.iter_bytes():
+                break
+        assert log == ["cancelled"]
+        assert 5 <= loop.time() - started < 5.5

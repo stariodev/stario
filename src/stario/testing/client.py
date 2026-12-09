@@ -81,6 +81,8 @@ class _TestTransport(AppTransport):
         return request.headers.get("host")
 
     _keep_encoding = True  # 5.9 showed the server's headers
+    # Leaving a `stream()` block waits for the handler until the deadline.
+    _close_grace = None
 
     async def __call__(self, request: Request) -> Response:
         response = await super().__call__(request)
@@ -328,7 +330,10 @@ class TestClient:
 
     Streaming — `stream` yields a `TestStreamResponse` as soon as headers are
     in; read with `iter_bytes` / `iter_events`. Leaving the block hangs up
-    (the handler sees `c.disconnected`) and waits for the handler to finish.
+    (the handler sees `c.disconnected`) and waits for the handler to finish,
+    up to the request's deadline (`timeout`, or `request_timeout`); a
+    handler still running then is cancelled. An error that leaves the
+    block cancels the handler at once.
 
     `timeout` / `request_timeout` cap one exchange. Past it the client hangs
     up, cancels that handler, and raises `TimeoutError`. `timeout=None` on a
@@ -691,7 +696,8 @@ class TestClient:
         """Start a request and yield `TestStreamResponse` once headers are available.
 
         Does not follow redirects (inspect `Location` yourself). Leaving the
-        block hangs up this connection and waits for the handler coroutine.
+        block hangs up this connection and waits for the handler coroutine,
+        up to the deadline (then it is cancelled).
         `timeout` caps the whole exchange, including body iteration after
         headers. Known `Content-Encoding`s are decoded as the body arrives.
         """

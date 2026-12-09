@@ -118,9 +118,12 @@ class AppBody:
     transport: _End
     task: asyncio.Task[Any] | None
     span_id: Any
+    grace: float | None
 
-    def _init_app(self, transport: _End) -> None:
+    def _init_app(self, transport: _End, grace: float | None) -> None:
         self.transport = transport
+        # How long `close` waits for the handler; None: until the deadline.
+        self.grace = grace
         # The handler task (None when the protocol answered without a
         # handler, e.g. a 308 or 400 target).
         self.task = None
@@ -155,24 +158,27 @@ class AppBody:
             self.hang_up()
 
     async def close(self, deadline: float | None, failed: bool = False) -> None:
-        """Hang up; the handler gets a short grace to end, then is cancelled.
+        """Hang up; the handler gets a grace to end, then is cancelled.
 
-        The grace is the server's graceful shutdown time, cut to the
+        The grace is the server's graceful shutdown time (`AppTransport`) or
+        the rest of the exchange (`TestClient`, as in 5.9), cut to the
         deadline; after an error (`failed`) there is none, so the error is
         reported at once.
         """
         self.hang_up()
-        grace = 0.0 if failed else DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
+        grace = 0.0 if failed else self.grace
         if deadline is not None:
-            grace = min(grace, max(0.0, deadline - asyncio.get_running_loop().time()))
+            left = max(0.0, deadline - asyncio.get_running_loop().time())
+            grace = left if grace is None else min(grace, left)
         await self._end_task(grace)
 
-    async def _end_task(self, grace: float) -> None:
+    async def _end_task(self, grace: float | None) -> None:
+        """Wait `grace` seconds (None: as long as it runs), then cancel."""
         task = self.task
         if task is None or task.done():
             return
         try:
-            if grace > 0:
+            if grace is None or grace > 0:
                 await asyncio.wait({task}, timeout=grace)
         finally:
             # Also when this wait is itself cancelled: the handler never
@@ -197,17 +203,19 @@ class AppBody:
 class AppH1Body(AppBody, H1Body):
     """An in-memory HTTP/1.1 exchange."""
 
-    def __init__(self, protocol: ClientProtocol, transport: _End) -> None:
+    def __init__(
+        self, protocol: ClientProtocol, transport: _End, grace: float | None
+    ) -> None:
         H1Body.__init__(self, protocol)
-        self._init_app(transport)
+        self._init_app(transport, grace)
 
 
 class AppH2Body(AppBody, H2Body):
     """An in-memory HTTP/2 exchange (one stream on its own connection)."""
 
-    def __init__(self, stream: Any, transport: _End) -> None:
+    def __init__(self, stream: Any, transport: _End, grace: float | None) -> None:
         H2Body.__init__(self, stream)
-        self._init_app(transport)
+        self._init_app(transport, grace)
 
 
 class AppTransport:
@@ -257,6 +265,9 @@ class AppTransport:
 
     # `TestClient` keeps the 5.9 headers of a decoded response.
     _keep_encoding = False
+    # How long closing a response early waits for its handler before it is
+    # cancelled; `TestClient` waits until the deadline (None), as 5.9 did.
+    _close_grace: float | None = DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
 
     def _host(self, request: Request) -> str | None:
         """Hook: a `Host` line other than the URL's authority (None: the URL's)."""
@@ -295,7 +306,7 @@ class AppTransport:
         client_end = _End(pipe, server)
         server.connection_made(_End(pipe, client))
         client.connection_made(client_end)
-        body = AppH1Body(client, client_end)
+        body = AppH1Body(client, client_end, self._close_grace)
         try:
             self._before_send()
             # The app parses synchronously: the request span and the handler
@@ -337,7 +348,7 @@ class AppTransport:
             # The app parses synchronously: the request span and the handler
             # task exist (or have already finished) when this returns.
             stream, upload = start_h2_request(conn, request, host=self._host(request))
-            body = AppH2Body(stream, client_end)
+            body = AppH2Body(stream, client_end, self._close_grace)
             body.task = server.last_task
             self._after_send(body)
             if upload is not None:
