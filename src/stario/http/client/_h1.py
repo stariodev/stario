@@ -172,6 +172,24 @@ async def within(
 type Within = Callable[[Awaitable[Any], float | None, float | None], Awaitable[Any]]
 
 
+def answered(protocol: ClientProtocol) -> bool:
+    """Whether an upload stops here, because of what came back so far.
+
+    It stops when the exchange failed or the connection closed (closed now),
+    when the response ended, or at a final head of 300 or more (Go's rule:
+    the server does not want the rest). Either way the connection carries
+    no other request; it closes once the response is read. A 1xx or 2xx head
+    lets the upload go on: the server may still read it (full duplex).
+    """
+    if protocol.failure is not None or protocol.closed:
+        protocol.close()
+        return True
+    if protocol.done or (protocol.head_ready and protocol.status_code >= 300):
+        protocol.no_reuse()
+        return True
+    return False
+
+
 async def send_chunks(
     protocol: ClientProtocol,
     stream: AsyncIterable[bytes],
@@ -181,8 +199,10 @@ async def send_chunks(
 ) -> None:
     """Send an async body chunked, under the exchange deadline and the idle limit.
 
-    Stops early when the response failed, closed or already ended. `within`
-    waits under the deadlines (the network transport's waits on the tick).
+    Stops early when the server answered (`answered`): a wait for the socket
+    also ends at the response's progress, so a server that answers and
+    stops reading never hides its response. `within` waits under the
+    deadlines (the network transport's waits on the tick).
     """
     declared = stream.length if type(stream) is Declared else -1
     sent = 0
@@ -196,18 +216,17 @@ async def send_chunks(
             raise TypeError(
                 f"An async request body must yield bytes, not {type(piece).__name__}."
             )
-        if protocol.failure is not None or protocol.closed or protocol.done:
-            # The server answered (or failed) before the body ended: the
-            # connection is out of step and cannot carry another request.
-            protocol.close()
+        if answered(protocol):
             return
         if declared >= 0:
             sent += len(piece)
             if sent > declared:  # never a byte past the declared length
                 protocol.close()
                 raise length_error(declared, sent, over=True)
-        if (drain := protocol.drain_waiter()) is not None:
+        while (drain := protocol.drain_waiter()) is not None:
             await within(shield(drain), deadline, idle)
+            if answered(protocol):
+                return
         if declared >= 0:
             protocol.send_body(bytes(piece))
         else:

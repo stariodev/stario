@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
@@ -16,6 +17,7 @@ from stario.http.client import AppTransport, Client, ProtocolError, Request, Tra
 from stario.http.client._models import Response
 from stario.http.headers import Headers
 from stario.testing import TestClient
+from tests.client import h2peer as h2
 from tests.client.helpers import Canned
 from tests.client.net import Raw, connect_proxy, ok, read_request, serve_app, serve_raw
 
@@ -413,3 +415,113 @@ async def test_apptransport_keeps_its_short_grace() -> None:
                 break
         assert log == ["cancelled"]
         assert 5 <= loop.time() - started < 5.5
+
+
+# -- an upload does not hide a response that already arrived ---------------------
+
+
+async def _endless() -> AsyncIterator[bytes]:
+    chunk = b"x" * 65536
+    for _ in range(2000):  # 128 MiB, more than any socket buffer
+        yield chunk
+
+
+async def test_h1_an_early_answer_ends_the_upload_and_is_returned(
+    no_leaks: None,
+) -> None:
+    """The server answers 413 and stops reading without closing.
+
+    5.10.0 waited for room to send the rest until the timeout, then said
+    "no headers so far".
+    """
+
+    async def handler(
+        raw: Raw, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        await asyncio.sleep(0.5)
+        writer.write(
+            b"HTTP/1.1 413 Content Too Large\r\ncontent-length: 8\r\n\r\ntoo much"
+        )
+        await writer.drain()
+        await asyncio.sleep(60)  # stop reading, keep the connection
+
+    loop = asyncio.get_running_loop()
+    async with serve_raw(handler) as raw, Client(timeout=30) as api:
+        started = loop.time()
+        response = await api.post(raw.base + "/up", content=_endless())
+        assert (response.status_code, response.content) == (413, b"too much")
+        assert loop.time() - started < 1.5
+        # The connection was out of step: it was closed, not pooled.
+        await asyncio.sleep(0.05)
+        assert api.transport.stats()[1:] == (0, 0)
+
+
+async def test_h1_a_2xx_head_lets_the_upload_go_on() -> None:
+    """A server that answers 200 at once and then reads the body (full duplex)."""
+    size = 4 << 20
+
+    async def handler(
+        raw: Raw, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+        await writer.drain()
+        got = 0
+        while True:
+            line = await reader.readuntil(b"\r\n")
+            n = int(line.strip(), 16)
+            await reader.readexactly(n + 2)
+            if n == 0:
+                break
+            got += n
+        text = str(got).encode()
+        writer.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(text), text))
+        await writer.drain()
+
+    async def body() -> AsyncIterator[bytes]:
+        for _ in range(size // 65536):
+            yield b"x" * 65536
+
+    async with serve_raw(handler) as raw, Client(timeout=30) as api:
+        response = await api.post(raw.base + "/up", content=body())
+        assert response.content == str(size).encode()
+
+
+async def test_h2_an_early_answer_ends_the_upload_with_no_error() -> None:
+    """A complete 413, no RST and no WINDOW_UPDATE: the 64 KiB window is soon spent.
+
+    5.10.0 waited for window until the timeout. Now the response comes back,
+    and the stream ends with RST_STREAM NO_ERROR (RFC 9113 section 8.1).
+    """
+    codes: list[int] = []
+
+    async def script(server: Any, conn: Any) -> None:
+        await conn.preface()
+        head = await conn.until(h2.HEADERS)
+        conn.send(
+            h2.headers(
+                head.stream,
+                h2.response_block(413, (b"content-length", b"3")),
+                end=False,
+            ),
+            h2.data(head.stream, b"no!", end=True),
+        )
+        reset = await conn.until(h2.RST_STREAM, stream=head.stream)
+        codes.append(int.from_bytes(reset.payload, "big"))
+        await asyncio.sleep(60)
+
+    loop = asyncio.get_running_loop()
+    async with h2.serve_h2(script) as server:
+        transport = Transport(cleartext_http2=True)
+        async with Client(timeout=30, transport=transport) as api:
+            started = loop.time()
+            response = await api.post(server.base + "/up", content=_endless())
+            assert (response.status_code, response.content) == (413, b"no!")
+            assert response.http_version == "HTTP/2"
+            assert loop.time() - started < 1
+            for _ in range(20):
+                if codes:
+                    break
+                await asyncio.sleep(0.01)
+    assert codes == [0]  # NO_ERROR

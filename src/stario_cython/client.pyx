@@ -930,10 +930,15 @@ cdef class ClientProtocol(Ticked):
 
     cdef void _wake(self):
         cdef object waiter = self._waiter
+        cdef object drain = self._drain
         if waiter is not None:
             self._waiter = None
             if not waiter.done():
                 waiter.set_result(None)
+        if drain is not None and not drain.done():
+            # A streamed upload waiting for the socket wakes too: the
+            # response may say the rest of the body is not wanted.
+            drain.set_result(None)
 
     # -- llhttp callbacks ---------------------------------------------------
 
@@ -1208,7 +1213,12 @@ cdef class ClientProtocol(Ticked):
             self.transport.write(b"0\r\n\r\n")
 
     def drain_waiter(self):
-        """A future to await before writing more, or None when writing is open."""
+        """A future to await before writing more, or None when writing is open.
+
+        It also resolves on the next progress of the response (the head, body
+        bytes, the end, a failure), so an upload can stop when the server
+        answered early; check again before writing.
+        """
         if not self._writing_paused or self.closed:
             return None
         if self._drain is None or self._drain.done():
@@ -1804,10 +1814,14 @@ cdef class H2Stream:
 
     cdef void _wake(self):
         cdef object waiter = self._waiter
+        cdef object drain = self._drain
         if waiter is not None:
             self._waiter = None
             if not waiter.done():
                 waiter.set_result(None)
+        if drain is not None and not drain.done():
+            # An upload waiting for room wakes too (see ``drain_waiter``).
+            drain.set_result(None)
 
     # -- the request body ------------------------------------------------------
 
@@ -1869,6 +1883,21 @@ cdef class H2Stream:
         self._out_end = True
         self._resume()
 
+    def stop_body(self):
+        """Queue no more of the streamed request body: the server answered.
+
+        What is queued and unsent is dropped. No END_STREAM is sent (the body
+        is not complete); the stream stays open for the response, and
+        ``reset(no_error=True)`` ends it once the response is read
+        (RFC 9113 section 8.1).
+        """
+        if self._out is not None:
+            self._out.clear()
+            self._out_off = 0
+            self.send_pending = 0
+        if self._drain is not None and not self._drain.done():
+            self._drain.set_result(None)
+
     cdef void _resume(self):
         cdef H2Connection conn = self.connection
         if self._deferred and conn._session != NULL and not self.closed:
@@ -1877,7 +1906,11 @@ cdef class H2Stream:
         conn._flush()
 
     def drain_waiter(self):
-        """A future to await before queueing more body, or None while there is room."""
+        """A future to await before queueing more body, or None while there is room.
+
+        It also resolves on the next progress of the response, so an upload
+        can stop when the server answered early; check again before queueing.
+        """
         if self.send_pending <= H2_SEND_HIGH or self.closed:
             return None
         if self._drain is None or self._drain.done():
@@ -1911,11 +1944,15 @@ cdef class H2Stream:
             conn._flush()
         return chunk
 
-    def reset(self):
+    def reset(self, bint no_error=False):
         """End this stream now (RST_STREAM CANCEL) and drop what it buffered;
-        the connection stays in use."""
+        the connection stays in use.
+
+        ``no_error``: RST_STREAM NO_ERROR instead, for a response read to its
+        end while the request body was still open (RFC 9113 section 8.1).
+        """
         self._discard()
-        self.connection._reset(self, NGHTTP2_CANCEL)
+        self.connection._reset(self, NGHTTP2_NO_ERROR if no_error else NGHTTP2_CANCEL)
         self.connection._flush()
 
     def __repr__(self):

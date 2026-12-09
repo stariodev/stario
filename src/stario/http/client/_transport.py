@@ -211,7 +211,7 @@ class H2NetBody(H2Body):
     async def finish(self, deadline: float | None) -> None:
         _on_its_loop(self.state)
         self._done()
-        self._end()
+        self._end(True)
 
     async def close(self, deadline: float | None, failed: bool = False) -> None:
         _on_its_loop(self.state)
