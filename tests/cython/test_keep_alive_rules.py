@@ -980,6 +980,44 @@ async def test_a_drain_after_the_handler_has_one_deadline(
         await _finish(app, transport)
 
 
+@pytest.mark.parametrize("trickle", [True, False], ids=["trickle", "silent"])
+async def test_a_drain_that_starts_silent_still_has_its_deadline(trickle: bool) -> None:
+    """The handler answers, runs on while the client sends a few body bytes
+    (they clear the idle deadline of the response), then returns. The
+    client sends nothing more: the drain deadline closes it all the same."""
+    app = App()
+
+    async def answer_then_wait(c, w) -> None:
+        async for _ in c.req.stream(max_chunk=1):
+            break
+        w.text("ok")
+        await asyncio.sleep(0.5)
+
+    app.add(Route("POST /"), answer_then_wait)
+    proto, transport = _attach(app, keep_alive_timeout=1.0, body_timeout=1.0)
+    loop = asyncio.get_running_loop()
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _chunk(1)
+        )
+        await _settle(app, wait=False)
+        assert response_statuses(transport.writes) == [200]
+        if trickle:
+            proto.data_received(b"100\r\n")
+            for _ in range(3):
+                await asyncio.sleep(0.1)
+                proto.data_received(b"z")
+        await app.drain_tasks()
+        start = loop.time()
+        while not transport.is_closing() and loop.time() - start < 30:
+            await asyncio.sleep(0.25)
+        assert transport.is_closing()
+        assert loop.time() - start <= 1.0 + 1.5
+    finally:
+        await _finish(app, transport)
+
+
 async def test_a_drain_with_timeouts_off_waits_as_other_timeouts_do() -> None:
     """``timeout_cleanup="off"`` (the test client): no deadline, as for the
     header and idle timeouts there."""
