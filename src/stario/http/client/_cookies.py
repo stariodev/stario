@@ -330,6 +330,8 @@ class CookieJar(Mapping[str, str]):
     `delete` and `clear` change it.
     """
 
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
+
     __slots__ = ("_cookies", "_lock", "_order")
 
     def __init__(self) -> None:

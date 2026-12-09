@@ -45,6 +45,8 @@ REDIRECT_STATUSES = freeze(frozenset({301, 302, 303, 307, 308}))
 class StatusError(ClientError):
     """`raise_for_status()` on a 4xx or 5xx; `response` is the response."""
 
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
+
     __slots__ = ("response",)
 
     def __init__(self, message: str, *, response: Response) -> None:
@@ -61,6 +63,8 @@ class Request:
     `first_url` is set on a request that follows a redirect: the URL the
     call started at (see `left_origin`).
     """
+
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
 
     __slots__ = (
         "content",
@@ -354,6 +358,8 @@ class Response:
     `body`, `iter_bytes`, `iter_lines` or `iter_events`. Known
     `Content-Encoding`s are decoded; the header stays as the server sent it.
     """
+
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
 
     __slots__ = (
         "_body",

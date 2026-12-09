@@ -239,7 +239,7 @@ def test_a_domain_that_names_the_host_makes_a_domain_cookie() -> None:
     ],
 )
 def test_a_proxy_url_that_could_move_the_host_is_refused(url: str) -> None:
-    from stario.http.client.proxy import Proxy
+    from stario.http.client._proxy import Proxy
 
     with pytest.raises(ValueError, match="proxy") as caught:
         Proxy(url)
@@ -285,7 +285,7 @@ def test_no_http_proxy_from_the_environment_under_cgi(name: str) -> None:
     ],
 )
 def test_a_password_that_ends_the_authority_early_is_not_shown(url: str) -> None:
-    from stario.http.client.client import absolute_url, shown_url
+    from stario.http.client._url import absolute_url, shown_url
 
     assert "ter2" not in shown_url(url)
     assert "hun" not in shown_url(url)
@@ -296,7 +296,7 @@ def test_a_password_that_ends_the_authority_early_is_not_shown(url: str) -> None
 
 
 def test_an_at_sign_in_a_path_is_not_taken_for_credentials() -> None:
-    from stario.http.client.client import shown_url
+    from stario.http.client._url import shown_url
 
     assert shown_url("https://registry.npmjs.org/@types/node?k=1") == (
         "https://registry.npmjs.org/@types/node"
@@ -309,14 +309,14 @@ def test_an_at_sign_in_a_path_is_not_taken_for_credentials() -> None:
     ["%252e%252e", "..%2500", "..%2520", "%2e%2e%09", "..%00", ".. ", "..;x"],
 )
 def test_a_near_dot_segment_is_a_dot_segment(segment: str) -> None:
-    from stario.http.client.client import _dot_segment
+    from stario.http.client._url import _dot_segment
 
     assert _dot_segment(segment)
 
 
 @pytest.mark.parametrize("segment", ["a%252fb", "%25", "..hidden", "a.b"])
 def test_an_ordinary_segment_is_not_a_dot_segment(segment: str) -> None:
-    from stario.http.client.client import _dot_segment
+    from stario.http.client._url import _dot_segment
 
     assert not _dot_segment(segment)
 
@@ -849,3 +849,35 @@ def test_a_body_with_a_length_does_not_need_close_notify(certs, loop: str) -> No
     head = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\n"
     outcome = _run_on(loop, _tls_case(certs, "tcp", head, b"hello", "whole"))
     assert outcome == ("ok", b"hello")
+
+
+# -- the public path ----------------------------------------------------------
+
+
+def test_every_public_client_name_shows_the_public_path() -> None:
+    """The implementation modules are private (`_client`, `_models`, ...):
+    every exported class and function names `stario.http.client` instead,
+    so repr, tracebacks and pickles name a path that stays."""
+    import stario.http.client as client
+
+    aliases = {"Send", "ClientMiddleware"}  # `type` aliases: module is read-only
+    for name in client.__all__:
+        obj = getattr(client, name)
+        module = getattr(obj, "__module__", "")
+        if name in aliases:
+            assert module.startswith("stario.http.client"), name
+            continue
+        assert module == "stario.http.client", f"{name}: {module}"
+        assert getattr(client, obj.__qualname__) is obj
+
+
+def test_public_client_values_pickle_by_the_public_path() -> None:
+    import pickle
+
+    from stario.http.client import ClientError, ProtocolError
+
+    assert b"stario.http.client\n" in pickle.dumps(ProtocolError("x"), protocol=0)
+    error = pickle.loads(pickle.dumps(ProtocolError("broken")))
+    assert type(error) is ProtocolError
+    assert isinstance(error, ClientError)
+    assert repr(ProtocolError).startswith("<class 'stario.http.client.ProtocolError'")

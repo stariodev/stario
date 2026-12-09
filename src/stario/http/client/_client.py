@@ -83,6 +83,9 @@ def merge_headers(target: Headers, incoming: HeaderMap | None) -> None:
         target.set(name, value)
 
 
+merge_headers.__module__ = "stario.http.client"
+
+
 def is_shared(shared: bool | None) -> bool:
     """Whether an object built now is made immortal for several event loops.
 
@@ -132,6 +135,8 @@ class Client(metaclass=Shared):
     Policy is fixed when the client opens: setting it afterwards raises;
     `derive()` makes a client with other policy.
     """
+
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
 
     def __init__(
         self,
@@ -792,6 +797,9 @@ def bearer(token: str | Callable[[], str]) -> ClientMiddleware:
         return with_token
 
     return wrap
+
+
+bearer.__module__ = "stario.http.client"
 
 
 # What `derive()` takes.

@@ -222,6 +222,8 @@ class AppTransport:
     in `TestClient`; the client's own deadlines apply.
     """
 
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
+
     def __init__(
         self,
         app: Any,

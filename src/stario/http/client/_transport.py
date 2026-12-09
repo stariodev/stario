@@ -104,6 +104,9 @@ def tls_context(
     )
 
 
+tls_context.__module__ = "stario.http.client"
+
+
 def _context(alpn: tuple[str, ...], **trust: Any) -> ssl.SSLContext:
     context = ssl.create_default_context(**trust)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -329,6 +332,8 @@ class Transport(metaclass=Shared):
     it gets its own connections.
     """
 
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
+
     def __init__(
         self,
         *,
@@ -534,7 +539,7 @@ class Transport(metaclass=Shared):
             port = parts.port
         except ValueError:
             raise ValueError(
-                f"The URL {_shown(request.url)!r} has an invalid port."
+                f"The URL {shown_url(request.url)!r} has an invalid port."
             ) from None
         if port == 0:
             raise ValueError(

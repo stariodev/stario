@@ -9,22 +9,32 @@ from stario.exceptions import StarioError
 class ClientError(StarioError, RuntimeError):
     """Base of the client's errors (a `RuntimeError`, as `TestClient` raised before)."""
 
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
+
 
 class ConnectError(ClientError):
     """No connection: DNS, TCP, TLS or the proxy failed before a request was sent."""
+
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
 
 
 class ProtocolError(ClientError):
     """The peer broke HTTP. The connection is closed; nothing was returned."""
 
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
+
 
 class ResponseTooLarge(ClientError):
     """A whole response body passed `max_response_bytes` (counted decoded)."""
+
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
 
 
 class ForeignLoopError(ClientError):
     """A response was read or closed on another event loop than the one that
     sent its request. Nothing changed: the owning loop can still use it."""
+
+    __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
 
 
 def foreign_loop_error() -> ForeignLoopError:
