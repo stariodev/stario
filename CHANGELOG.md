@@ -198,6 +198,22 @@ What the client does not do, so an app has to:
   and the shutdown flag is atomic. The import graph has no cycle, so a
   first use from two threads cannot deadlock. Outgoing connections of a
   worker loop close when that worker drains.
+- **HTTP/1 keep-alive follows Go's net/http and RFC 9112:**
+  - A response head says `Connection: close` when more than 256 KiB of the
+    request body is still unsent, or a chunked body is unfinished and
+    unread (RFC 9112 9.6). After the handler, the server drains at most
+    256 KiB of an unread body (5.9 drained up to `max_body_bytes`), then
+    closes with a lingering close. Read the body before you respond: a
+    body that is read after a `Connection: close` response is dropped.
+  - While the app shuts down, every HTTP/1 response head says
+    `Connection: close` (5.9 closed without saying so).
+  - Chunked trailers count against `max_header_bytes` together with the
+    head. Past it the request ends with 431 and a close, or only a close
+    if the response has started (5.9 read trailers without a limit).
+  - An HTTP/1.0 request with `Connection: keep-alive` gets
+    `Connection: keep-alive` on a response of known length (RFC 9112
+    C.2.2), so the client reuses the connection. A streamed HTTP/1.0
+    response still closes.
 
 ### Deprecated
 
