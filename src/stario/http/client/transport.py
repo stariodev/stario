@@ -32,8 +32,7 @@ from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
-from stario.http.client.dial import ALPN as BY_ALPN
-from stario.http.client.dial import H1_ONLY, PRIOR, Route
+from stario.http.client.dial import BY_ALPN, H1_ONLY, PRIOR, Destination
 from stario.http.client.errors import (
     ClientError,
     ConnectError,
@@ -109,9 +108,6 @@ def _context(alpn: tuple[str, ...], **trust: Any) -> ssl.SSLContext:
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.set_alpn_protocols(list(alpn))
     return context
-
-
-default_tls_context = tls_context
 
 
 def _check_tls(context: Any) -> ssl.SSLContext:
@@ -233,7 +229,7 @@ class H2NetBody(H2Body):
         self._end()
 
 
-class NetBody(H1Body):
+class H1NetBody(H1Body):
     """The response side of one network exchange; the connection goes back to the pool.
 
     A body collected before it was finished or closed closes its connection
@@ -463,9 +459,9 @@ class Transport(metaclass=Shared):
         with suppress(AttributeError):
             delattr(loop, self._slot)
 
-    def _route(self, state: LoopState, key: Key) -> Route:
-        route = state.routes.get(key)
-        if route is None:
+    def _destination(self, state: LoopState, key: Key) -> Destination:
+        destination = state.destinations.get(key)
+        if destination is None:
             scheme, host, port = key
             try:
                 proxy = self.proxy.for_origin(scheme, host, port)
@@ -481,11 +477,11 @@ class Transport(metaclass=Shared):
                 mode = BY_ALPN
             else:
                 mode = PRIOR if self.cleartext_http2 and proxy is None else H1_ONLY
-            route = Route(
+            destination = Destination(
                 scheme, host, port, proxy, self.tls if scheme == "https" else None, mode
             )
-            state.routes[key] = route
-        return route
+            state.destinations[key] = destination
+        return destination
 
     # -- one request ----------------------------------------------------------
 
@@ -511,7 +507,7 @@ class Transport(metaclass=Shared):
                 "with the client, which percent-encodes the path and "
                 "IDNA-encodes the host."
             )
-        route = self._route(state, key)
+        destination = self._destination(state, key)
         request.headers.setdefault("accept-encoding", ACCEPT_ENCODING)
         span = request.span
         deadline = Deadline(
@@ -519,7 +515,9 @@ class Transport(metaclass=Shared):
         )
         state.watch(deadline)
         try:
-            return await self._exchange(state, key, route, request, deadline, span)
+            return await self._exchange(
+                state, key, destination, request, deadline, span
+            )
         except BaseException:
             state.unwatch(deadline)
             raise
@@ -558,7 +556,7 @@ class Transport(metaclass=Shared):
         self,
         state: LoopState,
         key: Key,
-        route: Route,
+        destination: Destination,
         request: Request,
         deadline: Deadline,
         span: Any,
@@ -568,14 +566,14 @@ class Transport(metaclass=Shared):
             request.method in _IDEMPOTENT or "idempotency-key" in request.headers
         )
         proxy_authorization = (
-            route.proxy.authorization
-            if route.absolute_form and route.proxy is not None
+            destination.proxy.authorization
+            if destination.absolute_form and destination.proxy is not None
             else None
         )
         attempt = 0
         while True:
             attempt += 1
-            protocol, reused = await state.acquire(key, route, deadline, span)
+            protocol, reused = await state.acquire(key, destination, deadline, span)
             if reused and span is not None:
                 span.event("client.connection_reused")
             if isinstance(protocol, H2Connection):
@@ -596,18 +594,18 @@ class Transport(metaclass=Shared):
                         continue  # the server did not process it: once more
                     raise ProtocolError(str(exc)) from None
             protocol.deadline = deadline
-            body: NetBody | None = None
+            body: H1NetBody | None = None
             try:
                 try:
                     stream = start_request(
                         protocol,
                         request,
                         proxy_authorization=proxy_authorization,
-                        absolute=route.absolute_form,
+                        absolute=destination.absolute_form,
                     )
                 except RuntimeError as exc:  # closed under us: nothing was sent
                     raise ProtocolError(str(exc)) from None
-                body = NetBody(protocol, state, deadline)
+                body = H1NetBody(protocol, state, deadline)
                 if stream is not None:
                     await send_chunks(
                         protocol,

@@ -7,7 +7,7 @@ request's `Deadline` (`connect_at` and the exchange deadline), so a stall at
 any step is cut by the loop's tick.
 
 The protocol object is made last, from what TLS negotiated by ALPN (`h2` or
-`http/1.1`), or from the route for cleartext. Until then the socket's bytes
+`http/1.1`), or from the destination for cleartext. Until then the socket's bytes
 are held by a small buffering protocol, so a server that speaks first (an
 HTTP/2 server sends its SETTINGS right after the handshake) loses nothing.
 """
@@ -41,14 +41,14 @@ _MAX_EARLY = 1024 * 1024
 # the next one starts (RFC 8305 recommends 250 ms).
 ATTEMPT_DELAY = 0.25
 
-# How a route speaks HTTP: by ALPN over TLS (h2 when the server picks it),
+# How a destination speaks HTTP: by ALPN over TLS (h2 when the server picks it),
 # HTTP/1.1 only, or HTTP/2 with prior knowledge (cleartext_http2).
-ALPN = "alpn"
+BY_ALPN = "alpn"
 H1_ONLY = "h1"
 PRIOR = "prior"
 
 
-class Route:
+class Destination:
     """Where a connection for one origin goes: directly, or through a proxy."""
 
     __slots__ = ("host", "mode", "port", "proxy", "scheme", "tls")
@@ -76,7 +76,7 @@ class Route:
 
     def __repr__(self) -> str:
         via = f" via {self.proxy.url}" if self.proxy is not None else ""
-        return f"<Route {self.scheme}://{self.host}:{self.port}{via}>"
+        return f"<Destination {self.scheme}://{self.host}:{self.port}{via}>"
 
 
 class _Dial(asyncio.Protocol):
@@ -260,13 +260,13 @@ async def _tcp(
 
 
 async def _tunnel(
-    transport: asyncio.Transport, dial: _Dial, route: Route, proxy: Proxy
+    transport: asyncio.Transport, dial: _Dial, destination: Destination, proxy: Proxy
 ) -> None:
     """`CONNECT host:port` through the proxy; returns once it answered 2xx."""
     authority = (
-        f"[{route.host}]:{route.port}"
-        if ":" in route.host
-        else f"{route.host}:{route.port}"
+        f"[{destination.host}]:{destination.port}"
+        if ":" in destination.host
+        else f"{destination.host}:{destination.port}"
     ).encode("ascii")
     head = b"CONNECT " + authority + b" HTTP/1.1\r\nhost: " + authority + b"\r\n"
     if proxy.authorization is not None:
@@ -303,7 +303,7 @@ async def _tunnel(
             else "Check that the proxy allows CONNECT to this host and port."
         )
         raise ConnectError(
-            f"The proxy {proxy.url} refused CONNECT to {route.host}:{route.port}: "
+            f"The proxy {proxy.url} refused CONNECT to {destination.host}:{destination.port}: "
             f"{status_line.decode('latin-1')!r}",
             help_text=help_text,
         )
@@ -313,44 +313,50 @@ async def _tunnel(
 async def _tls(
     loop: asyncio.AbstractEventLoop,
     transport: asyncio.Transport,
-    route: Route,
+    destination: Destination,
     span: Any,
 ) -> tuple[asyncio.Transport, _Dial, str | None]:
-    context = route.tls
+    context = destination.tls
     assert context is not None
     early = _Dial(loop)
     try:
         # One trailing dot (a fully qualified name) is not part of the name
         # in the certificate, nor of SNI; the Host header keeps the URL's.
-        name = route.host[:-1] if route.host.endswith(".") else route.host
+        name = (
+            destination.host[:-1]
+            if destination.host.endswith(".")
+            else destination.host
+        )
         tls = await loop.start_tls(transport, early, context, server_hostname=name)
     except ssl.SSLCertVerificationError as exc:
         raise ConnectError(
-            f"The TLS certificate of {route.host} is not valid: "
+            f"The TLS certificate of {destination.host} is not valid: "
             f"{exc.verify_message or exc.reason}",
-            context={"host": route.host},
+            context={"host": destination.host},
             help_text="For a server with a private CA, pass "
             "tls=ssl.create_default_context(cafile=...) to the Transport. "
             "Verification is never switched off by a flag.",
         ) from exc
     except (ssl.SSLError, OSError) as exc:
         raise ConnectError(
-            f"The TLS handshake with {route.host} failed: {exc}",
-            context={"host": route.host},
+            f"The TLS handshake with {destination.host} failed: {exc}",
+            context={"host": destination.host},
             help_text="Check that the server speaks TLS 1.2 or newer on this port.",
         ) from exc
     if tls is None:  # the peer closed during the handshake
         raise ConnectError(
-            f"The TLS handshake with {route.host} failed: the connection closed",
-            context={"host": route.host},
+            f"The TLS handshake with {destination.host} failed: the connection closed",
+            context={"host": destination.host},
         )
     early.transport = tls
     ssl_object = tls.get_extra_info("ssl_object")
     alpn = ssl_object.selected_alpn_protocol() if ssl_object is not None else None
-    if alpn not in (None, "http/1.1", "h2") or (alpn == "h2" and route.mode != ALPN):
+    if alpn not in (None, "http/1.1", "h2") or (
+        alpn == "h2" and destination.mode != BY_ALPN
+    ):
         tls.abort()
         raise ConnectError(
-            f"The server {route.host} chose {alpn!r} by ALPN, which this transport "
+            f"The server {destination.host} chose {alpn!r} by ALPN, which this transport "
             "does not speak" + (" (http2=False)" if alpn == "h2" else ""),
             help_text="The SSLContext passed as tls= offers protocols this "
             "transport does not use; offer only 'h2' and 'http/1.1' (and only "
@@ -369,25 +375,27 @@ async def _tls(
 
 async def dial[P: asyncio.BaseProtocol](
     loop: asyncio.AbstractEventLoop,
-    route: Route,
+    destination: Destination,
     make: Callable[[bool], P],
     span: Any,
 ) -> P:
-    """Open the connection for `route`; `make(http2)` builds the protocol for it.
+    """Open the connection for `destination`; `make(http2)` builds the protocol for it.
 
-    `http2` is True when ALPN picked `h2`, or the route speaks HTTP/2 with
+    `http2` is True when ALPN picked `h2`, or the destination speaks HTTP/2 with
     prior knowledge. The protocol gets `connection_made` and any bytes the
     server already sent. Raises `ConnectError`; anything opened is closed
     again on any failure, cancellation included.
     """
-    proxy = route.proxy
+    proxy = destination.proxy
     host, port = (
-        (proxy.host, proxy.port) if proxy is not None else (route.host, route.port)
+        (proxy.host, proxy.port)
+        if proxy is not None
+        else (destination.host, destination.port)
     )
     transport, socket_protocol = await _tcp(loop, host, port, span)
     try:
-        if proxy is not None and route.scheme == "https":
-            await _tunnel(transport, socket_protocol, route, proxy)
+        if proxy is not None and destination.scheme == "https":
+            await _tunnel(transport, socket_protocol, destination, proxy)
         if socket_protocol.lost:
             raise ConnectError(
                 f"{host}:{port} closed the connection before the request",
@@ -398,17 +406,17 @@ async def dial[P: asyncio.BaseProtocol](
                 f"{host}:{port} sent bytes before the request",
                 help_text="Check that the server speaks HTTP on this port.",
             )
-        if route.scheme == "https":
-            tls, early, alpn = await _tls(loop, transport, route, span)
+        if destination.scheme == "https":
+            tls, early, alpn = await _tls(loop, transport, destination, span)
             transport = tls
             http2 = alpn == "h2"
             if early.buffer and not http2:
                 raise ConnectError(
-                    f"{route.host}:{route.port} sent bytes before the request",
+                    f"{destination.host}:{destination.port} sent bytes before the request",
                     help_text="Check that the server speaks HTTP on this port.",
                 )
         else:
-            early, http2 = socket_protocol, route.mode == PRIOR
+            early, http2 = socket_protocol, destination.mode == PRIOR
         protocol = make(http2)
         transport.set_protocol(protocol)
         protocol.connection_made(transport)

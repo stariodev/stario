@@ -36,7 +36,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from typing import Any
 
-from stario.http.client.dial import H1_ONLY, PRIOR, Route, dial
+from stario.http.client.dial import H1_ONLY, PRIOR, Destination, dial
 from stario.http.client.errors import ClientError
 from stario_cython.client import (
     FIRED_CONNECT,
@@ -127,6 +127,7 @@ class LoopState:
         "connect_timeout",
         "connections",
         "deadlines",
+        "destinations",
         "dialing",
         "h2",
         "idle",
@@ -139,7 +140,6 @@ class LoopState:
         "open",
         "ping_after",
         "ping_timeout",
-        "routes",
         "waiters",
     )
 
@@ -169,7 +169,7 @@ class LoopState:
         self.dialing: dict[Key, asyncio.Future[None]] = {}
         self.open: dict[Key, int] = {}
         self.waiters: dict[Key, deque[asyncio.Future[None]]] = {}
-        self.routes: dict[Key, Route] = {}
+        self.destinations: dict[Key, Destination] = {}
         self.live: set[Connection] = set()
         self.deadlines: set[Deadline] = set()
         self.closed = False
@@ -182,7 +182,7 @@ class LoopState:
     # -- taking and giving back ---------------------------------------------
 
     async def acquire(
-        self, key: Key, route: Route, deadline: Deadline, span: Any
+        self, key: Key, destination: Destination, deadline: Deadline, span: Any
     ) -> tuple[Connection, bool]:
         """A connection for `key`, and whether it was used before.
 
@@ -190,7 +190,13 @@ class LoopState:
         connection with a free stream; else wait for one being opened (or
         for its first SETTINGS), else open one. Over every limit, wait.
         """
-        fixed = "h1" if route.mode == H1_ONLY else "h2" if route.mode == PRIOR else None
+        fixed = (
+            "h1"
+            if destination.mode == H1_ONLY
+            else "h2"
+            if destination.mode == PRIOR
+            else None
+        )
         while True:
             if self.closed:
                 raise ClientError(
@@ -198,7 +204,7 @@ class LoopState:
                     help_text="Keep the client open while requests run.",
                 )
             # Set on every turn: an origin with no connection left is forgotten.
-            self.routes[key] = route
+            self.destinations[key] = destination
             if fixed is not None:
                 self.kinds[key] = fixed
             kind = self.kinds.get(key)
@@ -246,7 +252,7 @@ class LoopState:
                 if kind != "h1":
                     dialed = self.dialing[key] = self.loop.create_future()
                 try:
-                    conn = await self._open(key, route, deadline, span)
+                    conn = await self._open(key, destination, deadline, span)
                 except BaseException:
                     if dialed is not None and self.dialing.get(key) is dialed:
                         del self.dialing[key]  # first, so the origin can be forgotten
@@ -287,14 +293,14 @@ class LoopState:
         return ClientProtocol(self.loop, max_header_bytes=self.max_header_bytes)
 
     async def _open(
-        self, key: Key, route: Route, deadline: Deadline, span: Any
+        self, key: Key, destination: Destination, deadline: Deadline, span: Any
     ) -> Connection:
         loop = self.loop
         if self.connect_timeout is not None:
             deadline.connect_at = loop.time() + self.connect_timeout
         try:
             conn: Connection = await waiting(
-                deadline, dial(loop, route, self._make, span), idle=False
+                deadline, dial(loop, destination, self._make, span), idle=False
             )
         finally:
             deadline.connect_at = 0.0
@@ -370,7 +376,7 @@ class LoopState:
                 # hosts would keep an entry for each of them for good.
                 self.waiters.pop(key, None)
                 self.kinds.pop(key, None)
-                self.routes.pop(key, None)
+                self.destinations.pop(key, None)
         self._wake_one(key)
 
     def release(self, protocol: ClientProtocol) -> None:

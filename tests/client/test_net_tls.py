@@ -14,7 +14,6 @@ import pytest
 
 from stario import App, Context, Route, Writer
 from stario.http.client import Client, ConnectError, Transport, tls_context
-from stario.http.client.transport import default_tls_context
 from tests.client.net import Certs, serve_app, settle
 
 pytestmark = pytest.mark.usefixtures("no_leaks")
@@ -129,7 +128,7 @@ def test_the_tls_context_helper() -> None:
 
 
 def test_the_default_context_checks_everything() -> None:
-    context = default_tls_context()
+    context = tls_context()
     assert context.minimum_version == ssl.TLSVersion.TLSv1_2
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname

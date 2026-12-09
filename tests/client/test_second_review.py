@@ -413,7 +413,7 @@ async def test_a_request_that_stops_waiting_leaves_no_waiter_behind() -> None:
     import asyncio
     from types import SimpleNamespace
 
-    from stario.http.client.dial import ALPN, Route
+    from stario.http.client.dial import BY_ALPN, Destination
     from stario.http.client.pool import LoopState
     from stario_cython.client import Deadline
 
@@ -427,7 +427,7 @@ async def test_a_request_that_stops_waiting_leaves_no_waiter_behind() -> None:
         forget=lambda _loop: None,
     )
     key = ("https", "example.com", 443)
-    route = Route("https", "example.com", 443, None, None, ALPN)
+    destination = Destination("https", "example.com", 443, None, None, BY_ALPN)
     # One connection that waits for its first SETTINGS, with a stream open.
     state.h2[key] = [  # type: ignore[assignment]
         SimpleNamespace(
@@ -437,10 +437,10 @@ async def test_a_request_that_stops_waiting_leaves_no_waiter_behind() -> None:
     state.open[key] = 1
     try:
         first = asyncio.ensure_future(
-            state.acquire(key, route, Deadline(0.0, 0.0, loop), None)
+            state.acquire(key, destination, Deadline(0.0, 0.0, loop), None)
         )
         second = asyncio.ensure_future(
-            state.acquire(key, route, Deadline(0.0, 0.0, loop), None)
+            state.acquire(key, destination, Deadline(0.0, 0.0, loop), None)
         )
         await asyncio.sleep(0)
         assert len(state.waiters[key]) == 2

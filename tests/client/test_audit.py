@@ -283,15 +283,19 @@ async def test_an_origin_with_no_connection_left_is_forgotten(no_leaks: None) ->
             with pytest.raises(ConnectError):
                 await client.get(f"{scheme}://127.0.0.1:{free_port()}/")
         state = transport._state()
-        assert (len(state.routes), len(state.kinds), len(state.open)) == (0, 0, 0)
+        assert (len(state.destinations), len(state.kinds), len(state.open)) == (0, 0, 0)
         assert not state.dialing
         assert not state.waiters
         async with serve_raw(_answer_ok) as raw, serve_raw(_answer_ok) as other:
             for port in (raw.port, other.port):
                 assert (await client.get(f"http://127.0.0.1:{port}/")).text == "ok"
-            assert (len(state.routes), len(state.kinds)) == (2, 2)
+            assert (len(state.destinations), len(state.kinds)) == (2, 2)
             await asyncio.sleep(3.0)  # past idle_connection_timeout
-            assert (len(state.routes), len(state.kinds), len(state.live)) == (0, 0, 0)
+            assert (len(state.destinations), len(state.kinds), len(state.live)) == (
+                0,
+                0,
+                0,
+            )
             assert not state.waiters
             assert not state.idle
             # A forgotten origin is simply dialed again.
