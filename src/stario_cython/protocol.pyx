@@ -398,6 +398,9 @@ cdef Py_ssize_t MAX_CHUNK_EXTENSIONS = 16 * 1024
 # 16 KiB. Overhead is every wire byte of the body that is not data: size
 # lines with their leading zeros and extensions, and the CRLF after data.
 cdef long long CHUNK_EXCESS_MAX = 16 * 1024
+# Where a chunked request paused llhttp (``h1_pause``).
+cdef int PAUSE_AT_BODY = 1
+cdef int PAUSE_AT_CHUNK = 2
 # Wait for the shutdown-notice PING ACK before the final GOAWAY (one RTT).
 cdef double H2_GOAWAY_GRACE = 1.0
 # HTTP/1 lingering close: read and drop input this long after the FIN.
@@ -575,7 +578,14 @@ cdef int _cb_header_value_complete(llhttp_t* parser) noexcept:
 cdef int _cb_headers_complete(llhttp_t* parser) noexcept:
     cdef CHttpProtocol proto = <CHttpProtocol>stario_parser_get_data(parser)
     proto._on_headers_complete()
-    return -1 if proto.rejected else 0
+    if proto.rejected:
+        return -1
+    if proto.h1_chunked:
+        # A chunked body: stop llhttp once, so ``_h1_exec`` reads where the
+        # body starts (framing counts from there). Other requests never pause.
+        proto.h1_pause = PAUSE_AT_BODY
+        return HPE_PAUSED
+    return 0
 
 
 cdef int _cb_body(llhttp_t* parser, const char* at, size_t length) noexcept:
@@ -602,7 +612,7 @@ cdef int _cb_chunk_header(llhttp_t* parser) noexcept:
     proto.h1_credit = 16 + 2 * <long long>stario_parser_content_length(parser)
     # Stop llhttp here: ``_h1_exec`` reads where the size line ended and
     # counts the framing before it (one extra execute per chunk).
-    proto.h1_chunk_paused = True
+    proto.h1_pause = PAUSE_AT_CHUNK
     return HPE_PAUSED
 
 
@@ -1168,7 +1178,8 @@ cdef class CHttpProtocol(HttpConnection):
     # or trailer span; the excess; the credit of the chunk whose size line
     # just ended (16 + 2 * size, taken at its first data).
     cdef bint h1_chunked
-    cdef bint h1_chunk_paused
+    # Why llhttp paused (PAUSE_AT_BODY, PAUSE_AT_CHUNK), 0 when it did not.
+    cdef int h1_pause
     cdef long long h1_mark
     cdef long long h1_excess
     cdef long long h1_credit
@@ -2278,9 +2289,9 @@ cdef class CHttpProtocol(HttpConnection):
     cdef void _on_header_field(self, const char* at, size_t length) noexcept:
         if self.rejected or self.reading_exchange is None:
             return
-        # The end of the head (or of a trailer): framing counts from here.
-        self.h1_mark = self._wire_at(at + length)
         if self.h1_in_trailers:
+            # Trailer bytes are counted against max_header_bytes, not as framing.
+            self.h1_mark = self._wire_at(at + length)
             self._trailer_bytes(length)
             return
         if self.h1_headers_too_large or self._header_too_large(length):
@@ -2291,8 +2302,8 @@ cdef class CHttpProtocol(HttpConnection):
     cdef void _on_header_value(self, const char* at, size_t length) noexcept:
         if self.rejected or self.reading_exchange is None:
             return
-        self.h1_mark = self._wire_at(at + length)
         if self.h1_in_trailers:
+            self.h1_mark = self._wire_at(at + length)
             self._trailer_bytes(length)
             return
         if self.h1_headers_too_large or self._header_too_large(length):
@@ -2328,12 +2339,12 @@ cdef class CHttpProtocol(HttpConnection):
             return
         exchange = self.reading_exchange
         self.h1_in_trailers = True
-        if stario_parser_flags(self.parser) & F_CHUNKED:
+
+        flags = stario_parser_flags(self.parser)
+        if flags & F_CHUNKED:
             self.h1_chunked = True
             self.h1_excess = 0
             self.h1_credit = 0
-
-        flags = stario_parser_flags(self.parser)
         content_length = stario_parser_content_length(self.parser)
         http_major = <int>llhttp_get_http_major(self.parser)
         http_minor = <int>llhttp_get_http_minor(self.parser)
@@ -4416,7 +4427,7 @@ cdef class CHttpProtocol(HttpConnection):
                 return
         self._h1_execute_ptr(ptr, n)
 
-    cdef int _h1_exec(self, const char* ptr, Py_ssize_t n) noexcept:
+    cdef inline int _h1_exec(self, const char* ptr, Py_ssize_t n) noexcept:
         """``llhttp_execute`` that keeps the wire position and resumes the
         pause at each chunk-size line, after counting its framing."""
         cdef int err
@@ -4424,15 +4435,16 @@ cdef class CHttpProtocol(HttpConnection):
         while True:
             self.h1_exec_ptr = ptr
             err = llhttp_execute(self.parser, ptr, <size_t>n)
-            if err != HPE_PAUSED or not self.h1_chunk_paused:
+            if err != HPE_PAUSED or self.h1_pause == 0:
                 self.h1_wire += n
                 return err
-            self.h1_chunk_paused = False
             stop = llhttp_get_error_pos(self.parser)
             self.h1_wire += <long long>(stop - ptr)
             n -= stop - ptr
             ptr = stop
-            self._chunk_overhead(self.h1_wire - self.h1_mark)
+            if self.h1_pause == PAUSE_AT_CHUNK:
+                self._chunk_overhead(self.h1_wire - self.h1_mark)
+            self.h1_pause = 0
             self.h1_mark = self.h1_wire
             if self.rejected:
                 return HPE_OK
