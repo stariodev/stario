@@ -757,3 +757,95 @@ async def test_default_headers_come_back_with_the_call_on_its_first_origin() -> 
     assert response.text == "done"
     assert at_b == [(None, None)]
     assert at_a == [("start", "KEY", "Bearer TOKEN"), ("end", "KEY", "Bearer TOKEN")]
+
+
+# -- TLS: a body that ends with the connection -------------------------------
+
+
+_CLOSE_DELIMITED = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n"
+
+
+async def _tls_case(certs, close: str, head: bytes, body: bytes, read: str):
+    """One response over TLS (HTTP/1.1), ended by `close`; what the client saw."""
+    import asyncio
+
+    from stario.http.client import Client, ProtocolError, Transport
+    from stario.http.client import tls_context as client_tls
+    from tests.client.net import read_request
+
+    async def handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await read_request(reader)
+        writer.write(head + body)
+        await writer.drain()
+        if close == "close_notify":
+            writer.close()  # TLS close_notify, then TCP
+        else:
+            writer.transport.abort()  # TCP only: what an attacker can do
+
+    server = await asyncio.start_server(
+        handle, "127.0.0.1", 0, ssl=certs.server_context(alpn=["http/1.1"])
+    )
+    port = server.sockets[0].getsockname()[1]
+    transport = Transport(tls=client_tls(cafile=certs.ca, http2=False))
+    got: list[bytes] = []
+    try:
+        async with Client(
+            base_url=f"https://127.0.0.1:{port}", transport=transport
+        ) as api:
+            if read == "whole":
+                return ("ok", (await api.get("/")).content)
+            async with api.stream("GET", "/") as response:
+                async for piece in response.iter_bytes():
+                    got.append(piece)
+            return ("ok", b"".join(got))
+    except ProtocolError as exc:
+        return ("error", str(exc), b"".join(got))
+    finally:
+        await transport.aclose()
+        server.close()
+        await server.wait_closed()
+
+
+def _run_on(loop: str, coro):
+    import asyncio
+
+    if loop == "uvloop":
+        import uvloop
+
+        return uvloop.run(coro)
+    return asyncio.run(coro)
+
+
+@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])
+def test_a_body_that_ends_with_close_notify_is_whole(certs, loop: str) -> None:
+    outcome = _run_on(
+        loop, _tls_case(certs, "close_notify", _CLOSE_DELIMITED, b"all of it", "whole")
+    )
+    assert outcome == ("ok", b"all of it")
+
+
+@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])
+def test_a_body_cut_by_a_bare_tcp_close_over_tls_fails(certs, loop: str) -> None:
+    outcome = _run_on(
+        loop, _tls_case(certs, "tcp", _CLOSE_DELIMITED, b"partial bo", "whole")
+    )
+    assert outcome[0] == "error"
+    assert "close_notify" in outcome[1]
+
+
+@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])
+def test_a_stream_keeps_what_it_read_before_a_bare_tcp_close(certs, loop: str) -> None:
+    outcome = _run_on(
+        loop, _tls_case(certs, "tcp", _CLOSE_DELIMITED, b"partial bo", "stream")
+    )
+    assert outcome[0] == "error"
+    assert outcome[2] == b"partial bo"  # the caller keeps the bytes it read
+
+
+@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])
+def test_a_body_with_a_length_does_not_need_close_notify(certs, loop: str) -> None:
+    head = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\n"
+    outcome = _run_on(loop, _tls_case(certs, "tcp", head, b"hello", "whole"))
+    assert outcome == ("ok", b"hello")

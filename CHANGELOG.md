@@ -95,10 +95,16 @@ so one that adds a credential must check `request.left_origin`; the
   path, a query, or an `@` after its host is refused, so a password with
   an unencoded `/`, `?` or `#` can never move the proxy to another host.
   Percent-encode those characters in the user and password.
-- **A response cut short is an error.** A connection that is lost (a
-  reset) in the middle of a body with no length fails the response; only
-  a clean close ends such a body. An interim (1xx) response has no body,
-  whatever length it declares.
+- **A response the client returns whole is never cut short.** A body
+  with a length or chunked framing fails when it ends early, and so does
+  every HTTP/2 body. A body with neither (it ends where the connection
+  ends) is complete only after a verified close: over TLS, the server's
+  `close_notify`; in cleartext, a clean TCP close. A reset, or a TLS
+  connection closed without `close_notify` (anyone on the path can close
+  TCP), fails it with `ProtocolError`. A server that closes TLS that way
+  still works through `client.stream()`: the bytes read before the error
+  stay with the caller. An interim (1xx) response has no body, whatever
+  length it declares.
 
 What the client does not do, so an app has to:
 
@@ -118,12 +124,6 @@ What the client does not do, so an app has to:
   `proxy-authorization` do not follow; any other (an `x-api-key`) does.
   Put a key in the client's default `headers` (never sent to another
   origin) or use `bearer`.
-- **A TLS stream cut without `close_notify` is not told apart from a
-  clean close.** asyncio's TLS layer reports the TCP end of such a stream
-  as a clean end, so a body with no length (no `Content-Length`, not
-  chunked) that is cut there reads as complete. A body with a length, a
-  chunked body and every HTTP/2 body are checked and fail. The standard
-  library's behaviour is kept; this is a known limit.
 - **A DNS lookup cannot be cancelled.** `connect_timeout` ends the wait,
   but the lookup's thread in asyncio's default executor runs until the
   system resolver gives up. Many requests to a name whose DNS does not

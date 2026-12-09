@@ -617,6 +617,13 @@ cdef inline bytes _take_piece(object chunks):
     return bytes(piece)
 
 
+cdef object _ssl_object(object transport):
+    """The transport's TLS object, or None (cleartext, or a transport that
+    has no ``get_extra_info``, such as a test's)."""
+    get = getattr(transport, "get_extra_info", None)
+    return get("ssl_object") if get is not None else None
+
+
 cdef void _abort(object transport):
     """Drop the connection now; a transport without ``abort`` is closed."""
     try:
@@ -800,6 +807,10 @@ cdef class ClientProtocol(Ticked):
     # Pool bookkeeping (the network transport; ``AppTransport`` leaves them).
     cdef bint _pooled
     cdef bint _no_reuse
+    # Over TLS, a body that ends with the connection is complete only after
+    # the server's close_notify.
+    cdef bint _tls
+    cdef bint _close_notify
     cdef Py_ssize_t _lead      # CR and LF bytes skipped before the status line
     cdef double _close_at
     cdef public double idle_close_after
@@ -833,6 +844,8 @@ cdef class ClientProtocol(Ticked):
         self._pairs = []
         self._pooled = False
         self._no_reuse = False
+        self._tls = False
+        self._close_notify = False
         self._close_at = 0.0
         self.idle_close_after = 0.0
         self.on_lost = None
@@ -910,6 +923,7 @@ cdef class ClientProtocol(Ticked):
 
     def connection_made(self, transport):
         self.transport = transport
+        self._tls = _ssl_object(transport) is not None
 
     def data_received(self, data):
         cdef bytes raw = bytes(data)
@@ -973,7 +987,33 @@ cdef class ClientProtocol(Ticked):
         return f"The extensions of a chunk-size line are longer than {MAX_CHUNK_LINE} bytes"
 
     def eof_received(self):
+        if self._tls:
+            self._close_notify = self._read_to_close_notify()
         self._end_of_input()
+        return False
+
+    cdef bint _read_to_close_notify(self):
+        """Over TLS, whether the end of input was the server's ``close_notify``.
+
+        The TLS layer reports a bare TCP close as the end of input too. The
+        TLS object tells them apart: after ``close_notify`` a read returns
+        ``b""``, after a bare close it raises (no more bytes, no close). On
+        uvloop a bare close never reaches ``eof_received``, only
+        ``connection_lost``, so ``_close_notify`` stays False there too.
+        Bytes the TLS object still holds go to the parser first.
+        """
+        cdef object tls = _ssl_object(self.transport)
+        cdef object chunk
+        if tls is None:
+            return False
+        while self._state != ST_FAILED:
+            try:
+                chunk = tls.read(65536)
+            except Exception:  # ssl.SSLWantReadError: closed without close_notify
+                return False
+            if not chunk:
+                return True
+            self.data_received(chunk)
         return False
 
     def connection_lost(self, exc):
@@ -1008,6 +1048,16 @@ cdef class ClientProtocol(Ticked):
     cdef void _end_of_input(self):
         cdef int err
         if self._state == ST_BODY:
+            if self._tls and not self._close_notify:
+                # Only a verified close ends a body that ends with the
+                # connection: anyone on the path can close TCP and cut it.
+                self.failure = (
+                    "The server closed its TLS connection without close_notify "
+                    "before the response body was framed to its end; the body "
+                    "may be cut short"
+                )
+                self._fail()
+                return
             # A close-delimited body ends here; any other framing cut short
             # is an error ("Invalid EOF state").
             err = llhttp_finish(self._parser)
