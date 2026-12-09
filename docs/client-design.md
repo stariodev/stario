@@ -553,8 +553,9 @@ markup and fixed it with `stario_immortalize`. For the client:
 Without rule 1, every outside call costs about 1.4 µs more with 8 loops than
 with one, and the cost grows with the number of loops.
 
-How stage 4 built the two rules (`vendor/stario_immortal.h`,
-`stario_cython.client`):
+How stage 4 built the two rules (`vendor/stario_immortal.h`; the
+helpers are process-wide and live in `stario_cython.exchange`, which the
+server loads too):
 
 - **When a client is shared.** `Client(..., shared=None)` and
   `Transport(..., shared=None)`. `None` means: in the task that runs the

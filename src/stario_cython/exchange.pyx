@@ -7,6 +7,10 @@ handler reads ``c.req``. Query and cookies stay lazy on that object.
 The ``.pxi`` includes are textual: ``headers.pxi`` (response ``Headers``),
 ``path.pxi`` (target scan, host), ``query.pxi``, ``cookies.pxi``, and
 ``router.pxi`` (compiled trie). Everything shares this module's imports.
+
+The end of the module holds the process-wide immortal helpers (``freeze``,
+``freeze_owned``, ``new_shared``, ``freeze_code``, the ``Shared``
+metaclass): the server already loads this module, the client too.
 """
 
 cimport cython
@@ -4149,3 +4153,194 @@ cdef RequestExchange acquire_exchange(
         body_timeout,
     )
     return exchange
+
+
+# -- objects that every event loop reads ---------------------------------------
+#
+# Process-wide policy, used by the client and open to any module on the
+# request path (docs/client-design.md, section 7, "Two rules that matter
+# more than the lookup"). On a free-threaded build every reference-count
+# write to an object that several threads use is an atomic add on one cache
+# line, so a request that touches a shared mortal object from N loops at
+# once pays N times for it. A `Client` built for several loops, its
+# `Transport`, the policy they hold, and the constants of the code on the
+# request path are therefore made immortal. The helpers below do it by
+# CPython's rules (vendor/stario_immortal.h): only an object that nothing
+# else references, a str by interning. With the GIL they do nothing. They
+# live here, not in stario_cython.client, so server code can use them
+# without loading the client.
+
+from abc import ABCMeta
+
+from cpython.tuple cimport PyTuple_GET_ITEM, PyTuple_GET_SIZE
+
+cdef extern from "stario_immortal.h":
+    int STARIO_FREE_THREADED
+    int stario_is_immortal(PyObject* op)
+    int stario_immortalize(PyObject* op)
+    int stario_immortalize_owned(PyObject* op)
+    object stario_shared_str(object s)
+
+cdef extern from "Python.h":
+    object PyFloat_FromDouble(double v)
+    object PyLong_FromLongLong(long long v)
+    long long PyLong_AsLongLongAndOverflow(object v, int* overflow) except? -1
+
+# A free-threaded build (the GIL may still be on at run time; immortal
+# objects are then harmless).
+FREE_THREADED = bool(STARIO_FREE_THREADED)
+
+
+cdef object _freeze(object obj):
+    cdef object copy
+    cdef int overflow = 0
+    cdef long long n
+    if stario_is_immortal(<PyObject*>obj):
+        return obj
+    if stario_immortalize(<PyObject*>obj):  # a temporary nothing else holds
+        return obj
+    kind = type(obj)
+    if kind is str:
+        return stario_shared_str(obj)
+    if kind is bytes:
+        copy = PyBytes_FromStringAndSize(PyBytes_AS_STRING(obj), PyBytes_GET_SIZE(obj))
+    elif kind is float:
+        copy = PyFloat_FromDouble(obj)
+    elif kind is int:
+        n = PyLong_AsLongLongAndOverflow(obj, &overflow)
+        if overflow:
+            return obj
+        copy = PyLong_FromLongLong(n)
+    elif kind is tuple:
+        copy = tuple([_freeze(item) for item in obj])
+    elif kind is frozenset:
+        copy = frozenset([_freeze(item) for item in obj])
+    else:
+        return obj
+    stario_immortalize(<PyObject*>copy)
+    return copy
+
+
+def freeze(obj):
+    """``obj`` as an object every thread may read without writing its refcount.
+
+    On a free-threaded build: a temporary that nothing else references is
+    made immortal in place; for a str, bytes, float, int, tuple or frozenset
+    that others hold, an equal immortal copy is returned (a str is
+    interned); any other object comes back as it is. With the GIL, ``obj``
+    itself. Only for objects that live as long as the process: an immortal
+    object is never freed.
+    """
+    if not STARIO_FREE_THREADED or obj is None:
+        return obj
+    return _freeze(obj)
+
+
+def freeze_owned(obj):
+    """``obj`` made immortal in place (free-threaded builds), when this
+    thread made every reference to it: a function a shared client composed
+    at construction (its middleware chain). It is then never freed."""
+    if STARIO_FREE_THREADED and obj is not None:
+        stario_immortalize_owned(<PyObject*>obj)
+    return obj
+
+
+def new_shared(cls, *args, **kwargs):
+    """``cls(*args, **kwargs)``, made immortal on a free-threaded build.
+
+    For an object that lives as long as the process and that every loop
+    reads (the cookie jar a shared client makes). With the GIL, a plain call.
+    """
+    obj = cls(*args, **kwargs)
+    if STARIO_FREE_THREADED:
+        stario_immortalize(<PyObject*>obj)
+    return obj
+
+
+cdef Py_ssize_t _freeze_consts(object code) except -1:
+    cdef object consts = code.co_consts
+    cdef Py_ssize_t i, n = PyTuple_GET_SIZE(consts), count = 0
+    cdef PyObject* item
+    for i in range(n):
+        item = PyTuple_GET_ITEM(consts, i)
+        if type(<object>item) is type(code):
+            count += _freeze_consts(<object>item)
+        elif (
+            not stario_is_immortal(item)
+            and type(<object>item) is not str
+            and stario_immortalize_owned(item)
+        ):
+            count += 1
+    return count
+
+
+def freeze_code(dict namespace):
+    """Make the constants of a module's code immortal (free-threaded builds).
+
+    Called at the end of a module on the request path, with ``globals()``.
+    A constant that is not a str (a float, a tuple, a frozenset, the
+    keyword names of a call, a slice) is written by every thread that runs
+    the code: the interpreter takes a reference to it on each use. Each one
+    that only its code object references is made immortal. Covers the
+    module's functions, its classes' methods and properties, and every code
+    object nested in them. Returns how many constants changed (0 with the GIL).
+    """
+    if not STARIO_FREE_THREADED:
+        return 0
+    module = namespace.get("__name__")
+    cdef Py_ssize_t count = 0
+    seen = set()
+    todo = list(namespace.values())
+    while todo:
+        value = todo.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, (staticmethod, classmethod)):
+            todo.append(value.__func__)
+        elif isinstance(value, property):
+            todo.extend((value.fget, value.fset, value.fdel))
+        elif getattr(value, "__module__", None) != module:
+            continue
+        elif type(value).__name__ == "function":
+            count += _freeze_consts(value.__code__)
+        elif isinstance(value, type):
+            todo.extend(vars(value).values())
+    return count
+
+
+class Shared(ABCMeta):
+    """Metaclass of objects that every event loop of a process may share.
+
+    An instance whose ``_shared`` attribute is true after construction is
+    made immortal while the constructor still holds its only reference, on
+    a free-threaded build (``Client``, ``Transport``). It is then never
+    freed: only objects opened for the whole process, as in bootstrap, set
+    ``_shared``. A class with ``_open = False`` gets ``_open = True`` once
+    the whole construction is done (a subclass's ``__init__`` included):
+    from then on it refuses changes. Derived from ``ABCMeta``, so a client
+    can also be an abstract base class.
+    """
+
+    def __init__(cls, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # `inspect.signature(Client)` would read this metaclass's
+        # ``__call__(*args, **kwargs)``: give it the constructor's own.
+        from inspect import Signature, signature
+
+        try:
+            init = signature(cls.__init__)
+        except (TypeError, ValueError):
+            return
+        cls.__signature__ = init.replace(
+            parameters=list(init.parameters.values())[1:],
+            return_annotation=Signature.empty,
+        )
+
+    def __call__(cls, *args, **kwargs):
+        obj = type.__call__(cls, *args, **kwargs)
+        if getattr(cls, "_open", None) is False:
+            object.__setattr__(obj, "_open", True)
+        if STARIO_FREE_THREADED and getattr(obj, "_shared", False):
+            stario_immortalize(<PyObject*>obj)
+        return obj

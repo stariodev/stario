@@ -386,6 +386,7 @@ extensions = [
     Extension(
         "stario_cython.markup",
         sources=["src/stario_cython/markup.pyx"],
+        include_dirs=["vendor"],
     ),
     Extension(
         "stario_cython.protocol",

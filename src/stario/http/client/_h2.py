@@ -19,7 +19,8 @@ from stario.http.client._errors import ProtocolError, foreign_loop_error
 from stario.http.client._h1 import Within, wire_target, within
 from stario.http.client._models import Request
 from stario.http.headers import Headers
-from stario_cython.client import H2Connection, H2Stream, freeze, freeze_code
+from stario_cython.client import H2Connection, H2Stream
+from stario_cython.exchange import freeze, freeze_code
 
 # Methods whose empty body is still announced with `content-length: 0`.
 _BODY_METHODS = freeze(frozenset({"POST", "PUT", "PATCH", "QUERY"}))

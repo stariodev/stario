@@ -45,8 +45,8 @@ from stario_cython.client import (
     Deadline,
     H2Connection,
     H2Stream,
-    freeze_code,
 )
+from stario_cython.exchange import freeze_code
 from stario_cython.protocol import Connections, loop_connections
 
 type Key = tuple[str, str, int]

@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 
 from stario.http.headers import Headers
 from stario.json import dumps_bytes as json_dumps_bytes
-from stario_cython.client import freeze_code
+from stario_cython.exchange import freeze_code
 
 type QueryScalar = str | int | float | bool
 type QueryValue = QueryScalar | Sequence[QueryScalar]

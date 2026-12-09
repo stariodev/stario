@@ -1,8 +1,8 @@
-/* Immortal objects for free-threaded builds (used by stario_cython.client).
+/* Immortal objects for free-threaded builds, the one copy of the rules:
+   stario_cython.exchange (freeze, freeze_code, Shared, ...), markup (Tags,
+   caches) and client (its module functions) include this header.
 
-   The same rules as stario_immortalize in src/stario_cython/markup.pyx,
-   which keeps its own copy: an object that every thread reads becomes
-   immortal, so Py_INCREF and Py_DECREF on it from any thread only read its
+   An object that every thread reads becomes immortal, so Py_INCREF and Py_DECREF on it from any thread only read its
    refcount instead of writing one cache line that every core then fights
    over (docs/free-threading.md, "Shared markup objects are immortal").
 
@@ -29,7 +29,7 @@
 #define STARIO_FREE_THREADED 0
 #endif
 
-static int stario_is_immortal(PyObject* op) {
+static inline int stario_is_immortal(PyObject* op) {
 #if !defined(Py_GIL_DISABLED)
     (void)op;
     return 0;
@@ -39,7 +39,7 @@ static int stario_is_immortal(PyObject* op) {
 }
 
 /* 1 when `op` is immortal afterwards; 0 when it was left as it is. */
-static int stario_immortalize(PyObject* op) {
+static inline int stario_immortalize(PyObject* op) {
 #if !defined(Py_GIL_DISABLED)
     (void)op;
     return 0;
@@ -83,7 +83,7 @@ static int stario_immortalize(PyObject* op) {
    that imports the module, before any other thread can run its code. Only
    the owner writes the local refcount, so no write races; an immortal
    object is never freed, so no thread can lose it either. */
-static int stario_immortalize_owned(PyObject* op) {
+static inline int stario_immortalize_owned(PyObject* op) {
 #if !defined(Py_GIL_DISABLED) || PY_VERSION_HEX < 0x030E0000
     (void)op;
     return 0;
@@ -121,7 +121,7 @@ static int stario_immortalize_owned(PyObject* op) {
    there. The caller's own object is never interned in place: another
    thread may hold it. The object itself when it is immortal already, and
    with the GIL. */
-static PyObject* stario_shared_str(PyObject* s) {
+static inline PyObject* stario_shared_str(PyObject* s) {
 #ifdef Py_GIL_DISABLED
     PyObject* copy;
     if (_Py_IsImmortal(s)) {

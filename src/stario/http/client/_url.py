@@ -6,8 +6,8 @@ from collections.abc import Sequence
 from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 
 from stario.http.client._encode import QueryParamInput, expand_pairs
-from stario_cython.client import freeze, freeze_code
 from stario_cython.client import plain_url as _plain_url
+from stario_cython.exchange import freeze, freeze_code
 
 # Path characters kept as they are; anything else is percent-encoded.
 _PATH_SAFE = "/%!$&'()*+,;=:@~"

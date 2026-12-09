@@ -50,7 +50,8 @@ from stario.http.headers import Headers
 from stario.http.server import Server, reuseport_supported
 from stario.http.sharing import bootstrap_loops, mark_bootstrap, unmark_bootstrap
 from stario.telemetry.json import JsonTracer
-from stario_cython.client import FREE_THREADED, plain_url, split_plain
+from stario_cython.client import plain_url, split_plain
+from stario_cython.exchange import FREE_THREADED
 from tests.client.net import free_port, serve_app
 
 # -- fixed policy -------------------------------------------------------------

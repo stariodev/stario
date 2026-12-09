@@ -377,7 +377,8 @@ Render also takes no references on the tree it walks: an element never
 changes once built, and the caller holds the root.
 
 The rules follow CPython's own (`PyUnstable_SetImmortal`, 3.15+, which
-`stario_immortalize` calls there):
+`stario_immortalize` calls there). `vendor/stario_immortal.h` holds the one
+copy that markup, the exchange module and the client include:
 
 - Only a uniquely referenced object is made immortal, so no other thread
   can be changing its refcount at that moment. `Tag._setup` is a C call
@@ -509,8 +510,8 @@ code here:
   `[1:]`, and the keyword names of every call `f(a=1)` are written on each
   use, from every thread. Measured from 4 threads: a keyword call 74 ns ->
   390 ns, `x in ("a", "b")` 71 -> 432 ns, `x[1:]` 72 -> 418 ns; `x == "a"`
-  stays at 62. `stario_cython.client.freeze_code(globals())` at the end of
-  a module makes them immortal.
+  stays at 62. `stario_cython.exchange.freeze_code(globals())` at the end
+  of a module makes them immortal.
 - **A module attribute, a generic function, or a Cython `def` function.**
   `asyncio.current_task()` through the module name: 76 -> 850 ns; the same
   function imported by name: 62 -> 90. A PEP 695 generic function (`def

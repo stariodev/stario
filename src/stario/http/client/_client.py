@@ -44,7 +44,7 @@ from stario.http.client._url import (
 )
 from stario.http.headers import Headers
 from stario.http.sharing import bootstrap_loops
-from stario_cython.client import (
+from stario_cython.exchange import (
     FREE_THREADED,
     Shared,
     freeze,

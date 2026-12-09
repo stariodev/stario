@@ -51,12 +51,10 @@ from stario_cython.client import (
     Deadline,
     H2Connection,
     H2Stream,
-    Shared,
     check_request,
-    freeze,
-    freeze_code,
     split_plain,
 )
+from stario_cython.exchange import Shared, freeze, freeze_code
 
 type Send = Callable[[Request], Awaitable[Response]]
 type ClientMiddleware = Callable[[Send], Send]

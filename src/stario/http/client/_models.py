@@ -23,10 +23,9 @@ from stario_cython.client import (
     DEFAULT_MAX_EVENT_BYTES,
     EventReader,
     EventTooLarge,
-    freeze,
-    freeze_code,
 )
 from stario_cython.codecs import BrotliDecoder, ZstdDecoder
+from stario_cython.exchange import freeze, freeze_code
 
 # Decoding that needs no input yields to the loop after this many bytes.
 YIELD_EVERY = freeze(1024 * 1024)

@@ -17,7 +17,8 @@ from stario.http.client._errors import ProtocolError, foreign_loop_error
 from stario.http.client._models import Request
 from stario.http.client._url import shown_url
 from stario.http.headers import Headers
-from stario_cython.client import ClientProtocol, freeze, freeze_code, split_plain
+from stario_cython.client import ClientProtocol, split_plain
+from stario_cython.exchange import freeze, freeze_code
 
 # Methods whose empty body is still announced with `Content-Length: 0`.
 _BODY_METHODS = freeze(frozenset({"POST", "PUT", "PATCH", "QUERY"}))

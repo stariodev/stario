@@ -64,6 +64,12 @@ cdef extern from "Python.h":
 cdef extern from *:
     """
     #include <Python.h>
+    /* stario_immortalize, stario_shared_str: the shared rules for objects
+       every thread reads (docs/free-threading.md, "Shared markup objects
+       are immortal"). Every element holds a reference to its Tag, so
+       without them each thread building `h.Td(...)` writes the shared
+       `h.Td` twice per element. */
+    #include "stario_immortal.h"
 
     /* Take a ready type's constructor away from Python code: the effect of
        Py_TPFLAGS_DISALLOW_INSTANTIATION, which only PyType_Ready reads.
@@ -231,82 +237,6 @@ cdef extern from *:
     /* type(o) as a borrowed pointer: Cython's type(o) takes a reference,
        a refcount write on the type for every argument or node. */
     #define stario_type(o) ((PyObject*)Py_TYPE(o))
-
-    /* Free-threaded builds: make an object immortal, so that Py_INCREF and
-       Py_DECREF on it from any thread only read its refcount instead of
-       writing one cache line that every core then fights over. Every
-       element holds a reference to its Tag, so without this each thread
-       building `h.Td(...)` writes the shared `h.Td` twice per element.
-
-       CPython's rules, as PyUnstable_SetImmortal (3.15+) applies them:
-       only a uniquely referenced object (no other thread can be changing
-       its refcount), never a str (strings become immortal by interning;
-       see stario_shared_str), and a GC object is untracked first (a
-       tracked one turns mortal again when its thread exits and a
-       collection merges its refcount). Before 3.15, Py_SET_REFCNT past
-       UINT32_MAX from the owning thread sets the immortal refcount; a
-       32-bit Py_ssize_t cannot hold that value, so there it does nothing.
-       Returns 1 when the object is immortal afterwards. A no-op with the
-       GIL. An immortal object is never freed: only objects that live as
-       long as the process anyway go through here (a Tag and its empty
-       element, the caches and their entries, which are never removed). */
-    static int stario_immortalize(PyObject* op) {
-    #if !defined(Py_GIL_DISABLED)
-        (void)op;
-        return 0;
-    #else
-        if (PyUnicode_Check(op)) {
-            return 0;
-        }
-    #if PY_VERSION_HEX >= 0x030F0000
-        return PyUnstable_SetImmortal(op);
-    #else
-        if (PY_SSIZE_T_MAX <= _Py_IMMORTAL_REFCNT_LOCAL) {
-            return 0;
-        }
-        if (_Py_IsImmortal(op)) {
-            return 1;
-        }
-    #if PY_VERSION_HEX >= 0x030E0000
-        if (!PyUnstable_Object_IsUniquelyReferenced(op)) {
-            return 0;
-        }
-    #else
-        if (!_Py_IsOwnedByCurrentThread(op) || Py_REFCNT(op) != 1) {
-            return 0;
-        }
-    #endif
-        if (PyObject_IS_GC(op) && PyObject_GC_IsTracked(op)) {
-            PyObject_GC_UnTrack(op);
-        }
-        Py_SET_REFCNT(op, (Py_ssize_t)_Py_IMMORTAL_REFCNT_LOCAL + 1);
-        return 1;
-    #endif
-    #endif
-    }
-
-    /* A str that every thread reads (new reference; exact str only).
-       Free-threaded builds: the interned copy, and interned strings are
-       immortal there. The caller's own object is never interned in place:
-       another thread may hold it, so a private copy is interned instead
-       (or the canonical string, when an equal one is interned already).
-       The object itself when it is immortal already, and with the GIL. */
-    static PyObject* stario_shared_str(PyObject* s) {
-    #ifdef Py_GIL_DISABLED
-        PyObject* copy;
-        if (_Py_IsImmortal(s)) {
-            return Py_NewRef(s);
-        }
-        copy = PyUnicode_FromKindAndData(
-            PyUnicode_KIND(s), PyUnicode_DATA(s), PyUnicode_GET_LENGTH(s));
-        if (copy != NULL) {
-            PyUnicode_InternInPlace(&copy);
-        }
-        return copy;
-    #else
-        return Py_NewRef(s);
-    #endif
-    }
 
     /* A cache key tuple (new reference): on free-threaded builds an
        immortal private copy, because the dict increfs a stored key while
