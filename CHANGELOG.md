@@ -78,9 +78,11 @@ full rules are at https://stario.dev/reference/client.
 - TLS is verified by default, and no flag turns it off. A context that
   does not check certificates or host names is used as given, with a
   warning; `tls_context(cafile=...)` is the way for a private CA.
-- The response parser refuses the request-smuggling shapes.
-- The client refuses a URL with a user name, a CR or LF in a header, a
-  `Host` header for another host, and an odd host name.
+- The response parser refuses the request-smuggling shapes, among them
+  any second `Content-Length` field (even an equal one) and a list value.
+- The client refuses a URL with a user name, a CR or LF in a header, an
+  odd host name, and a `Host`, `Content-Length` or `Transfer-Encoding`
+  header from the caller: the client writes those three itself.
 - Cookies follow RFC 6265, and the jar has size limits.
 - Bytes nobody asked for close the connection.
 - Error messages show a URL without its query string and credentials.
