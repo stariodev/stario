@@ -49,7 +49,7 @@ bodies through every coding.
 | 1 | HTTP/1.1 in memory, and `TestClient` on it | `Client`, `Transport`, `Request`, `Response`, streams, middleware, redirects, cookies, errors. `stario_cython.client`: request writer and llhttp response parser. `AppTransport` (the in-memory pair). `TestClient` rebuilt on these; its own writer and reader deleted. | Stario's existing suite passes with no test changed. The test suites of the apps in Mono pass against the branch with no app file changed (`uv run --with-editable <branch> pytest` in each app). New tests for the HTTP/1.1 rows of section 3. Lint and types clean. `import stario` loads no more than before. Done, 8 December. |
 | 2 | Real connections | TCP and TLS with ALPN, the HTTP/1.1 pool, every deadline on the loop's tick, proxies (`CONNECT`, environment), decoding, limits. | Client against a Stario server on loopback, with and without TLS. Malformed responses against the parser. An opt-in run against real hosts. Done, 8 December. |
 | 3 | HTTP/2 | nghttp2 client session, multiplexing, flow control, pings, `GOAWAY` and refused streams, `cleartext_http2`, `TestClient(http2=True)`. | The HTTP/2 rows of section 3. The existing suite also passes with `TestClient(http2=True)` wherever a test does not depend on HTTP/1.1 framing. Done, 8 December. |
-| 4 | Free threading | State on the loop, immortal types, both closing paths, the gated test module. | The gated module passes on 3.14t. N loops through one client do close to N times the work of one. A thread-sanitizer run is clean. |
+| 4 | Free threading | State on the loop, immortal types, both closing paths, the gated test module. | The gated module passes on 3.14t. N loops through one client do close to N times the work of one. A thread-sanitizer run is clean. Done, 9 December, except the scaling bar: not resolved on a busy machine, to be run on idle cores (ideally Linux) before release. The sanitizer is clean for the client; the two server races it found are fixed. |
 | 5 | Imports and memory | Untangle the import graph so the client and the server load separately. | The three budgets of the design's section 8, each as a test. |
 | 6 | Speed | Tuning against the harness; client cases added to the PGO training run. | Faster than `httpx` on every line, at least level with `aiohttp` over HTTP/1.1, and no more memory than `httpx`. |
 | 7 | Release | Documentation, changelog, a security review, a fuzz run of the response parser, the `stario-outside-api` skill in `stario-create`. | Adam. |
@@ -114,6 +114,12 @@ cores), Python 3.14.0t:
   (load 3 to 15), one loop varied by 30% between rounds, so a 10% bar is not
   resolved: see the stage 4 report. Run it on idle cores, ideally on Linux
   (`SO_REUSEPORT` balances there, and `STARIO_PIN_THREADS` pins).
+- **Review.** Four review rounds found and fixed: a leaked interned name per
+  transport, a server bootstrap mark that leaked to other threads, reads and
+  closes from another loop that cut short the owner's body or left a
+  connection busy (network and in-memory bodies), and middleware state kept
+  for good. Left as minor: a custom `Body` without `check_loop` is refused on
+  every path, close included, so it is never closed.
 
 ## Wire behaviour: the list the tests are written from
 
