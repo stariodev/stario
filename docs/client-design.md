@@ -346,10 +346,19 @@ What moves and what goes:
 
 `TestClient` keeps what a 5.9 test observes, through a private subclass of
 the client: every cookie goes with every request and is stored by name (the
-`cookies` attribute is a plain dict), 301, 302 and 303 turn any method into
-a GET, a call may pass an absolute URL, and a `host` header is sent as given.
-The stricter rules of section 3 are for `Client`. The module paths under
-`stario.testing` that 5.9 had still import.
+`cookies` attribute is a plain dict, read on every request, so a test may
+replace it), 301, 302 and 303 turn any method into a GET, a call may pass an
+absolute URL, the query is written as 5.9 wrote it, and a `host` header is
+sent as given. `raise_for_status()` and too many redirects keep the 5.9
+messages, and `Set-Cookie` is read with `http.cookies` as in 5.9. The
+stricter rules of section 3 are for `Client`. The module paths under
+`stario.testing` that 5.9 had still import; `wire` and `request` warn (see
+section 11).
+
+`TestStreamResponse.iter_events()` keeps the 5.9 rules through 5.x and
+warns where 6.0 differs; `rules="whatwg"` reads by section 3's rules now.
+The WHATWG reader runs beside the 5.9 one as the source of truth, and the
+two outputs are compared event by event (section 11).
 
 Everything a test can see that a real client cannot (the handler task, the
 request span id, `disconnect`, `exchanges`, the test tracer) stays in
@@ -865,7 +874,8 @@ space continued the last data line (and joining those lines was
 quadratic), all spaces after the colon were dropped, field names were
 stripped, events with no data were yielded as `{}` or `{"event": ...}`,
 and `id` was not carried over. Stario 5.9's `TestClient` shipped those
-rules in `TestStreamResponse.iter_events` (`TestClient.stream`).
+rules in `TestStreamResponse.iter_events` (`TestClient.stream`), so 5.10
+keeps them there, deprecated, in linear time (section 11).
 
 ## 10. Left out, and what sits on top
 
@@ -901,5 +911,70 @@ Made by Adam, 8 December 2026:
   server.
 - The client and the `TestClient` change ship in the next 5.x minor.
 - The aim is a small, thin library that is secure and fast by default.
+
+Made for 5.10.0 on Adam's behalf, 9 December 2026, for long-term security
+and maintenance. The minor rule holds: an app upgrades without edits. A
+change an app could depend on keeps its 5.9 meaning in 5.x and warns at the
+caller's line with the 6.0 spelling; it goes only in 6.0. The client is
+new, so it has nothing to keep.
+
+1. **`stario.testing.wire` and `stario.testing.request` are deprecated.**
+   `TestClient` does not use them. Importing either, or reading any name
+   from it, warns with the replacement (`TestClient`, `Client` with
+   `AppTransport`, `Client.build_request`, `merge_headers`), and both go
+   in 6.0. Their code moved to `_wire` and `_request`; the public modules
+   are shims. No app in Mono imports them. `TestClient` used the normal
+   way does not warn.
+2. **The caller rules are final, with no compatibility path.** A client
+   with `base_url` takes paths only: a scheme, `//`, a backslash or a dot
+   segment raises. Default headers and credentials do not follow a
+   redirect to another origin. An `https` to `http` redirect is not
+   followed.
+3. **The server keeps cancelling a handler on an HTTP/2 `RST_STREAM`.** It
+   is the rapid-reset protection, and it stays as it is.
+4. **`iter_events`.** The client's `Response.iter_events` follows WHATWG
+   exactly, with `max_event_bytes`. `TestStreamResponse.iter_events`
+   shipped in 5.9 with the old rules, so in 5.x it keeps the 5.9 output.
+   The WHATWG reader runs on the same bytes as the source of truth, and a
+   linear rewrite of the 5.9 reader (`stario.testing._events59`) builds
+   the 5.9 output. Each 5.9 event is matched with the next WHATWG event,
+   keys and their order included; at the first mismatch, or WHATWG
+   events left at the end, the stream warns once and the comparison
+   stops. `iter_events(rules="whatwg")` reads by the 6.0 rules now, with
+   no warning. An event over `max_event_bytes` warns there (6.0 raises
+   `ProtocolError`). An unfinished event over 64 MiB raises even under
+   the 5.9 rules: 5.9 had no bound, and a bound is a security fix. The 5.9
+   split took the first `\r\n\r\n` anywhere in the buffer before any
+   `\n\n`; the rewrite takes whichever comes first, which differs only
+   for a stream that mixes the two line endings.
+5. **Other behaviour a 5.9 app could see was checked against 5.9.0** (the
+   same scenarios run on the PyPI wheel and on this branch, outputs
+   diffed). Kept: assigning `client.cookies`, the query form, the
+   `raise_for_status()` message, the too-many-redirects message, the 5.9
+   reading of `Set-Cookie` in `TestClient`, and the submodules as
+   attributes of `stario.testing`. Not kept, because 5.9 ended in an
+   error there: a compressed stream is decoded, an unknown charset reads
+   as UTF-8, and an empty `Location` is not followed. The errors are
+   `RuntimeError` subclasses now (`StatusError`, `ClientError`), so an
+   `except RuntimeError` still catches them. The lazy imports and
+   `stario.json` reading the GIL state change nothing an app sees.
+6. **No TLS layer of the client's own.** asyncio's TLS stays. An open
+   HTTP/1.1 stream over TLS costs 127 KB against 58 KB for `httpx`
+   (section 9), and that gap is accepted: a TLS layer of our own on
+   `ssl.SSLObject` adds security surface that CPython maintains for us
+   today. Revisit it only if a real app needs many parallel HTTP/1.1 TLS
+   streams.
+7. **`Content-Encoding: deflate` accepts raw deflate too.** RFC 9110 says
+   zlib, but some servers send raw deflate, and browsers and `httpx`
+   accept both. The first two bytes decide: a valid zlib header (method
+   8, a window of at most 32 KiB, a multiple of 31) is zlib, anything else
+   raw deflate. Nothing is decoded before those two bytes, so the outcome
+   does not depend on how the body was split, and the decompression
+   limits are the same for both.
+8. **No guard against private addresses in 5.10.** An app that fetches
+   URLs its users give must check the host itself. A guard (refusing
+   loopback, private, link-local and metadata addresses after DNS, on
+   every redirect hop) is a candidate for a later minor, as an opt-in
+   `Transport` option. The jar has no public-suffix list either.
 
 The order of work and the proof are in `docs/client-plan.md`.

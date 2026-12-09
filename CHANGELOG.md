@@ -4,23 +4,16 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## 5.10.0 - unreleased
 
 Stario is now an HTTP client too. `stario.Client` calls outside APIs over
 HTTP/1.1 and HTTP/2, with no new dependency, and `TestClient` runs on it.
-`import stario` is lighter: every name loads on first use. A 5.9 app test
-keeps passing, except where it reads `iter_events` in the ways listed
-under Changed. The design is `docs/client-design.md`; the order of work
-and the proof are `docs/client-plan.md`.
-
-**Pending Adam's decision.** Three items below are marked *(pending)*.
-Edit or drop each one before the release:
-
-- the deprecation of `stario.testing.wire` and `stario.testing.request`;
-- the caller rules for `base_url` paths and for default headers on a
-  redirect;
-- the server cancelling a handler when the client resets its HTTP/2
-  stream (`RST_STREAM`).
+`import stario` is lighter: every name loads on first use. A 5.9 app and
+its tests upgrade with no edit. Where `TestClient` will behave differently
+in 6.0, 5.10 keeps the 5.9 behaviour and warns at your line with the 6.0
+spelling (see Deprecated). The client is new, so its rules hold from the
+start. The design is `docs/client-design.md`; the order of work and the
+proof are `docs/client-plan.md`.
 
 ### Security
 
@@ -34,8 +27,7 @@ function or a middleware says.
   `ResponseTooLarge`. A stream is decoded piece by piece, never far ahead
   of its reader. Concatenated gzip members are all decoded; any other byte
   after the end of a coding fails with `ProtocolError`.
-- **A `base_url` keeps every request on its origin** *(pending: the
-  caller rules)*. With a `base_url`, the argument of a call is a path and
+- **A `base_url` keeps every request on its origin.** With a `base_url`, the argument of a call is a path and
   an optional query under it, joined as text. A scheme, a leading `//`, a
   backslash, or a `.` or `..` segment (also as `%2e`) raises `ValueError`
   before anything is sent. So a value that an app puts into a path cannot
@@ -43,7 +35,7 @@ function or a middleware says.
   or another client for another host. A `base_url` with a query or a
   fragment is refused.
 - **Credentials and default headers stay with their origin on a
-  redirect** *(pending: the caller rules)*. When a redirect goes to
+  redirect.** When a redirect goes to
   another scheme, host or port, the client's default headers and params
   are not sent. Of the headers passed on that call, `Authorization`,
   `Cookie` and `Proxy-Authorization` are dropped, and so are the call's
@@ -64,8 +56,39 @@ function or a middleware says.
   `max_header_bytes` (64 KiB). Userinfo in a URL, a header or method with
   a CR, an LF or a control character, a `Host` header for another host,
   and a host name that the two IDNA standards map differently are refused
-  before anything is sent. A response over `http` cannot replace or
-  remove a cookie set with `Secure`.
+  before anything is sent, and so is a host with a character that is not
+  in a DNS name or an IP literal.
+- **Cookies are read as RFC 6265 says, and the jar is bounded.** One
+  `Set-Cookie` line is one cookie (`lang=en; session=x` sets `lang` only),
+  and its value goes back byte for byte. A name that is not a token, a
+  value with a control character, and `Domain=..example.com` are ignored.
+  A cookie over 4096 bytes is ignored; the jar keeps at most 180 per domain
+  and 3000 in all. Past a limit, expired cookies go first, then the oldest
+  cookies without `Secure`. A response over `http` cannot replace, remove
+  or evict a cookie set with `Secure`: when only `Secure` cookies could
+  make room, its own cookie is dropped. `Expires` without a zone is UTC.
+  Storing a response's cookies takes one copy of the jar, so thousands of
+  `Set-Cookie` lines cannot hold the loop.
+- **Bytes nobody asked for spend the connection,** wherever they fall: after
+  the end of a response, on an idle connection in the pool (it closes), or
+  before the status line of the next response on a reused connection
+  (that request fails before any response byte, and an idempotent request
+  is retried on a new connection). The same bytes give the same reuse
+  whole or byte by byte.
+- **Error messages and contexts carry a URL without its query string,**
+  which may hold a key.
+
+What the client does not do, so an app has to:
+
+- **No guard against private addresses.** An app that fetches URLs its
+  users give (webhooks, previews, imports) must check the host itself: the
+  client connects to `127.0.0.1`, `10.0.0.0/8`, `169.254.169.254` and the
+  rest like any other address. A guard is a candidate for a later minor,
+  as an opt-in `Transport` option.
+- **No public-suffix list.** The jar refuses a `Domain` with a single label
+  (`com`) unless it is the host, but it cannot know that `co.uk` or
+  `github.io` are public suffixes. A client with `cookies=True` should talk
+  to sites the app trusts.
 
 ### Added
 
@@ -106,16 +129,30 @@ function or a middleware says.
     shares. `cookies=` on one call sends those cookies with that request
     only.
   - **Redirects:** off by default. `follow_redirects=True`, or a function
-    `(next_request, history) -> bool`; at most `max_redirects` (10).
+    `(next_request, history) -> bool`; at most `max_redirects` (10). A 3xx
+    with an empty `Location` is not a redirect.
   - **Middleware:** `ClientMiddleware` wraps a `Send`, as server
     middleware wraps a handler. Auth, signing, rate limits, retries on a
     status and logging are middleware; there is no `auth=` and no hooks.
   - **Streams:** `async with client.stream(...) as response` returns at
     the headers. `body()`, `iter_bytes()`, `iter_lines()` and
-    `iter_events()` read the rest. Leaving the block, or cancelling the
+    `iter_events()` read the rest, each in time linear in the body. Leaving the block, or cancelling the
     task, ends the exchange.
   - **Server-sent events:** `iter_events(max_event_bytes=1 MiB)` reads
     `text/event-stream` by the WHATWG rules, in C.
+  - **Decoding:** zstd, Brotli, gzip and deflate. A `deflate` body may be
+    a zlib stream or raw deflate, as browsers and httpx accept: the first
+    two bytes decide, so the outcome never depends on how the body was
+    split, and the decompression limits are the same for both.
+  - **Text:** `text` and `iter_lines()` use the response's charset when
+    Python has a text codec for it, else UTF-8 (`charset=zlib` or an
+    unknown name is UTF-8, never an error). UTF-16 and UTF-32 read with or
+    without a BOM, whole and in steps. `response.cookies` reads the
+    `Set-Cookie` lines as the jar does.
+  - **Connecting:** the addresses of a host are tried as RFC 8305 says:
+    IPv6 and IPv4 take turns, and the next address starts after 250 ms or
+    as soon as one fails. The pool forgets an origin with no connection
+    left.
   - **Limits:** `timeout` (30 s) covers one whole exchange: connect,
     redirects and body. `idle_timeout` caps each gap between bytes.
     `connect_timeout` (10 s) covers DNS, TCP and TLS.
@@ -156,7 +193,9 @@ function or a middleware says.
   | Each open HTTP/1.1 stream over TLS (KB) | 58 | 355 | 127 |
 
   An open HTTP/1.1 stream over TLS costs about twice what httpx uses: the
-  cost is asyncio's TLS layer.
+  cost is asyncio's TLS layer. It stays: a TLS layer of Stario's own would
+  add security surface that CPython maintains for us today (design,
+  section 11).
 - **`stario.http.client.AppTransport(app)`:** a Stario app as the other
   end of the client, in memory. A fake outside service is an app with
   handlers: `Client(base_url="https://api.vendor.com",
@@ -168,25 +207,33 @@ function or a middleware says.
 
 - **`TestClient` runs on the client.** It is a `Client` whose transport
   is the app (`AppTransport`); its own request writer and response reader
-  are gone. What a 5.9 test observes stays: the flat cookie dict
-  (`client.cookies`), 301, 302 and 303 turning any method but HEAD into a
-  GET, headers and cookies on every hop, the URL join, and a `host` header
-  sent as given. The 5.9 module paths under `stario.testing` (`cookies`,
-  `encode`, `models`, `request`, `types`, `wire`) still import.
+  are gone. What a 5.9 test observes stays, each checked against 5.9.0:
+  - `client.cookies` is a plain dict, read on every request, so
+    assigning a new dict replaces the jar; `Set-Cookie` is read with
+    `http.cookies`, in the jar and in `response.cookies`;
+  - 301, 302 and 303 turn any method but HEAD into a GET, and headers and
+    cookies go with every hop;
+  - the URL join, and the query written again as 5.9 wrote it
+    (`?q=a b&flag` goes as `q=a+b&flag=`);
+  - a `host` header is sent as given;
+  - `raise_for_status()` says `"404 Not Found: <the whole body>"`, and
+    too many redirects says `"Too many redirects. Exceeded configured
+    limit of 20."`; both raise a `RuntimeError` subclass (`StatusError`,
+    `ClientError`);
+  - `TestStreamResponse.iter_events()` gives the 5.9 output (see
+    Deprecated);
+  - every 5.9 module path under `stario.testing` imports, and `cookies`,
+    `encode`, `types`, `request` and `wire` read as attributes of
+    `stario.testing` again.
+
   `TestResponse` and `TestStreamResponse` are the client's `Response`
-  plus `span_id`, so they gain `http_version`, `elapsed` and
-  `iter_lines()`. `raise_for_status()` raises `StatusError`, which is a
-  `RuntimeError` as before. A stream with `Content-Encoding` is now
-  decoded as it arrives; 5.9 raised `RuntimeError` in `iter_bytes()`.
-- **`iter_events` follows WHATWG.** The 5.9 reader followed rules of its
-  own. What an app test can see:
-  - a heartbeat comment or an event with no data is no longer yielded
-    (5.9 gave `{}`);
-  - the `id` carries over to later events;
-  - exactly one space is stripped after the colon;
-  - key order is `event`, `data`, `id`, and `data` is always present;
-  - an event over `max_event_bytes` (default 1 MiB, counting 65 bytes per
-    data line on top of its bytes) raises `ProtocolError`.
+  plus `span_id`, so they gain `http_version`, `elapsed`, `iter_lines()`
+  and, on a stream, `raise_for_status()`. Three 5.9 behaviours that ended
+  in an error are fixed: a stream with `Content-Encoding` is decoded as
+  it arrives (5.9 raised `RuntimeError` in `iter_bytes()`), a charset
+  Python cannot use reads as UTF-8 (5.9 raised `LookupError`), and a 3xx
+  with an empty `Location` is returned (5.9 followed it to the same URL
+  until the redirect limit).
 - **`import stario` is lighter.** Every name of every Stario package
   loads on first use, and no package imports its own submodules when it
   loads. Type checkers still see every name. `import stario` no longer
@@ -219,18 +266,50 @@ function or a middleware says.
 - **Client connections drain with the server.** Outgoing connections of
   a worker loop share the server's tick and close when that worker
   drains.
-- **A reset HTTP/2 stream cancels its handler** *(pending)*. When a
-  client resets a stream, the server cancels the handler at once. This
-  protects against the rapid-reset attack: a reset stream no longer counts
-  against the stream limit. An HTTP/1.1 handler only sees
+- **A reset HTTP/2 stream cancels its handler.** When a client resets a
+  stream, the server cancels the handler at once. This protects against
+  the rapid-reset attack (CVE-2023-44487): a reset stream no longer counts
+  against the stream limit, and it stays so. An HTTP/1.1 handler only sees
   `c.disconnected` when its connection drops. A handler that uses
   `c.alive()` or `finally` behaves the same on both protocols.
 
 ### Deprecated
 
-- *(pending)* `stario.testing.wire` (the 5.9 HTTP/1.1 writer and reader)
-  and `stario.testing.request` (the 5.9 request builder). `TestClient`
-  no longer uses them. They still import and do not warn.
+Each one keeps its 5.9 behaviour, warns with the replacement (the warning
+points at your line), and goes in 6.0. `TestClient` used the normal way
+does not warn.
+
+- **`TestStreamResponse.iter_events()` without `rules=`.** It reads the
+  stream by the 5.9 rules and gives the 5.9 output. The WHATWG reader runs
+  beside it, and the stream warns once when 6.0 would give something else.
+  In 6.0 `iter_events()` follows WHATWG, as the client's
+  `Response.iter_events()` does now:
+  - a heartbeat (`sse.ping()`) or an event with no data is not yielded
+    (5.9 gave `{}` or `{"event": ...}`);
+  - the `id` carries over to later events (5.9 put it on its own event
+    only);
+  - exactly one space is stripped after the colon (`data:  two spaces`
+    gives `" two spaces"`), and spaces around a field name are not;
+  - a line that starts with a space is not a continuation, and a CR alone
+    ends a line;
+  - key order is `event`, `data`, `id` (5.9: the order of the lines,
+    `data` last), so a Datastar event with `event_id=` warns too.
+
+  Write `iter_events(rules="whatwg")` to read by the 6.0 rules now, with
+  no warning. A stream whose output is the same under both rules does not
+  warn.
+- **An event over `max_event_bytes` under the 5.9 rules** (default 1 MiB,
+  counting 65 bytes per data line on top of its bytes) is yielded and
+  warns; 6.0 raises `ProtocolError`, as `rules="whatwg"` does now. Pass
+  a larger `max_event_bytes` where a test needs one. One bound is new: an
+  unfinished event over 64 MiB ends the stream with `ProtocolError`
+  (5.9 had no bound, and joined continuation lines in quadratic time).
+- **`stario.testing.wire`** (the 5.9 HTTP/1.1 writer and reader) and
+  **`stario.testing.request`** (the 5.9 request builder). `TestClient` no
+  longer uses them. Importing either, or reading any name from it, warns.
+  Use `TestClient`, or `Client(transport=AppTransport(app))` for an app in
+  memory; `Client.build_request(...)` builds the request a call would
+  send, and `stario.http.client.client.merge_headers` merges headers.
 
 ## 5.9.0 - 2026-11-24
 
