@@ -261,12 +261,15 @@ put a process-global increment on that path.
 - An unread HTTP/1 body (Go's `maxPostHandlerReadBytes`): a response head
   says `Connection: close` when more than 256 KiB (`SMALL_BODY`) of the
   body is unsent, a chunked body is unfinished and unread, or a read of it
-  failed; after the handler at most 256 KiB more is drained, then a
-  lingering close. The head also says `close` while the app drains, and
+  failed. As in Go, the handler can still read the body after that head:
+  the lingering close starts when the handler returns. On a kept
+  connection at most 256 KiB more is drained after the handler returns. The head also says `close` while the app drains, and
   `keep-alive` to an HTTP/1.0 keep-alive request when the length is known
   (`RequestExchange._h1_connection_field`, off the fast path). Chunked
   trailers share the head's `max_header_bytes` budget: past it, 431 and
-  close, or only the close once a response has started.
+  close, or only the close once a response has started. The extensions of
+  one chunk-size line may take 16 KiB (`MAX_CHUNK_EXTENSIONS`): past it,
+  400 and close.
 - Body backpressure: HTTP/1 pauses the socket (bodies not yet read pause after
   64 KiB once the handler started); HTTP/2 withholds per-stream WINDOW_UPDATE
   (bounded by the 1 MiB stream window) and never pauses the socket.
