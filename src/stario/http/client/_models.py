@@ -39,6 +39,9 @@ DECODE_PIECE = freeze(64 * 1024)
 # The bytes one unfinished server-sent event may hold (`iter_events`).
 MAX_EVENT_BYTES = freeze(DEFAULT_MAX_EVENT_BYTES)
 
+# The characters one line may hold (`iter_lines`).
+MAX_LINE_LENGTH = freeze(1024 * 1024)
+
 REDIRECT_STATUSES = freeze(frozenset({301, 302, 303, 307, 308}))
 
 
@@ -383,6 +386,7 @@ class Response:
         "_ended",
         "_events",
         "_idle",
+        "_line_length",
         "_line_queue",
         "_lines",
         "_lines_decoder",
@@ -460,6 +464,7 @@ class Response:
         # loses nothing (input the decoder holds, a partial event or line).
         self._events: EventReader | None = None
         self._lines: list[str] = []  # the pieces of the line not yet ended
+        self._line_length = 0  # their characters
         self._line_queue: deque[str] = deque()  # whole lines not yet handed out
         self._lines_decoder: codecs.IncrementalDecoder | None = None
 
@@ -562,8 +567,19 @@ class Response:
                 return raw
             decoder.push(raw)
 
-    async def iter_lines(self) -> AsyncIterator[str]:
-        """Yield the body as text lines, without their line endings."""
+    async def iter_lines(
+        self, *, max_line_length: int = MAX_LINE_LENGTH
+    ) -> AsyncIterator[str]:
+        """Yield the body as text lines, without their line endings.
+
+        A line longer than `max_line_length` characters (1 MiB by default)
+        ends the response with `ProtocolError`, however the body was split,
+        so a server that never sends a line feed cannot fill memory. A body
+        already read (`content`) is split without a limit. A limit below 1
+        raises `ValueError`.
+        """
+        if max_line_length <= 0:
+            raise ValueError("max_line_length must be positive")
         if self._content is not None:
             lines = self.text.split("\n")
             if lines[-1] == "":
@@ -584,21 +600,42 @@ class Response:
                 self._lines.append(self._lines_decoder.decode(b"", final=True))
                 tail = "".join(self._lines)
                 self._lines = []
+                self._line_length = 0
                 if tail:
-                    yield tail.removesuffix("\r")
+                    tail = tail.removesuffix("\r")
+                    if len(tail) > max_line_length:
+                        raise _line_too_long(max_line_length)
+                    yield tail
                 return
             # Each character is looked at once: a piece is split into its
-            # lines in one pass, and the open line is kept as pieces.
+            # lines in one pass, and the open line is kept as pieces. A line
+            # is measured as it is yielded, without its CR LF; the open line
+            # may hold one more character, its CR.
             first, *more = self._lines_decoder.decode(chunk).split("\n")
+            length = self._line_length + len(first)
             if not more:
+                if length > max_line_length + 1:
+                    await self._abort()
+                    raise _line_too_long(max_line_length)
                 if first:
                     self._lines.append(first)
+                    self._line_length = length
                 continue
             self._lines.append(first)
-            queue.append("".join(self._lines).removesuffix("\r"))
+            line = "".join(self._lines).removesuffix("\r")
             last = more.pop()
-            queue.extend(line.removesuffix("\r") for line in more)
+            more = [piece.removesuffix("\r") for piece in more]
+            if (
+                len(line) > max_line_length
+                or len(last) > max_line_length + 1
+                or (more and max(map(len, more)) > max_line_length)
+            ):
+                await self._abort()
+                raise _line_too_long(max_line_length)
+            queue.append(line)
+            queue.extend(more)
             self._lines = [last] if last else []
+            self._line_length = len(last)
 
     async def iter_events(
         self, *, max_event_bytes: int = MAX_EVENT_BYTES
@@ -756,6 +793,14 @@ class Response:
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} [{self.status_code}] {shown_url(self.url)}>"
+
+
+def _line_too_long(limit: int) -> ProtocolError:
+    return ProtocolError(
+        f"A line of the response is longer than max_line_length ({limit} "
+        "characters); the response was ended.",
+        help_text="Raise it with response.iter_lines(max_line_length=...).",
+    )
 
 
 def _too_large(limit: int) -> ProtocolError:
