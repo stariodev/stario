@@ -21,6 +21,7 @@ import socket
 import ssl
 from collections import deque
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 from stario.http.client._errors import ConnectError
@@ -169,6 +170,32 @@ def _interleave(addresses: list[tuple[int, str]]) -> list[tuple[int, str]]:
     return out
 
 
+# Go's DefaultTransport dialer: KeepAlive 30 s (idle time and probe interval).
+KEEPALIVE_SECONDS = 30
+
+
+def keep_alive(transport: asyncio.BaseTransport) -> None:
+    """Turn on TCP keepalive for a connected socket: probes after 30 s idle.
+
+    SO_KEEPALIVE everywhere; the idle time and probe interval where the
+    platform names them (TCP_KEEPIDLE and TCP_KEEPINTVL on Linux,
+    TCP_KEEPALIVE on macOS). A platform, loop or socket that refuses still
+    connects: nothing here may fail a request.
+    """
+    try:
+        sock = transport.get_extra_info("socket")
+        if sock is None:
+            return
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name in ("TCP_KEEPIDLE", "TCP_KEEPALIVE", "TCP_KEEPINTVL"):
+            option = getattr(socket, name, None)
+            if option is not None:
+                with suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_TCP, option, KEEPALIVE_SECONDS)
+    except Exception:
+        pass
+
+
 async def _connect(
     loop: asyncio.AbstractEventLoop, family: int, address: str, port: int
 ) -> tuple[asyncio.Transport, _Dial, str]:
@@ -176,6 +203,7 @@ async def _connect(
     transport, _ = await loop.create_connection(
         lambda: dial, address, port, family=family
     )
+    keep_alive(transport)
     return transport, dial, address
 
 
