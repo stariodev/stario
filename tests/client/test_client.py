@@ -15,7 +15,6 @@ from stario.http.client import (
     AppTransport,
     Client,
     ClientError,
-    ConnectError,
     CookieJar,
     ProtocolError,
     Request,
@@ -147,16 +146,27 @@ async def test_a_closed_client_refuses_requests() -> None:
 
 async def test_the_default_transport_is_the_network() -> None:
     # Stage 1 checked the stub here; stage 2 built the transport, so this now
-    # shows a real connection attempt: nothing listens on a fresh port.
-    import socket
+    # shows a real exchange with a socket server. (Not a refused port, as
+    # before: Windows retries a SYN that got a reset, past connect_timeout on
+    # the CI image. test_net checks the refusal where the OS refuses at once.)
 
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    async with Client(base_url=f"http://127.0.0.1:{port}") as api:
-        assert isinstance(api.transport, Transport)
-        with pytest.raises(ConnectError, match="Could not connect"):
-            await api.get("/")
+    async def answer(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(answer, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        async with Client(base_url=f"http://127.0.0.1:{port}") as api:
+            assert isinstance(api.transport, Transport)
+            assert (await api.get("/")).status_code == 204
+    finally:
+        server.close()
+        await server.wait_closed()
 
 
 # -- requests: URLs and headers --------------------------------------------
