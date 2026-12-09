@@ -261,6 +261,14 @@ put a process-global increment on that path.
 - Body backpressure: HTTP/1 pauses the socket (bodies not yet read pause after
   64 KiB once the handler started); HTTP/2 withholds per-stream WINDOW_UPDATE
   (bounded by the 1 MiB stream window) and never pauses the socket.
+- A client that leaves (HTTP/2 stream closed, or the connection lost) is a
+  signal: `RequestExchange.c_client_gone` sets `c.disconnected`, wakes the
+  disconnect waits, and makes writes no-ops. The handler task is not
+  cancelled, and the exchange recycles only after it ends (`handler_done`).
+  `h2_running` counts the connection's running handlers; a stream past
+  `H2_MAX_CONCURRENT` of them is refused (`REFUSED_STREAM`). A `w.write()`
+  later than `GONE_WRITE_GRACE` (5 s) after the client left cancels the
+  handler (one clock read in that write, no timer).
 - `close_if_idle()` on HTTP/2 sends GOAWAY(last processed stream); the socket
   closes when `nghttp2_session_want_read/write` both return 0.
 
