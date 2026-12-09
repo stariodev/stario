@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import importlib.util
+import os
 import ssl
 import subprocess
 import sys
@@ -216,6 +217,11 @@ async def together(*coros: Awaitable[Any]) -> list[Any]:
 
 @contextmanager
 def no_fd_leaks() -> Iterator[None]:
+    if not os.path.isdir("/dev/fd"):
+        # Windows has no /dev/fd: the threads are still checked, the count
+        # of open sockets is not.
+        yield
+        return
     before = open_fds()
     yield
     for _ in range(50):
@@ -425,6 +431,9 @@ def test_clients_made_and_dropped_leave_nothing(mode: str) -> None:
     freed; an interned name per transport was one).
     """
     context = ssl.create_default_context()  # one trust store load, not one each
+    # A Python built with OpenSSL's own defaults (the CI runner's 3.14.4)
+    # leaves the floor at MINIMUM_SUPPORTED, which the transport refuses.
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     base = Client(base_url="https://api.example.com", cookies=True, shared=False)
     shared_base = Client(base_url="https://api.example.com", cookies=True, shared=True)
 

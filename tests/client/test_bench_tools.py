@@ -40,6 +40,12 @@ def test_pgo_training_can_change_the_calls_per_case() -> None:
     assert inproc.calls(0.5) == 20
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="bench.py reads peak memory with the POSIX resource module, and the "
+    "test probes the child with os.kill(pid, 0); the PGO training that runs "
+    "these tools is GCC only",
+)
 def test_a_server_that_never_answers_is_stopped(tmp_path: Path) -> None:
     bench = _load("benchmarks/client/bench.py", "_test_bench")
     pid_file = tmp_path / "pid"
