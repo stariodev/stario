@@ -2,8 +2,8 @@
 
 The jar follows RFC 6265: a cookie belongs to the host that set it, or to a
 parent domain that host is inside; `Path`, `Secure`, `Max-Age` and `Expires`
-are honoured. There is no public-suffix list, so a `Domain` with a single
-label (`com`) is refused unless it is the host itself.
+are honoured. Without a public-suffix check (`CookieJar(public_suffix=...)`) a
+`Domain` with a single label (`com`) is refused unless it is the host itself.
 
 A `Set-Cookie` line is one cookie (`parse_set_cookie`, RFC 6265 section
 5.2): the pair before the first `;`, then attributes. The value goes back
@@ -328,13 +328,34 @@ class CookieJar(Mapping[str, str]):
     As a mapping it reads name → value over every live cookie (the most
     recently set wins when two domains or paths share a name). `set`,
     `delete` and `clear` change it.
+
+    `public_suffix`: an optional function `(domain: str) -> bool` that says
+    whether a domain is a public suffix (`com`, `co.uk`, `github.io`), as Go's
+    `cookiejar.Options.PublicSuffixList` does and RFC 6265 section 5.3 step 5
+    asks. A `Set-Cookie` whose `Domain` is a public suffix is ignored, unless
+    the `Domain` is the request host itself: then the cookie is host-only and
+    reaches no subdomain. The domain is lowercase, without a leading dot.
+    With no function, only a single-label `Domain` is refused. Stario ships no
+    list (it would cost import memory); build the check from a package that
+    does, for example `publicsuffixlist`:
+
+        from publicsuffixlist import PublicSuffixList
+
+        psl = PublicSuffixList()
+        jar = CookieJar(public_suffix=lambda d: psl.publicsuffix(d) == d)
+        client = Client(cookies=jar)
+
+    `Client(cookies=True)` makes a jar with no function.
     """
 
     __module__ = "stario.http.client"  # the public path: repr, tracebacks, pickle
 
-    __slots__ = ("_cookies", "_lock", "_order")
+    __slots__ = ("_cookies", "_lock", "_order", "_public_suffix")
 
-    def __init__(self) -> None:
+    def __init__(self, public_suffix: Callable[[str], bool] | None = None) -> None:
+        if public_suffix is not None and not callable(public_suffix):
+            raise TypeError("public_suffix must be a function (domain: str) -> bool.")
+        self._public_suffix = public_suffix
         self._cookies: tuple[_Cookie, ...] = ()
         self._lock = threading.Lock()
         self._order = 0
@@ -417,7 +438,7 @@ class CookieJar(Mapping[str, str]):
             parsed = parse_set_cookie(line)
             if parsed is None:
                 continue
-            cookie = _from_line(*parsed, host, path, secure, now)
+            cookie = _from_line(*parsed, host, path, secure, now, self._public_suffix)
             if cookie is None:
                 continue
             # Only an expiry in the past deletes (Max-Age<=0, an old Expires);
@@ -473,6 +494,7 @@ def _from_line(
     request_path: str,
     secure_channel: bool,
     now: float,
+    public_suffix: Callable[[str], bool] | None = None,
 ) -> _Cookie | None:
     if len(name.encode()) + len(wire.encode()) > MAX_COOKIE_BYTES:
         return None  # RFC 6265bis: a cookie over 4096 bytes is ignored
@@ -496,11 +518,18 @@ def _from_line(
         # RFC 6265 section 5.3: any Domain makes a domain cookie, also the
         # host's own name (it then reaches the host's subdomains). An IP
         # address has no subdomains, so its cookie stays host-only.
-        if raw_domain != host and (
+        if public_suffix is not None and public_suffix(raw_domain):
+            # Step 5: a public suffix is the host's own name (host-only), or
+            # the cookie is ignored.
+            if raw_domain != host:
+                return None
+            domain, host_only = host, True
+        elif raw_domain != host and (
             not _domain_match(host, raw_domain) or "." not in raw_domain
         ):
             return None
-        domain, host_only = raw_domain, _is_ip(raw_domain)
+        else:
+            domain, host_only = raw_domain, _is_ip(raw_domain)
     else:
         domain, host_only = host, True
     # The mapping shows the value as `http.cookies` reads it (quotes and
