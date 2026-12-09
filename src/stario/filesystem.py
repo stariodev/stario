@@ -44,7 +44,7 @@ from stario.http.context import Context
 from stario.http.headers import Headers, RequestHeaders, encode_header_value
 from stario.http.route import Route, append_query_fragment, public_prefix
 from stario.http.writer import Writer
-from stario_cython.xxh64 import xxh64
+from stario_cython.codecs import xxh64
 
 DEFAULT_TYPE: Final = b"application/octet-stream"
 CONTENT_TYPES: Final = {

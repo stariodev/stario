@@ -380,10 +380,6 @@ extensions = [
         include_dirs=list(include_dirs),
     ),
     Extension(
-        "stario_cython.xxh64",
-        sources=["src/stario_cython/xxh64.pyx"],
-    ),
-    Extension(
         "stario_cython.markup",
         sources=["src/stario_cython/markup.pyx"],
         include_dirs=["vendor"],

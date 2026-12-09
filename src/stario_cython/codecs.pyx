@@ -1,8 +1,12 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, freethreading_compatible=True
-"""Brotli and zstd, using the same C codecs as the HTTP writer."""
+"""Brotli and zstd, using the same C codecs as the HTTP writer; xxHash64 for
+asset fingerprints."""
 
 cimport cython
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
+from libc.stdint cimport uint32_t, uint64_t
+from cpython.buffer cimport PyBUF_FORMAT, PyBUF_ND, PyBuffer_Release, PyObject_GetBuffer
+from libc.string cimport memcpy
 
 from stario.exceptions import StarioError, StarioRuntime
 
@@ -301,3 +305,151 @@ cdef class ZstdDecoder:
     def is_finished(self) -> bool:
         with cython.critical_section(self):
             return stario_zstd_decoder_finished(self._dec) != 0
+
+
+# -- xxHash64 (seed 0) for asset fingerprints ------------------------------------
+#
+# Matches the ``xxhash`` package API. ``stario.filesystem`` hashes every
+# asset with it; the digests must never change (they are in cached URLs).
+
+cdef extern from *:
+    uint64_t _P1 "0x9E3779B185EBCA87"
+    uint64_t _P2 "0xC2B2AE3D27D4EB4F"
+    uint64_t _P3 "0x165667B19E3779F9"
+    uint64_t _P4 "0x85EBCA77C2B2AE63"
+    uint64_t _P5 "0x27D4EB2F165667C5"
+
+
+cdef inline uint64_t _rotl(uint64_t x, int r) noexcept nogil:
+    return (x << r) | (x >> (64 - r))
+
+
+cdef inline uint64_t _rd64(const unsigned char *p) noexcept nogil:
+    cdef uint64_t v
+    memcpy(&v, p, 8)
+    return v
+
+
+cdef inline uint64_t _rd32(const unsigned char *p) noexcept nogil:
+    cdef uint32_t v
+    memcpy(&v, p, 4)
+    return v
+
+
+# The buffer protocol directly, not a typed memoryview: a memoryview
+# argument brings Cython's whole memoryview runtime into the module (about
+# 100 KB of code and 18 KB of Python objects at import, paid by every
+# server and client that loads codecs). The checks are the ones that
+# `const unsigned char[::1]` made: C-contiguous (PyBUF_ND; the exporter
+# raises BufferError), one dimension, items of format B, c or ?.
+cdef int _check_byte_buffer(Py_buffer* view) except -1:
+    cdef const char* fmt = view.format
+    if view.ndim != 1:
+        raise ValueError(
+            f"Buffer has wrong number of dimensions (expected 1, got {view.ndim})"
+        )
+    if fmt == NULL:
+        return 0
+    if fmt[0] in b"@=<>!":
+        fmt += 1
+    if fmt[0] in b"Bc?" and fmt[1] == 0:
+        return 0
+    name = fmt.decode("ascii", "replace")
+    name = {
+        "b": "signed char", "h": "short", "H": "unsigned short", "i": "int",
+        "I": "unsigned int", "l": "long", "L": "unsigned long",
+        "q": "long long", "Q": "unsigned long long", "n": "Py_ssize_t",
+        "N": "size_t", "f": "float", "d": "double",
+    }.get(name, name)
+    raise ValueError(
+        f"Buffer dtype mismatch, expected 'const unsigned char' but got '{name}'"
+    )
+
+
+cdef class xxh64:
+    cdef uint64_t v1, v2, v3, v4, total
+    cdef unsigned char tail[32]
+    cdef Py_ssize_t tail_len
+
+    def __cinit__(self):
+        self.v1, self.v2, self.v3, self.v4 = _P1 + _P2, _P2, 0, -_P1
+
+    def __init__(self, data=None):
+        if data is not None:
+            self.update(data)
+
+    def update(self, data):
+        cdef Py_buffer view
+        if data is None:  # as a typed memoryview argument took it: no bytes
+            return self
+        PyObject_GetBuffer(data, &view, PyBUF_ND | PyBUF_FORMAT)
+        try:
+            _check_byte_buffer(&view)
+            self._feed(<const unsigned char*>view.buf, view.len)
+        finally:
+            PyBuffer_Release(&view)
+        return self
+
+    cdef void _feed(self, const unsigned char* p, Py_ssize_t n) noexcept:
+        cdef Py_ssize_t i = 0
+        if n == 0:
+            return
+        self.total += n
+        with nogil:
+            if self.tail_len + n < 32:
+                memcpy(self.tail + self.tail_len, p, n)
+                self.tail_len += n
+            else:
+                if self.tail_len:
+                    i = 32 - self.tail_len
+                    memcpy(self.tail + self.tail_len, p, i)
+                    self._stripe(self.tail)
+                    self.tail_len = 0
+                while i + 32 <= n:
+                    self._stripe(p + i)
+                    i += 32
+                if i < n:
+                    memcpy(self.tail, p + i, n - i)
+                    self.tail_len = n - i
+
+    cdef inline void _stripe(self, const unsigned char *p) noexcept nogil:
+        self.v1 = _rotl(self.v1 + _rd64(p) * _P2, 31) * _P1
+        self.v2 = _rotl(self.v2 + _rd64(p + 8) * _P2, 31) * _P1
+        self.v3 = _rotl(self.v3 + _rd64(p + 16) * _P2, 31) * _P1
+        self.v4 = _rotl(self.v4 + _rd64(p + 24) * _P2, 31) * _P1
+
+    cdef uint64_t _digest(self) noexcept:
+        cdef uint64_t h
+        cdef Py_ssize_t n = self.tail_len, i = 0
+        if self.total >= 32:
+            h = _rotl(self.v1, 1) + _rotl(self.v2, 7) + _rotl(self.v3, 12) + _rotl(self.v4, 18)
+            h ^= _rotl(self.v1 * _P2, 31) * _P1; h = h * _P1 + _P4
+            h ^= _rotl(self.v2 * _P2, 31) * _P1; h = h * _P1 + _P4
+            h ^= _rotl(self.v3 * _P2, 31) * _P1; h = h * _P1 + _P4
+            h ^= _rotl(self.v4 * _P2, 31) * _P1; h = h * _P1 + _P4
+        else:
+            h = _P5
+        h += self.total
+        while i + 8 <= n:
+            h ^= _rotl(_rd64(self.tail + i) * _P2, 31) * _P1
+            h = _rotl(h, 27) * _P1 + _P4
+            i += 8
+        if i + 4 <= n:
+            h ^= _rd32(self.tail + i) * _P1
+            h = _rotl(h, 23) * _P2 + _P3
+            i += 4
+        while i < n:
+            h ^= <uint64_t>self.tail[i] * _P5
+            h = _rotl(h, 11) * _P1
+            i += 1
+        h ^= h >> 33; h *= _P2; h ^= h >> 29; h *= _P3; h ^= h >> 32
+        return h
+
+    def digest(self):
+        return self._digest().to_bytes(8, "big")
+
+    def intdigest(self):
+        return self._digest()
+
+    def hexdigest(self):
+        return f"{self._digest():016x}"

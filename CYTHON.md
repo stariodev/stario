@@ -157,7 +157,7 @@ the allocator alone.
 | `headers.pxi` | `Headers` (response, `w.headers`), name interning |
 | `router.pxi` | `CRouter` trie compiled from the Python `Router` |
 | `client.pyx` | The client side (`stario.http.client` drives it): `ClientProtocol` (HTTP/1.1 request writer and llhttp response parser), `H2Connection` / `H2Stream` (nghttp2 client session), `Deadline`, and `EventReader` (server-sent events for `iter_events`) |
-| `codecs.pyx` | Brotli / zstd / gzip for Python callers (`Assets`, `Files`) |
+| `codecs.pyx` | Brotli / zstd / gzip for Python callers (`Assets`, `Files`), and `xxh64` (asset fingerprints) |
 | `markup.pyx` | `Tag.__call__` (element builder), the render walk, `escape_text` / `escape_attribute_value`; `stario.markup` re-exports them |
 | `vendor/compression_buf.c` | Encoder pools (thread-local), one-shot Brotli, decoders |
 
