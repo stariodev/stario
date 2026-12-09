@@ -232,7 +232,20 @@ def test_expired_cookies_leave_the_jar() -> None:
     assert [c.name for c in jar._cookies] == ["fresh"]
 
 
-def test_an_expires_date_without_a_zone_is_utc() -> None:
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset")
+def test_an_expires_date_without_a_zone_is_utc(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Local time five hours behind UTC: a date read as local time is off by
+    # five hours here, whatever zone the run itself is in.
+    monkeypatch.setenv("TZ", "EST5")
+    time.tzset()
+    try:
+        _expires_without_a_zone()
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def _expires_without_a_zone() -> None:
     jar = CookieJar()
     jar.store("h.example", "/", True, ["a=1; Expires=Wed, 09 Jun 2021 10:18:14"])
     assert len(jar) == 0  # long past, in any zone
@@ -898,7 +911,19 @@ _HOSTS = st.sampled_from(
     ]
 )
 _COOKIE_TEXT = st.text(
-    alphabet=st.sampled_from([*list('abc019=;,. "\\/-_{}'), "\t", "é", "€"]),
+    alphabet=st.sampled_from(
+        [
+            *list('abc019=;,. "\\/-_{}'),
+            "\t",
+            "é",
+            "€",
+            "\r",
+            "\n",
+            "\x00",
+            "\x01",
+            "\x7f",
+        ]
+    ),
     max_size=14,
 )
 _ATTRIBUTES = st.lists(

@@ -180,8 +180,9 @@ def urllib_absolute_url(url: str, params: Sequence[QueryParamInput | None] = ())
         netloc = host if parts.port is None else f"{host}:{parts.port}"
     if not _WIRE_HOST.fullmatch(netloc):
         raise ValueError(
-            f"Invalid host in {url!r}: use a DNS name, an IP address, or the "
-            "xn-- form of an international name."
+            # Without the query: it may carry a key.
+            f"Invalid host in {url.partition('?')[0]!r}: use a DNS name, an IP "
+            "address, or the xn-- form of an international name."
         )
     path = quote(parts.path or "/", safe=_PATH_SAFE)
     query = _with_params(quote(parts.query, safe=_QUERY_SAFE), params)

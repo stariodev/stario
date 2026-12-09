@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import codecs
+import sys
 import zlib
 from asyncio import get_running_loop, sleep
 from collections import deque
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Buffer
 from datetime import timedelta
 from functools import lru_cache
 from http import HTTPStatus
@@ -14,7 +15,7 @@ from typing import Any, Protocol, Self
 from urllib.parse import urlsplit
 
 from stario.exceptions import StarioError
-from stario.http.client.cookies import parse_set_cookie_headers
+from stario.http.client.cookies import set_cookie_values
 from stario.http.client.errors import ClientError, ProtocolError, ResponseTooLarge
 from stario.http.headers import Headers
 from stario.json import loads as json_loads
@@ -141,8 +142,9 @@ def _charset(headers: Headers) -> str:
     """The text encoding a response names; `utf-8` for none or one Python cannot use.
 
     The name comes from the server, so it is never trusted: an unknown
-    name, a codec that is not a text encoding (`zlib`, `hex`), and one that
-    cannot decode with replacement (`idna`, `undefined`) all mean UTF-8.
+    name, a codec that is not a text encoding (`zlib`, `hex`, `base64`,
+    `rot13`), and a text codec that cannot read any bytes with replacement
+    (`idna`, `undefined`, `punycode`, the escape codecs) all mean UTF-8.
     """
     if ct := headers.get("content-type"):
         for part in ct.split(";")[1:]:
@@ -155,18 +157,60 @@ def _charset(headers: Headers) -> str:
     return "utf-8"
 
 
+# Text codecs that raise, warn or refuse `errors="replace"` on some bytes.
+_NOT_FOR_BODIES = frozenset(
+    {"idna", "punycode", "raw-unicode-escape", "undefined", "unicode-escape"}
+)
+
+
 @lru_cache(maxsize=64)
 def _text_encoding(name: str) -> str:
     try:
         info = codecs.lookup(name)
-        if not getattr(info, "_is_text_encoding", True):
-            return "utf-8"
-        # Proves the codec decodes any bytes with replacement, whole and in steps.
-        b"\xff\x00a".decode(info.name, errors="replace")
-        codecs.getincrementaldecoder(info.name)(errors="replace").decode(b"\xffa")
-    except (LookupError, ValueError, TypeError):
+    except LookupError:
+        return "utf-8"
+    if not getattr(info, "_is_text_encoding", True) or info.name in _NOT_FOR_BODIES:
         return "utf-8"
     return info.name
+
+
+class _BomOrNative(codecs.IncrementalDecoder):
+    """UTF-16 or UTF-32 in steps: by the BOM, else in native byte order.
+
+    Python's incremental `utf-16` and `utf-32` decoders raise on a stream
+    without a BOM, even with `errors="replace"`; `bytes.decode` reads such a
+    stream in native byte order. This reads it the same way in steps.
+    """
+
+    def __init__(self, family: str, errors: str = "replace") -> None:
+        super().__init__(errors)
+        self._decoder = codecs.getincrementaldecoder(family)(errors)
+        self._native = family + ("-le" if sys.byteorder == "little" else "-be")
+        self._seen = b""  # what was fed before the BOM was decided
+        self._decided = False
+
+    def decode(self, input: Buffer, final: bool = False) -> str:
+        if self._decided:
+            return self._decoder.decode(input, final)
+        self._seen += bytes(input)
+        try:
+            text = self._decoder.decode(input, final)
+        except UnicodeDecodeError:  # no BOM
+            self._decoder = codecs.getincrementaldecoder(self._native)(self.errors)
+            self._decided = True
+            seen, self._seen = self._seen, b""
+            return self._decoder.decode(seen, final)
+        if len(self._seen) >= 4:
+            self._decided = True
+            self._seen = b""
+        return text
+
+
+def text_decoder(encoding: str) -> codecs.IncrementalDecoder:
+    """An incremental decoder with replacement for an encoding `_charset` gave."""
+    if encoding in ("utf-16", "utf-32"):
+        return _BomOrNative(encoding)
+    return codecs.getincrementaldecoder(encoding)(errors="replace")
 
 
 class _Decoder:
@@ -176,6 +220,12 @@ class _Decoder:
     `DECODE_PIECE` decoded bytes and keeps the input it has not used yet.
     gzip members that follow each other are decoded in full; any other bytes
     after the end of the stream are an error.
+
+    `deflate` is a zlib stream (RFC 9110), but some servers send raw
+    deflate. As browsers do, the first two bytes decide: a valid zlib
+    header means zlib, anything else raw deflate. Nothing is decoded until
+    those two bytes are in, so the outcome never depends on how the body
+    was split.
     """
 
     __slots__ = ("_d", "_full", "_tail", "_zlib", "encoding")
@@ -188,7 +238,7 @@ class _Decoder:
         if encoding == "gzip":
             self._d: Any = zlib.decompressobj(wbits=31)
         elif encoding == "deflate":
-            self._d = zlib.decompressobj()
+            self._d = None  # zlib or raw: decided by the first two bytes
         elif encoding == "br":
             self._d = BrotliDecoder()
         else:
@@ -199,9 +249,15 @@ class _Decoder:
 
     @property
     def has_work(self) -> bool:
+        if self._d is None:  # deflate, not decided: two bytes are needed
+            return len(self._tail) >= 2
         return bool(self._tail) or self._full
 
     def step(self) -> bytes:
+        if self._d is None:
+            if len(self._tail) < 2:
+                return b""
+            self._d = zlib.decompressobj(_deflate_wbits(self._tail))
         try:
             if self._zlib and self._d.eof:
                 rest = self._tail
@@ -226,6 +282,8 @@ class _Decoder:
         return piece
 
     def end(self) -> None:
+        if self._d is None:  # a deflate body of one byte
+            raise self._broken()
         finished = self._d.eof if self._zlib else self._d.is_finished()
         if self.has_work or not finished:
             raise self._broken()
@@ -236,6 +294,18 @@ class _Decoder:
             "or followed by other bytes)",
             help_text="Send `accept-encoding: identity` to receive the raw bytes.",
         )
+
+
+def _deflate_wbits(head: bytes) -> int:
+    """zlib's `wbits` for a deflate body by its first two bytes (RFC 1950).
+
+    A zlib header: compression method 8, a window of at most 32 KiB, and the
+    two bytes a multiple of 31. Anything else is raw deflate (RFC 1951).
+    """
+    cmf, flg = head[0], head[1]
+    if cmf & 0x0F == 8 and cmf >> 4 <= 7 and (cmf << 8 | flg) % 31 == 0:
+        return zlib.MAX_WBITS
+    return -zlib.MAX_WBITS
 
 
 def decoder_for(headers: Headers) -> _Decoder | None:
@@ -423,9 +493,7 @@ class Response:
         while True:
             self._check_loop()  # before the buffered lines are touched
             if self._lines_decoder is None:
-                self._lines_decoder = codecs.getincrementaldecoder(
-                    _charset(self.headers)
-                )(errors="replace")
+                self._lines_decoder = text_decoder(_charset(self.headers))
             if queue:
                 yield queue.popleft()
                 continue
@@ -584,8 +652,12 @@ class Response:
 
     @property
     def cookies(self) -> dict[str, str]:
-        """Cookies this response set (name → value; empty values left out)."""
-        return parse_set_cookie_headers(self.headers.getlist("set-cookie"))
+        """Cookies this response set (name → value; empty values left out).
+
+        Read as the jar reads them (RFC 6265 section 5.2): one cookie per
+        `Set-Cookie` line, its value shown without quotes.
+        """
+        return set_cookie_values(self.headers.getlist("set-cookie"))
 
     def raise_for_status(self) -> Self:
         if self.status_code >= 400:

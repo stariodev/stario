@@ -750,6 +750,7 @@ cdef class ClientProtocol(Ticked):
     cdef bint _pooled
     cdef bint _unread
     cdef bint _no_reuse
+    cdef bint _reused          # a response came on this connection before
     cdef double _close_at
     cdef public double idle_close_after
     cdef public object on_lost
@@ -783,6 +784,7 @@ cdef class ClientProtocol(Ticked):
         self._pooled = False
         self._unread = False
         self._no_reuse = False
+        self._reused = False
         self._close_at = 0.0
         self.idle_close_after = 0.0
         self.on_lost = None
@@ -895,8 +897,23 @@ cdef class ClientProtocol(Ticked):
         if self.deadline is not None:
             self.deadline._progress()
         if self._state == ST_IDLE or self._state == ST_DONE:
-            # Bytes nobody asked for: this connection can carry no more.
+            # Bytes nobody asked for: this connection can carry no more. A
+            # pooled one closes now, so no request is written to it.
             self._stray = True
+            if self._pooled:
+                self._pooled = False
+                self.close()
+            return
+        if self._reused and self._fed == 0 and (base[0] == 13 or base[0] == 10):
+            # A CR or LF before the status line of a later response: bytes of
+            # the last one that arrived late (llhttp would skip them). Had
+            # they come before this request, the connection would not have
+            # been reused; so it is spent either way, and nothing of this
+            # response counts as received (an idempotent request is retried
+            # on another connection).
+            self._stray = True
+            self.failure = "Bytes nobody asked for arrived before the response"
+            self._fail()
             return
         while True:
             err = llhttp_execute(self._parser, base + offset, <size_t>(n - offset))
@@ -1208,6 +1225,7 @@ cdef class ClientProtocol(Ticked):
             stario_parser_set_data(self._parser, <void*>self)
             self._clear_response()
             self._state = ST_IDLE
+            self._reused = True
         if self._state != ST_IDLE or self.closed or self.transport is None or self.transport.is_closing():
             raise RuntimeError(
                 "This connection cannot take a request: a response is still due, "

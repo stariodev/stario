@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import http.cookies
 import ipaddress
+import re
 import threading
 import time
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC
@@ -45,6 +47,9 @@ MAX_COOKIES = 3000
 _NAME = frozenset(
     "!#$%&'*+-.^_`|~:0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 )
+# Control characters other than HTAB (RFC 6265bis section 5.6): a cookie
+# whose value holds one is ignored; it could never go back on a request.
+_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f]")
 # Attribute names `http.cookies` reserves: a cookie may not be called so.
 _RESERVED = frozenset(http.cookies.Morsel._reserved)  # type: ignore[attr-defined]
 
@@ -73,6 +78,8 @@ def parse_set_cookie(line: str) -> tuple[str, str, dict[str, str]] | None:
     name, eq, value = pair.partition("=")
     name = name.strip(" \t")
     if not eq or not name or not _NAME.issuperset(name) or name.lower() in _RESERVED:
+        return None
+    if _CONTROL.search(value):  # RFC 6265bis 5.6: a control byte voids the line
         return None
     attributes: dict[str, str] = {}
     if rest:
@@ -103,6 +110,23 @@ def parse_set_cookie_headers(set_cookie_values: Iterable[str]) -> dict[str, str]
     for name, morsel in morsels_from_lines(set_cookie_values):
         if morsel.value != "":
             cookies[name] = morsel.value
+    return cookies
+
+
+def set_cookie_values(lines: Iterable[str]) -> dict[str, str]:
+    """Name → value of the cookies `Set-Cookie` lines set, as the jar reads them.
+
+    One cookie per line (`parse_set_cookie`); a value is shown as
+    `http.cookies` unquotes it, and empty values are left out.
+    """
+    cookies: dict[str, str] = {}
+    for line in lines:
+        parsed = parse_set_cookie(line)
+        if parsed is None:
+            continue
+        value = http.cookies._unquote(parsed[1])  # type: ignore[attr-defined]
+        if value:
+            cookies[parsed[0]] = value
     return cookies
 
 
@@ -158,6 +182,100 @@ def _default_path(request_path: str) -> str:
     return request_path[: request_path.rindex("/")]
 
 
+type _Key = tuple[str, str, str]
+
+
+def _key(cookie: _Cookie) -> _Key:
+    return (cookie.domain, cookie.path, cookie.name)
+
+
+class _Edit:
+    """A working copy of the jar for one change, used under the jar's lock.
+
+    `live` holds the cookies by (domain, path, name), in the order they
+    were set. The queues hold cookies oldest first, per domain and over the
+    whole jar, `Secure` apart from the rest; an entry whose cookie is no
+    longer live is skipped when it reaches the front.
+    """
+
+    __slots__ = ("count", "live", "queues", "secure")
+
+    def __init__(self, cookies: Iterable[_Cookie], now: float) -> None:
+        self.live: dict[_Key, _Cookie] = {}
+        self.count: dict[str, int] = {}
+        self.secure: dict[str, list[_Cookie]] = {}  # by name
+        self.queues: dict[tuple[str | None, bool], deque[_Cookie]] = {}
+        for cookie in cookies:
+            if cookie.expires is None or cookie.expires > now:  # expired ones go
+                self._insert(cookie)
+
+    def _insert(self, cookie: _Cookie) -> None:
+        self.live[_key(cookie)] = cookie
+        self.count[cookie.domain] = self.count.get(cookie.domain, 0) + 1
+        if cookie.secure:
+            self.secure.setdefault(cookie.name, []).append(cookie)
+        for scope in (cookie.domain, None):
+            self.queues.setdefault((scope, cookie.secure), deque()).append(cookie)
+
+    def _is_live(self, cookie: _Cookie) -> bool:
+        return self.live.get(_key(cookie)) is cookie
+
+    def remove(self, cookie: _Cookie) -> None:
+        """Drop the live cookie with the key of `cookie`, if there is one."""
+        old = self.live.pop(_key(cookie), None)
+        if old is not None:
+            self.count[old.domain] -= 1
+
+    def shadows_secure(self, cookie: _Cookie) -> bool:
+        """RFC 6265bis 5.7: an insecure response leaves secure cookies alone.
+
+        It cannot set, overwrite or delete a cookie whose name matches a
+        `Secure` one on an overlapping domain and path.
+        """
+        return any(
+            self._is_live(old)
+            and (
+                _domain_match(old.domain, cookie.domain)
+                or _domain_match(cookie.domain, old.domain)
+            )
+            and _path_match(cookie.path, old.path)
+            for old in self.secure.get(cookie.name, ())
+        )
+
+    def add(self, cookie: _Cookie, *, insecure: bool) -> None:
+        """Add `cookie`; past a limit, evict as RFC 6265bis 5.7 says.
+
+        Expired cookies are already gone. Then the oldest cookie that is not
+        `Secure` goes, then (for a secure response only) the oldest `Secure`
+        one. When nothing else may go, the new cookie itself is dropped.
+        """
+        self._insert(cookie)
+        while self.count[cookie.domain] > MAX_PER_DOMAIN:
+            self._evict(cookie.domain, cookie, insecure)
+        while len(self.live) > MAX_COOKIES:
+            self._evict(None, cookie, insecure)
+
+    def _oldest(self, scope: str | None, secure: bool, new: _Cookie) -> _Cookie | None:
+        queue = self.queues.get((scope, secure))
+        while queue:
+            oldest = queue[0]
+            if self._is_live(oldest):
+                # The new cookie is the youngest: first in its queue only
+                # when it is alone there.
+                return None if oldest is new else oldest
+            queue.popleft()
+        return None
+
+    def _evict(self, scope: str | None, new: _Cookie, insecure: bool) -> None:
+        victim = self._oldest(scope, False, new)
+        if victim is None and not insecure:
+            victim = self._oldest(scope, True, new)
+        self.remove(victim if victim is not None else new)
+
+    def snapshot(self) -> tuple[_Cookie, ...]:
+        return tuple(self.live.values())
+
+
 class CookieJar(Mapping[str, str]):
     """Cookies kept between requests, scoped by domain, path, `Secure` and expiry.
 
@@ -208,38 +326,30 @@ class CookieJar(Mapping[str, str]):
             self._cookies = ()
 
     def _put(self, cookie: _Cookie, *, delete: bool, insecure: bool) -> None:
+        self._apply([(cookie, delete)], insecure=insecure)
+
+    def _apply(
+        self, changes: Iterable[tuple[_Cookie, bool]], *, insecure: bool
+    ) -> None:
+        """Apply `(cookie, delete)` changes as one new snapshot.
+
+        The snapshot is copied once per call, not once per cookie, and the
+        copy is indexed, so a response with many `Set-Cookie` lines costs
+        time linear in the jar and the lines. `insecure`: the response came
+        over a channel that is not secure; it never sets, replaces, removes
+        or evicts a `Secure` cookie.
+        """
         with self._lock:
-            if insecure and self._shadows_secure(cookie):
-                return
-            now = time.time()
-            kept = [
-                c
-                for c in self._cookies
-                if not (
-                    c.name == cookie.name
-                    and c.domain == cookie.domain
-                    and c.path == cookie.path
-                )
-                and (c.expires is None or c.expires > now)  # expired ones go
-            ]
-            if not delete:
+            edit = _Edit(self._cookies, time.time())
+            for cookie, delete in changes:
+                if insecure and edit.shadows_secure(cookie):
+                    continue
+                edit.remove(cookie)
+                if delete:
+                    continue
                 self._order += 1
-                kept.append(replace(cookie, order=self._order))
-                # Bounded: past the limits the oldest go (the snapshot is
-                # in the order the cookies were set).
-                domain = cookie.domain
-                extra = sum(c.domain == domain for c in kept) - MAX_PER_DOMAIN
-                if extra > 0:
-                    trimmed = []
-                    for c in kept:
-                        if extra > 0 and c.domain == domain:
-                            extra -= 1
-                        else:
-                            trimmed.append(c)
-                    kept = trimmed
-                if len(kept) > MAX_COOKIES:
-                    kept = kept[len(kept) - MAX_COOKIES :]
-            self._cookies = tuple(kept)
+                edit.add(replace(cookie, order=self._order), insecure=insecure)
+            self._cookies = edit.snapshot()
 
     # -- the wire -------------------------------------------------------------
 
@@ -250,6 +360,7 @@ class CookieJar(Mapping[str, str]):
         """
         host = host.lower()
         now = time.time()
+        changes: list[tuple[_Cookie, bool]] = []
         for line in lines:
             parsed = parse_set_cookie(line)
             if parsed is None:
@@ -260,24 +371,9 @@ class CookieJar(Mapping[str, str]):
             gone = cookie.value == "" or (
                 cookie.expires is not None and cookie.expires <= now
             )
-            self._put(cookie, delete=gone, insecure=not secure)
-
-    def _shadows_secure(self, cookie: _Cookie) -> bool:
-        """RFC 6265bis 5.7: an insecure response leaves secure cookies alone.
-
-        It cannot set, overwrite or delete a cookie whose name matches a
-        `Secure` one on an overlapping domain and path. Called under the lock.
-        """
-        return any(
-            old.secure
-            and old.name == cookie.name
-            and (
-                _domain_match(old.domain, cookie.domain)
-                or _domain_match(cookie.domain, old.domain)
-            )
-            and _path_match(cookie.path, old.path)
-            for old in self._cookies
-        )
+            changes.append((cookie, gone))
+        if changes:
+            self._apply(changes, insecure=not secure)
 
     def cookies_for(self, host: str, path: str, secure: bool) -> list[tuple[str, str]]:
         """The (name, value) pairs a request to `host`/`path` carries, in RFC order."""
@@ -334,7 +430,11 @@ def _from_line(
     lowered = name.lower()
     if lowered.startswith("__secure-") and not secure:
         return None
-    raw_domain = attributes.get("domain", "").lstrip(".").lower()
+    raw_domain = attributes.get("domain", "").lower()
+    if raw_domain.startswith("."):  # one leading dot is dropped (RFC 6265 5.2.3)
+        raw_domain = raw_domain[1:]
+        if raw_domain.startswith("."):
+            return None
     path = attributes.get("path", "")
     if not path or not path.startswith("/"):
         path = _default_path(request_path)

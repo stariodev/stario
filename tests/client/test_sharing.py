@@ -332,17 +332,17 @@ def test_an_insecure_response_cannot_replace_a_secure_cookie_set_meanwhile(
     its write: the insecure write must still lose.
     """
     jar = CookieJar()
-    original = CookieJar._put
+    original = CookieJar._apply
     raced = False
 
-    def put(self: CookieJar, *args: Any, **kwargs: Any) -> None:
+    def apply(self: CookieJar, *args: Any, **kwargs: Any) -> None:
         nonlocal raced
         if not raced:
             raced = True  # another loop wins the race, just before this write
             jar.store("example.com", "/", True, ["sid=secure; Secure"])
         original(self, *args, **kwargs)
 
-    monkeypatch.setattr(CookieJar, "_put", put)
+    monkeypatch.setattr(CookieJar, "_apply", apply)
     jar.store("example.com", "/", False, ["sid=plain"])
     assert jar.cookies_for("example.com", "/", True) == [("sid", "secure")]
 
