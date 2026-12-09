@@ -19,7 +19,9 @@ import codecs
 import concurrent.futures.thread  # noqa: F401  (see below)
 import socket
 import ssl
+import sys
 from asyncio.sslproto import SSLProtocol
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -37,6 +39,10 @@ _MAX_CONNECT_HEAD = 16 * 1024
 # Bytes a server may send before the protocol object takes the socket over
 # (an HTTP/2 server's first SETTINGS is a few dozen).
 _MAX_EARLY = 1024 * 1024
+
+# An address that has not answered after this many seconds keeps trying while
+# the next one starts (RFC 8305 recommends 250 ms).
+ATTEMPT_DELAY = 0.25
 
 # How a route speaks HTTP: by ALPN over TLS (h2 when the server picks it),
 # HTTP/1.1 only, or HTTP/2 with prior knowledge (cleartext_http2).
@@ -152,31 +158,108 @@ async def _resolve(
     return addresses
 
 
+def _interleave(addresses: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Addresses with the families taking turns, the first family first (RFC 8305)."""
+    families: dict[int, list[tuple[int, str]]] = {}
+    for entry in addresses:
+        families.setdefault(entry[0], []).append(entry)
+    if len(families) < 2:
+        return addresses
+    out: list[tuple[int, str]] = []
+    rows = list(families.values())
+    for i in range(max(len(row) for row in rows)):
+        out.extend(row[i] for row in rows if i < len(row))
+    return out
+
+
+async def _connect(
+    loop: asyncio.AbstractEventLoop, family: int, address: str, port: int
+) -> tuple[asyncio.Transport, _Dial, str]:
+    dial = _Dial(loop)
+    transport, _ = await loop.create_connection(
+        lambda: dial, address, port, family=family
+    )
+    return transport, dial, address
+
+
+def _drop(task: asyncio.Task[tuple[asyncio.Transport, _Dial, str]]) -> None:
+    """An attempt nobody waits for any more: close what it opened."""
+    if not task.cancelled() and task.exception() is None:
+        task.result()[0].abort()
+
+
 async def _tcp(
     loop: asyncio.AbstractEventLoop, host: str, port: int, span: Any
 ) -> tuple[asyncio.Transport, _Dial]:
-    """A TCP connection to the first address that answers (in DNS order)."""
+    """A TCP connection to the first address that answers.
+
+    Addresses are tried in DNS order with the families taking turns. An
+    address that fails gives way to the next at once; one that does not
+    answer within `ATTEMPT_DELAY` keeps trying while the next one starts
+    (RFC 8305, "Happy Eyeballs"), so one dead address does not use up
+    `connect_timeout`. The first connection wins and the others are dropped.
+    """
+    addresses = _interleave(await _resolve(loop, host, port, span))
     errors: list[str] = []
-    for family, address in await _resolve(loop, host, port, span):
-        dial = _Dial(loop)
+    won: tuple[asyncio.Transport, _Dial, str] | None = None
+    if len(addresses) == 1:  # the common case: no task, no race
+        family, address = addresses[0]
         try:
-            transport, _ = await loop.create_connection(
-                lambda dial=dial: dial, address, port, family=family
-            )
+            won = await _connect(loop, family, address, port)
         except OSError as exc:
             errors.append(f"{address}: {exc.strerror or exc}")
-            continue
-        if span is not None:
-            span.event(
-                "client.connect",
-                {"network.peer.address": address, "network.peer.port": port},
+        addresses = []
+    waiting = deque(addresses)
+    attempts: dict[asyncio.Task[tuple[asyncio.Transport, _Dial, str]], str] = {}
+    try:
+        while won is None and (waiting or attempts):
+            if waiting:
+                family, address = waiting.popleft()
+                attempts[loop.create_task(_connect(loop, family, address, port))] = (
+                    address
+                )
+            done, _ = await asyncio.wait(
+                attempts,
+                timeout=ATTEMPT_DELAY if waiting else None,
+                return_when=asyncio.FIRST_COMPLETED,
             )
-        return transport, dial
-    raise ConnectError(
-        f"Could not connect to {host}:{port} ({'; '.join(errors) or 'no address'})",
-        context={"host": host, "port": port},
-        help_text="Check that the server is running and that the port is right.",
-    )
+            fatal: BaseException | None = None
+            for task in done:
+                address = attempts.pop(task)
+                exc = None if task.cancelled() else task.exception()
+                if task.cancelled():
+                    errors.append(f"{address}: cancelled")
+                elif exc is None:
+                    if won is None:
+                        won = task.result()
+                    else:
+                        task.result()[0].abort()  # two answered in one turn
+                elif isinstance(exc, OSError):
+                    errors.append(f"{address}: {exc.strerror or exc}")
+                else:
+                    fatal = fatal or exc
+            if fatal is not None:
+                if won is not None:
+                    won[0].abort()
+                    won = None
+                raise fatal
+    finally:
+        for task in attempts:
+            task.cancel()
+            task.add_done_callback(_drop)
+    if won is None:
+        raise ConnectError(
+            f"Could not connect to {host}:{port} ({'; '.join(errors) or 'no address'})",
+            context={"host": host, "port": port},
+            help_text="Check that the server is running and that the port is right.",
+        )
+    transport, dial, address = won
+    if span is not None:
+        span.event(
+            "client.connect",
+            {"network.peer.address": address, "network.peer.port": port},
+        )
+    return transport, dial
 
 
 async def _tunnel(
@@ -252,6 +335,10 @@ class _LeanSSLProtocol(SSLProtocol):
 
 
 _BASE_START_TLS = asyncio.BaseEventLoop.start_tls
+# The steps below copy asyncio's and set two private attributes. They were
+# read against CPython 3.12 to 3.15; a later Python takes asyncio's own
+# `start_tls` (256 KiB more per connection) until its source is read too.
+_LEAN_TLS = sys.version_info < (3, 16)
 
 
 async def _start_tls(
@@ -268,7 +355,8 @@ async def _start_tls(
     (uvloop's TLS layer allocates its buffer without writing it) runs that.
     """
     if (
-        not isinstance(loop, asyncio.BaseEventLoop)
+        not _LEAN_TLS
+        or not isinstance(loop, asyncio.BaseEventLoop)
         or type(loop).start_tls is not _BASE_START_TLS  # a loop's own TLS
         or not getattr(transport, "_start_tls_compatible", False)
     ):

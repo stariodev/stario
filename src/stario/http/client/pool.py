@@ -190,16 +190,17 @@ class LoopState:
         connection with a free stream; else wait for one being opened (or
         for its first SETTINGS), else open one. Over every limit, wait.
         """
-        if route.mode == H1_ONLY:
-            self.kinds[key] = "h1"
-        elif route.mode == PRIOR:
-            self.kinds[key] = "h2"
+        fixed = "h1" if route.mode == H1_ONLY else "h2" if route.mode == PRIOR else None
         while True:
             if self.closed:
                 raise ClientError(
                     "This transport is closed on this event loop.",
                     help_text="Keep the client open while requests run.",
                 )
+            # Set on every turn: an origin with no connection left is forgotten.
+            self.routes[key] = route
+            if fixed is not None:
+                self.kinds[key] = fixed
             kind = self.kinds.get(key)
             if kind != "h1":
                 pending: asyncio.Future[None] | None = None
@@ -349,6 +350,13 @@ class LoopState:
             self.open[key] = count
         else:
             self.open.pop(key, None)
+            if not self.waiters.get(key) and key not in self.dialing:
+                # The last connection to this origin is gone and nobody waits
+                # for one: forget the origin, or a program that calls many
+                # hosts would keep an entry for each of them for good.
+                self.waiters.pop(key, None)
+                self.kinds.pop(key, None)
+                self.routes.pop(key, None)
         self._wake_one(key)
 
     def release(self, protocol: ClientProtocol) -> None:

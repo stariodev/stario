@@ -5,8 +5,10 @@ from __future__ import annotations
 import codecs
 import zlib
 from asyncio import get_running_loop, sleep
+from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator
 from datetime import timedelta
+from functools import lru_cache
 from http import HTTPStatus
 from typing import Any, Protocol, Self
 from urllib.parse import urlsplit
@@ -136,12 +138,35 @@ class Body(Protocol):
 
 
 def _charset(headers: Headers) -> str:
+    """The text encoding a response names; `utf-8` for none or one Python cannot use.
+
+    The name comes from the server, so it is never trusted: an unknown
+    name, a codec that is not a text encoding (`zlib`, `hex`), and one that
+    cannot decode with replacement (`idna`, `undefined`) all mean UTF-8.
+    """
     if ct := headers.get("content-type"):
         for part in ct.split(";")[1:]:
             key, _, value = part.strip().partition("=")
             if key.lower() == "charset" and value:
-                return value.strip()
+                name = value.strip().strip("\"'").lower()
+                if name in ("utf-8", "utf8"):
+                    return "utf-8"
+                return _text_encoding(name[:64])
     return "utf-8"
+
+
+@lru_cache(maxsize=64)
+def _text_encoding(name: str) -> str:
+    try:
+        info = codecs.lookup(name)
+        if not getattr(info, "_is_text_encoding", True):
+            return "utf-8"
+        # Proves the codec decodes any bytes with replacement, whole and in steps.
+        b"\xff\x00a".decode(info.name, errors="replace")
+        codecs.getincrementaldecoder(info.name)(errors="replace").decode(b"\xffa")
+    except (LookupError, ValueError, TypeError):
+        return "utf-8"
+    return info.name
 
 
 class _Decoder:
@@ -240,6 +265,7 @@ class Response:
         "_ended",
         "_events",
         "_idle",
+        "_line_queue",
         "_lines",
         "_lines_decoder",
         "_reading",
@@ -283,7 +309,8 @@ class Response:
         # Read but not yet handed out: a reader that stops and starts again
         # loses nothing (input the decoder holds, a partial event or line).
         self._events: EventReader | None = None
-        self._lines = ""
+        self._lines: list[str] = []  # the pieces of the line not yet ended
+        self._line_queue: deque[str] = deque()  # whole lines not yet handed out
         self._lines_decoder: codecs.IncrementalDecoder | None = None
 
     # -- the body -------------------------------------------------------------
@@ -312,7 +339,8 @@ class Response:
             if limit is not None and size > limit:
                 raise ResponseTooLarge(
                     f"The response body is larger than max_response_bytes ({limit} bytes)",
-                    context={"url": self.url},
+                    # Without the query: it may carry a key.
+                    context={"url": self.url.partition("?")[0]},
                     help_text="Raise max_response_bytes, or read it with client.stream().",
                 )
             parts.append(piece)
@@ -391,25 +419,36 @@ class Response:
             for line in lines:
                 yield line.removesuffix("\r")
             return
+        queue = self._line_queue
         while True:
             self._check_loop()  # before the buffered lines are touched
             if self._lines_decoder is None:
                 self._lines_decoder = codecs.getincrementaldecoder(
                     _charset(self.headers)
                 )(errors="replace")
-            line, sep, rest = self._lines.partition("\n")
-            if sep:
-                self._lines = rest
-                yield line.removesuffix("\r")
+            if queue:
+                yield queue.popleft()
                 continue
             chunk = await self._next_piece()
             if chunk is None:
-                tail = self._lines + self._lines_decoder.decode(b"", final=True)
-                self._lines = ""
+                self._lines.append(self._lines_decoder.decode(b"", final=True))
+                tail = "".join(self._lines)
+                self._lines = []
                 if tail:
                     yield tail.removesuffix("\r")
                 return
-            self._lines += self._lines_decoder.decode(chunk)
+            # Each character is looked at once: a piece is split into its
+            # lines in one pass, and the open line is kept as pieces.
+            first, *more = self._lines_decoder.decode(chunk).split("\n")
+            if not more:
+                if first:
+                    self._lines.append(first)
+                continue
+            self._lines.append(first)
+            queue.append("".join(self._lines).removesuffix("\r"))
+            last = more.pop()
+            queue.extend(line.removesuffix("\r") for line in more)
+            self._lines = [last] if last else []
 
     async def iter_events(
         self, *, max_event_bytes: int = MAX_EVENT_BYTES
@@ -538,9 +577,9 @@ class Response:
 
     @property
     def is_redirect(self) -> bool:
-        return (
-            self.status_code in REDIRECT_STATUSES
-            and self.headers.get("location") is not None
+        # An empty Location names no target: following it would repeat the request.
+        return self.status_code in REDIRECT_STATUSES and bool(
+            (self.headers.get("location") or "").strip()
         )
 
     @property

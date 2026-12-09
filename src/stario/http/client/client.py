@@ -7,6 +7,7 @@ cookie jar and reads bodies under `max_response_bytes`.
 
 from __future__ import annotations
 
+import re
 import sys
 import unicodedata
 from asyncio import get_running_loop
@@ -71,6 +72,11 @@ _QUERY_SAFE = freeze("".join(chr(c) for c in range(0x21, 0x7F)))
 # differently: `faß.de` would reach `fass.de` here and `xn--fa-hia.de` there.
 _IDNA_AMBIGUOUS = freeze(frozenset("\u00df\u03c2\u200c\u200d"))
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+# A host as it goes on the wire, with an optional port: a DNS name or IPv4
+# address, or an IPv6 address in brackets (urlsplit has checked its form).
+_WIRE_HOST = re.compile(
+    r"(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._~-]+)?\])(?::[0-9]*)?"
+)
 USER_AGENT = freeze(f"stario/{__version__}")
 # Default-ignorable code points (Unicode DerivedCoreProperties) besides the
 # format characters (category Cf): IDNA drops them, so `ho\u200bst` would
@@ -172,6 +178,11 @@ def urllib_absolute_url(url: str, params: Sequence[QueryParamInput | None] = ())
             )
         host = hostname.encode("idna").decode("ascii")
         netloc = host if parts.port is None else f"{host}:{parts.port}"
+    if not _WIRE_HOST.fullmatch(netloc):
+        raise ValueError(
+            f"Invalid host in {url!r}: use a DNS name, an IP address, or the "
+            "xn-- form of an international name."
+        )
     path = quote(parts.path or "/", safe=_PATH_SAFE)
     query = _with_params(quote(parts.query, safe=_QUERY_SAFE), params)
     return urlunsplit((parts.scheme, netloc, path, query, ""))
@@ -633,7 +644,8 @@ class Client(metaclass=Shared):
                 if len(history) >= self.max_redirects:
                     raise ClientError(
                         f"Too many redirects. Exceeded configured limit of {self.max_redirects}.",
-                        context={"url": hop.url},
+                        # Without the query: it may carry a key.
+                        context={"url": hop.url.partition("?")[0]},
                         help_text="Raise max_redirects, or pass follow_redirects=False to see the redirect.",
                     )
                 await self._read_whole(response)
