@@ -229,18 +229,36 @@ def test_a_domain_that_names_the_host_makes_a_domain_cookie() -> None:
 # -- secrets in messages ----------------------------------------------------
 
 
-def test_a_proxy_password_with_a_slash_does_not_move_the_host() -> None:
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://admin:1234/5678@proxy:3128",  # a password with an unencoded `/`
+        "http://u:p?a#b@proxy.example:8080",  # ... with `?` and `#`
+        "http://proxy:3128/?x=@y",  # an `@` in a query: must not move the host
+        "http://proxy:3128/path",  # a proxy URL has no path
+    ],
+)
+def test_a_proxy_url_that_could_move_the_host_is_refused(url: str) -> None:
+    from stario.http.client.proxy import Proxy
+
+    with pytest.raises(ValueError, match="proxy") as caught:
+        Proxy(url)
+    for secret in ("1234", "5678", "u:p", "admin"):
+        assert secret not in str(caught.value)
+
+
+def test_a_proxy_password_encoded_or_with_a_raw_at_is_read() -> None:
     import base64
 
     from stario.http.client.proxy import Proxy
 
-    proxy = Proxy("http://admin:1234/5678@proxy:3128")
+    proxy = Proxy("http://admin:1234%2F5678@proxy:3128/")
     assert (proxy.host, proxy.port) == ("proxy", 3128)
     assert proxy.url == "http://proxy:3128"
     assert proxy.authorization == b"Basic " + base64.b64encode(b"admin:1234/5678")
-    other = Proxy("http://u:p?a#b@proxy.example:8080")
-    assert (other.host, other.port) == ("proxy.example", 8080)
-    assert other.authorization == b"Basic " + base64.b64encode(b"u:p?a#b")
+    other = Proxy("http://u:p@ss@[::1]:8080")
+    assert (other.host, other.port) == ("::1", 8080)
+    assert other.authorization == b"Basic " + base64.b64encode(b"u:p@ss")
 
 
 def test_a_bad_proxy_url_is_shown_without_its_credentials() -> None:
@@ -255,6 +273,52 @@ def test_a_bad_proxy_url_is_shown_without_its_credentials() -> None:
 def test_no_http_proxy_from_the_environment_under_cgi(name: str) -> None:
     rules = ProxyRules(None, True, {name: "http://attacker:1", "REQUEST_METHOD": "GET"})
     assert rules.for_origin("http", "example.com", 80) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://bob:hun#ter2@h/",
+        "https://bob:hun?ter2@h/",
+        "https://bob:hun/ter2@h/",
+        "//bob:hun#ter2@evil.example/",
+    ],
+)
+def test_a_password_that_ends_the_authority_early_is_not_shown(url: str) -> None:
+    from stario.http.client.client import absolute_url, shown_url
+
+    assert "ter2" not in shown_url(url)
+    assert "hun" not in shown_url(url)
+    with pytest.raises(ValueError, match="invalid port") as caught:
+        absolute_url(url if url.startswith("https") else "https:" + url)
+    assert "hun" not in str(caught.value)
+    assert "ter2" not in str(caught.value)
+
+
+def test_an_at_sign_in_a_path_is_not_taken_for_credentials() -> None:
+    from stario.http.client.client import shown_url
+
+    assert shown_url("https://registry.npmjs.org/@types/node?k=1") == (
+        "https://registry.npmjs.org/@types/node"
+    )
+    assert shown_url("https://[::1]:8/x@y") == "https://[::1]:8/x@y"
+
+
+@pytest.mark.parametrize(
+    "segment",
+    ["%252e%252e", "..%2500", "..%2520", "%2e%2e%09", "..%00", ".. ", "..;x"],
+)
+def test_a_near_dot_segment_is_a_dot_segment(segment: str) -> None:
+    from stario.http.client.client import _dot_segment
+
+    assert _dot_segment(segment)
+
+
+@pytest.mark.parametrize("segment", ["a%252fb", "%25", "..hidden", "a.b"])
+def test_an_ordinary_segment_is_not_a_dot_segment(segment: str) -> None:
+    from stario.http.client.client import _dot_segment
+
+    assert not _dot_segment(segment)
 
 
 _SECRET_URLS = [

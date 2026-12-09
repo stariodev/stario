@@ -37,6 +37,19 @@ class Proxy:
         raw = url.strip()
         if "://" not in raw:
             raw = f"http://{raw}"  # `host:port`, as curl and Go accept it
+        given = urlsplit(raw)
+        if "@" in given.path + given.query + given.fragment:
+            # A password with an unencoded `/`, `?` or `#`, or an `@` in a
+            # path: the two read the same, so neither is guessed at.
+            raise ValueError(
+                f"The proxy {shown!r} has an `@` after its host part. "
+                "Percent-encode `/`, `?`, `#` and `@` in the user and password."
+            )
+        if given.path not in ("", "/") or given.query or given.fragment:
+            raise ValueError(
+                f"The proxy {shown!r} has a path, query or fragment; "
+                "write it as http://[user:password@]host[:port]."
+            )
         scheme, _, rest = raw.partition("://")
         if "@" in rest:
             # The user and password are everything before the last `@`: a

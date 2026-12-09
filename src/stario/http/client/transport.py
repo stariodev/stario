@@ -542,7 +542,12 @@ class Transport(metaclass=Shared):
                     f"Invalid host {host!r} in {_shown(request.url)!r}: use a DNS name, "
                     "an IP address, or the xn-- form of an international name."
                 )
-        port = parts.port
+        try:
+            port = parts.port
+        except ValueError:
+            raise ValueError(
+                f"The URL {_shown(request.url)!r} has an invalid port."
+            ) from None
         if port == 0:
             raise ValueError(
                 f"The URL {_shown(request.url)!r} names port 0; no server listens there."

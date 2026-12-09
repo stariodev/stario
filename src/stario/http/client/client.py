@@ -109,14 +109,26 @@ def shown_url(url: str) -> str:
 
     Messages reach logs and spans, and all three may carry a key.
     """
-    head = url.partition("?")[0].partition("#")[0]
-    if "@" not in head:
-        return head
-    # Whatever the form (`https://`, `https:/`, `https:`, `//`, none):
-    # everything up to the last `@` goes, after the scheme and slashes.
-    lead = _LEAD.match(head)
+    # Whatever the form (`https://`, `https:/`, `https:`, `//`, none).
+    lead = _LEAD.match(url)
     assert lead is not None
-    return f"{lead.group()}***@{head.rpartition('@')[2]}"
+    start = lead.end()
+    rest = url[start:]
+    cut = len(rest)
+    for mark in "/\\?#":
+        found = rest.find(mark)
+        if found != -1:
+            cut = min(cut, found)
+    authority, tail = rest[:cut], rest[cut:].partition("?")[0].partition("#")[0]
+    if "@" in authority:
+        authority = "***@" + authority.rpartition("@")[2]
+    elif "@" in rest:
+        # A password with an unencoded `/`, `?` or `#` ends the authority
+        # early (`bob:hun#ter2@h`); a port that is not a number gives it away.
+        port = authority.rpartition(":")[2] if ":" in authority else ""
+        if port and not port.isdigit() and not authority.endswith("]"):
+            return f"{lead.group()}***"
+    return f"{lead.group()}{authority}{tail}"
 
 
 def _refuse_controls(url: str) -> None:
@@ -184,7 +196,11 @@ def urllib_absolute_url(url: str, params: Sequence[QueryParamInput | None] = ())
             f"The URL {shown_url(url)!r} carries credentials; send them in a header "
             "(Client(headers=...), or the `bearer` middleware)."
         )
-    if parts.port == 0:
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError(f"The URL {shown_url(url)!r} has an invalid port.") from None
+    if port == 0:
         raise ValueError(
             f"The URL {shown_url(url)!r} names port 0; no server listens there."
         )
@@ -203,7 +219,7 @@ def urllib_absolute_url(url: str, params: Sequence[QueryParamInput | None] = ())
                 "its xn-- form instead."
             )
         host = hostname.encode("idna").decode("ascii")
-        netloc = host if parts.port is None else f"{host}:{parts.port}"
+        netloc = host if port is None else f"{host}:{port}"
     if not _WIRE_HOST.fullmatch(netloc):
         raise ValueError(
             # Without the query: it may carry a key.
