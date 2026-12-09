@@ -207,6 +207,9 @@ def test_a_context_that_does_not_verify_is_allowed_but_warned_about() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)  # PROTOCOL_TLS itself
         bare = ssl.SSLContext(ssl.PROTOCOL_TLS)  # CERT_NONE, no host check
+        # A Python built with OpenSSL's own defaults (the CI runner's 3.14.4)
+        # leaves the floor at MINIMUM_SUPPORTED, which the transport refuses.
+        bare.minimum_version = ssl.TLSVersion.TLSv1_2
     with pytest.warns(UserWarning, match=r"does not check certificates.*tls_context"):
         Transport(tls=bare)
     names_only = tls_context()

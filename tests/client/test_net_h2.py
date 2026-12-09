@@ -203,6 +203,9 @@ async def test_a_context_without_alpn_is_http11(certs: Certs) -> None:
     import ssl
 
     context = ssl.create_default_context(cafile=certs.ca)
+    # A Python built with OpenSSL's own defaults (the CI runner's 3.14.4)
+    # leaves the floor at MINIMUM_SUPPORTED, which the transport refuses.
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     async with (
         serve_app(tag_app(), tls=certs.server_context()) as served,
         Client(

@@ -362,7 +362,7 @@ async def _tls(
             f"{exc.verify_message or exc.reason}",
             context={"host": destination.host},
             help_text="For a server with a private CA, pass "
-            "tls=ssl.create_default_context(cafile=...) to the Transport. "
+            "tls=stario.http.client.tls_context(cafile=...) to the Transport. "
             "Verification is never switched off by a flag.",
         ) from exc
     except (ssl.SSLError, OSError) as exc:
