@@ -91,6 +91,10 @@ so one that adds a credential must check `request.left_origin`; the
 - **Error messages and contexts carry a URL without its query string,**
   which may hold a key, and without credentials; a proxy URL is shown
   without its user and password.
+- **A proxy URL is `http://[user:password@]host[:port]`.** One with a
+  path, a query, or an `@` after its host is refused, so a password with
+  an unencoded `/`, `?` or `#` can never move the proxy to another host.
+  Percent-encode those characters in the user and password.
 - **A response cut short is an error.** A connection that is lost (a
   reset) in the middle of a body with no length fails the response; only
   a clean close ends such a body. An interim (1xx) response has no body,
