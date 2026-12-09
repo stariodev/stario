@@ -267,8 +267,9 @@ cdef bytes H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 # runs on and its writes go nowhere. A ``w.write()`` that comes later than
 # this after the client left cancels the handler: it writes on without
 # checking ``c.disconnected``, and would otherwise run (and hold an HTTP/2
-# stream slot) for ever. The default graceful shutdown timeout. A handler
-# that only works, or ends with ``respond()`` / ``end()``, is never cut.
+# stream slot) for ever. It equals the default graceful shutdown timeout.
+# A handler that only works, or ends with ``respond()`` / ``end()``, is
+# never cut.
 cdef double GONE_WRITE_GRACE = 5.0
 cdef object _settings_lock = Lock()
 cdef object _asyncio_Task = asyncio.Task
@@ -3205,8 +3206,11 @@ cdef class CHttpProtocol(HttpConnection):
             # queue to bound: the stream holds no handler, its exchange
             # recycles at the close, and nghttp2 already caps open streams.
             # So one connection holds at most H2_MAX_CONCURRENT open streams
-            # plus H2_MAX_CONCURRENT handlers. Only resets fill the count
-            # past the open streams, so the refusal draws from their budget.
+            # plus H2_MAX_CONCURRENT handlers. Only handlers that outlive
+            # their stream (a reset, or work after the response) fill the
+            # count past the open streams; each refusal draws from the reset
+            # budget, so a client that keeps sending into a full count ends
+            # with GOAWAY, as Go closes a connection whose queue overflows.
             self._h2_reject_stream(ex._h2_stream_id, NGHTTP2_REFUSED_STREAM)
             self._h2_count_abandoned_stream()
             self._h2_send()
