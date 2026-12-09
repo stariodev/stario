@@ -44,6 +44,9 @@ cdef enum:
     PATH_OPTIONS_STAR = 16
 
 cdef int _fold_header_name(object name, char* buf, Py_ssize_t* out_n) except -1
+# 256 bytes: nonzero for an RFC 9110 tchar (the lowercase byte), 0 otherwise.
+# Filled at import; the client checks request methods and names with it.
+cdef const uint8_t* header_name_table() noexcept
 cdef object _intern_name(const char* src, size_t n)
 cdef object _encode_name(str name)
 cdef bint host_value_ok(const char* value, size_t n) noexcept

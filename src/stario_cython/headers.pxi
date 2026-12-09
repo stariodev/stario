@@ -97,6 +97,7 @@ cdef extern from *:
     ) except -1
     int stario_header_value_ok(const unsigned char* p, Py_ssize_t n) noexcept
     void stario_hdr_lower_init() noexcept
+    const uint8_t stario_hdr_lower[256]
 
 
 # Open-addressed name→index table: 0 is empty, else the intern index + 1.
@@ -195,6 +196,10 @@ stario_hdr_lower_init()
 
 cdef int _fold_header_name(object name, char* buf, Py_ssize_t* out_n) except -1:
     return stario_fold_header_name(name, buf, <Py_ssize_t>HEADER_NAME_STACK, out_n)
+
+
+cdef const uint8_t* header_name_table() noexcept:
+    return stario_hdr_lower
 
 
 cdef inline int _intern_lookup(const char* src, size_t n) noexcept:

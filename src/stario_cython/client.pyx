@@ -1,6 +1,17 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, freethreading_compatible=True
 # cython: auto_pickle=False
-"""HTTP/1.1 client protocol: the request writer and an llhttp response parser.
+"""The native side of ``stario.http.client``.
+
+- ``ClientProtocol``: HTTP/1.1, the request writer and an llhttp response
+  parser.
+- ``H2Connection`` / ``H2Stream``: HTTP/2 on an nghttp2 client session.
+- ``Deadline``: one request's deadlines.
+- ``EventReader``: the server-sent events reader behind ``iter_events``.
+- ``check_request``, ``plain_url``, ``split_plain``: the checks and the
+  plain-URL split every request runs.
+
+The process-wide immortal helpers (``freeze``, ``freeze_code``, ``Shared``)
+are in ``stario_cython.exchange``.
 
 ``ClientProtocol`` is an ``asyncio.Protocol`` for one connection. It needs
 only ``write``, ``close``, ``is_closing`` and (optionally) ``pause_reading``
@@ -16,11 +27,12 @@ due, so nothing is ever pipelined. The parser is strict (no lenient flags):
 Errors are reported as text in ``failure``; the Python layer raises
 ``ProtocolError`` with it. This module imports nothing from ``stario.http``.
 
-Both classes here are ``Ticked``: a loop's ``Connections`` tick compares
-their deadlines in C, as it does the server's. ``Deadline`` holds one
-request's (connect, exchange, idle) and cancels the waiting task when one
-passes; a pooled ``ClientProtocol`` closes itself after
-``idle_close_after`` seconds unused. No ``TimerHandle`` anywhere.
+``ClientProtocol``, ``H2Connection`` and ``Deadline`` are ``Ticked``: a
+loop's ``Connections`` tick compares their deadlines in C, as it does the
+server's. ``Deadline`` holds one request's (connect, exchange, idle) and
+cancels the waiting task when one passes; a pooled ``ClientProtocol``
+closes itself after ``idle_close_after`` seconds unused. No
+``TimerHandle`` anywhere.
 """
 
 from collections import deque
@@ -38,7 +50,7 @@ from cpython.bytearray cimport (
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
 from cpython.object cimport PyObject
 
-from stario_cython.exchange cimport Headers, Ticked
+from stario_cython.exchange cimport Headers, Ticked, header_name_table
 from stario_cython.llhttp cimport (
     HPE_OK,
     HPE_PAUSED,
@@ -90,6 +102,8 @@ cdef enum:
     # Status line bytes besides the reason phrase ("HTTP/1.1 200 " and CRLF).
     STATUS_LINE = 15
 
+# The server's default too (stario.http.request); kept here because this
+# module imports nothing from stario.http.
 DEFAULT_MAX_HEADER_BYTES = 64 * 1024
 
 # Which deadline of a ``Deadline`` passed.
@@ -114,8 +128,10 @@ cdef PyObject* _deque_type = <PyObject*>deque
 cdef inline object _new_deque():
     return PyObject_CallNoArgs(_deque_type)
 
-# Byte classes, filled once at import (under the import lock).
-cdef uint8_t _TOKEN[256]
+# Byte classes, filled once at import (under the import lock). A method or
+# field name is a token (RFC 9110 tchar): the server's own name table, so the
+# two sides accept the same names.
+cdef const uint8_t* _TOKEN = header_name_table()
 cdef uint8_t _VALUE[256]
 cdef uint8_t _TARGET[256]
 cdef uint8_t _AUTHORITY[256]
@@ -128,12 +144,7 @@ cdef uint8_t _QUERYCH[256]
 
 cdef void _init_tables() noexcept:
     cdef int i
-    cdef const char* tchar = (
-        b"!#$%&'*+-.^_`|~0123456789"
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-    )
     for i in range(256):
-        _TOKEN[i] = 0
         # field-value: VCHAR, SP, HTAB, obs-text. No CR, LF, NUL, DEL.
         _VALUE[i] = 1 if (i == 0x09 or (0x20 <= i <= 0x7E) or i >= 0x80) else 0
         # request-target: visible ASCII only, so no space and no control.
@@ -148,10 +159,6 @@ cdef void _init_tables() noexcept:
             0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x3B, 0x3D, 0x3A, 0x40,
         ) else 0
         _QUERYCH[i] = 1 if 0x21 <= i <= 0x7E and i != 0x23 and i != 0x5C else 0
-    i = 0
-    while tchar[i] != 0:
-        _TOKEN[<uint8_t>tchar[i]] = 1
-        i += 1
 
 
 _init_tables()
