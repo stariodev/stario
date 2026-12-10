@@ -20,6 +20,12 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
   and half seconds now add exactly, so a deadline on a tick boundary fires
   on that tick on every run, not one tick late on some hosts. `loop.time()`
   of a new loop is no longer near `time.monotonic()`.
+- **A lazy name no longer fails with "cannot import name ... from partially
+  initialized module" when threads load Stario at once** (Python 3.12 and
+  newer, free-threaded builds most). CPython's import deadlock check can
+  see a cycle that never existed and hand back a module another thread is
+  still running. Stario's lazy names now wait for that thread and import
+  again. A real circular import still fails as before.
 
 ## 5.11.0 - 2026-12-10
 
