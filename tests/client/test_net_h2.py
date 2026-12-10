@@ -31,7 +31,15 @@ from stario.http.compression import CompressionConfig
 from stario_cython.protocol import loop_connections
 from tests.client import h2peer as h2
 from tests.client.h2peer import Conn, H2Server, serve_h2
-from tests.client.net import Certs, Served, connect_proxy, serve_app, serve_raw, settle
+from tests.client.net import (
+    TIMER_SLACK,
+    Certs,
+    Served,
+    connect_proxy,
+    serve_app,
+    serve_raw,
+    settle,
+)
 
 pytestmark = pytest.mark.usefixtures("no_leaks")
 
@@ -647,7 +655,7 @@ async def test_a_silent_connection_is_pinged_and_closed() -> None:
             with pytest.raises(ProtocolError, match="PING"):
                 await r.body()
         took = loop.time() - started
-        assert 25.0 <= took <= 27.5
+        assert 25.0 - TIMER_SLACK <= took <= 27.5
 
 
 async def test_pings_answered_keep_a_quiet_stream_open() -> None:
@@ -718,7 +726,7 @@ async def test_a_deadline_resets_the_stream_and_keeps_the_connection(
         started = loop.time()
         with pytest.raises(TimeoutError):
             await api.get("/slow", params={"s": "3600"}, timeout=5.0)
-        assert 5.0 <= loop.time() - started <= 6.5
+        assert 5.0 - TIMER_SLACK <= loop.time() - started <= 6.5
         assert (await api.get("/tag", params={"id": "next"})).json()["id"] == "next"
         assert server.accepted == 1
 
@@ -880,8 +888,6 @@ async def test_connect_timeout_covers_waiting_for_the_first_settings() -> None:
             ):
                 await api.get("/")
             took = loop.time() - started
-            from tests.client.net import TIMER_SLACK
-
             assert 1.0 - TIMER_SLACK <= took <= 2.5
 
 

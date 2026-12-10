@@ -6,8 +6,8 @@ Each test failed on the reviewed commit. The HTTP/1.1 tests feed
 
 from __future__ import annotations
 
+import importlib.util
 import struct
-import sys
 import tracemalloc
 
 import pytest
@@ -860,7 +860,8 @@ LOOPS = [
     pytest.param(
         "uvloop",
         marks=pytest.mark.skipif(
-            sys.platform == "win32", reason="uvloop does not run on Windows"
+            importlib.util.find_spec("uvloop") is None,
+            reason="uvloop is not installed (Windows, and the wheel test images)",
         ),
     ),
 ]

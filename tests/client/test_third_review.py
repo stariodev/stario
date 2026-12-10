@@ -19,7 +19,15 @@ from stario.http.headers import Headers
 from stario.testing import TestClient
 from tests.client import h2peer as h2
 from tests.client.helpers import Canned
-from tests.client.net import Raw, connect_proxy, ok, read_request, serve_app, serve_raw
+from tests.client.net import (
+    TIMER_SLACK,
+    Raw,
+    connect_proxy,
+    ok,
+    read_request,
+    serve_app,
+    serve_raw,
+)
 
 # -- repr --------------------------------------------------------------------
 
@@ -385,7 +393,7 @@ async def test_leaving_a_testclient_stream_waits_for_the_handler_as_59_did() -> 
             async for _ in response.iter_bytes():
                 break
         assert log == ["cleanup done"]
-        assert 7 <= loop.time() - started < 8
+        assert 7 - TIMER_SLACK <= loop.time() - started < 8
 
 
 async def test_leaving_a_testclient_stream_cancels_the_handler_at_the_deadline() -> (
@@ -399,7 +407,7 @@ async def test_leaving_a_testclient_stream_cancels_the_handler_at_the_deadline()
             async for _ in response.iter_bytes():
                 break
         assert log == ["cancelled"]
-        assert 3 <= loop.time() - started < 3.5
+        assert 3 - TIMER_SLACK <= loop.time() - started < 3.5
 
 
 async def test_apptransport_keeps_its_short_grace() -> None:
@@ -412,7 +420,7 @@ async def test_apptransport_keeps_its_short_grace() -> None:
             async for _ in response.iter_bytes():
                 break
         assert log == ["cancelled"]
-        assert 5 <= loop.time() - started < 5.5
+        assert 5 - TIMER_SLACK <= loop.time() - started < 5.5
 
 
 # -- an upload does not hide a response that already arrived ---------------------

@@ -228,15 +228,38 @@ def _openssl(*args: str) -> None:
 def make_certs(path: Path) -> Certs:
     if shutil.which("openssl") is None:
         pytest.skip("openssl is not installed")
-    key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
-    _openssl(
-        "req", "-x509", *key, "-keyout", str(path / "ca.key"),
-        "-out", str(path / "ca.pem"), "-days", "2", "-subj", "/CN=Stario Test CA",
-        "-addext", "basicConstraints=critical,CA:TRUE",
-        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-    )  # fmt: skip
+    # A named curve: LibreSSL writes explicit parameters unless told, and
+    # OpenSSL 3 refuses a certificate whose key has them.
+    key = [
+        "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-pkeyopt", "ec_param_enc:named_curve", "-nodes",
+    ]  # fmt: skip
 
-    def leaf(name: str, san: str, *dates: str) -> None:
+    def self_signed(name: str, cn: str, extensions: str) -> None:
+        # A config of its own: OpenSSL 1.1's default one adds CA extensions
+        # to `req -x509`, and `-addext` then repeats them (an invalid
+        # certificate). Paths in an OpenSSL config use forward slashes: a
+        # backslash is an escape there (Windows).
+        cfg = path / f"{name}.cnf"
+        cfg.write_text(
+            "[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = ext\n"
+            f"[dn]\nCN = {cn}\n[ext]\n{extensions}"
+        )
+        _openssl(
+            "req", "-x509", "-sha256", *key, "-config", cfg.as_posix(),
+            "-keyout", str(path / f"{name}.key"), "-out", str(path / f"{name}.pem"),
+            "-days", "2",
+        )  # fmt: skip
+
+    self_signed(
+        "ca",
+        "Stario Test CA",
+        "basicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier = hash\n",
+    )
+
+    def leaf(name: str, san: str, dates: tuple[str, str] | None = None) -> None:
         ext = path / f"{name}.ext"
         ext.write_text(
             f"subjectAltName={san}\nbasicConstraints=critical,CA:FALSE\n"
@@ -247,28 +270,42 @@ def make_certs(path: Path) -> Certs:
             "req", *key, "-keyout", str(path / f"{name}.key"),
             "-out", str(path / f"{name}.csr"), "-subj", f"/CN={name}",
         )  # fmt: skip
+        if dates is None:
+            _openssl(
+                "x509", "-req", "-sha256", "-in", str(path / f"{name}.csr"),
+                "-CA", str(path / "ca.pem"), "-CAkey", str(path / "ca.key"),
+                "-CAcreateserial", "-out", str(path / f"{name}.pem"),
+                "-extfile", str(ext), "-days", "2",
+            )  # fmt: skip
+            return
+        # Fixed dates: `openssl ca -startdate/-enddate` works on OpenSSL 1.1,
+        # 3.x, 4.x and LibreSSL; `x509 -not_before` needs OpenSSL 3.4+, which
+        # the manylinux and macOS wheel test images do not have.
+        db = path / f"{name}-ca"
+        db.mkdir()
+        (db / "index.txt").write_text("")
+        (db / "serial").write_text("1000\n")
+        cfg = db / "ca.cnf"
+        cfg.write_text(
+            f"[ca]\ndefault_ca = test\n[test]\n"
+            f"database = {(db / 'index.txt').as_posix()}\n"
+            f"new_certs_dir = {db.as_posix()}\nserial = {(db / 'serial').as_posix()}\n"
+            "default_md = sha256\npolicy = any\nunique_subject = no\n"
+            "[any]\ncommonName = supplied\n"
+        )
         _openssl(
-            "x509", "-req", "-in", str(path / f"{name}.csr"),
-            "-CA", str(path / "ca.pem"), "-CAkey", str(path / "ca.key"),
-            "-CAcreateserial", "-out", str(path / f"{name}.pem"),
-            "-extfile", str(ext), *(dates or ("-days", "2")),
+            "ca", "-batch", "-notext", "-config", str(cfg),
+            "-cert", str(path / "ca.pem"), "-keyfile", str(path / "ca.key"),
+            "-in", str(path / f"{name}.csr"), "-out", str(path / f"{name}.pem"),
+            "-extfile", str(ext), "-startdate", dates[0], "-enddate", dates[1],
         )  # fmt: skip
 
     leaf("leaf", "DNS:localhost,IP:127.0.0.1")
     leaf("other", "DNS:other.test")
     leaf(
-        "expired",
-        "DNS:localhost,IP:127.0.0.1",
-        "-not_before",
-        "20200101000000Z",
-        "-not_after",
-        "20200102000000Z",
+        "expired", "DNS:localhost,IP:127.0.0.1", ("20200101000000Z", "20200102000000Z")
     )
-    _openssl(
-        "req", "-x509", *key, "-keyout", str(path / "self.key"),
-        "-out", str(path / "self.pem"), "-days", "2", "-subj", "/CN=localhost",
-        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-    )  # fmt: skip
+    self_signed("self", "localhost", "subjectAltName = DNS:localhost,IP:127.0.0.1\n")
     return Certs(path)
 
 
