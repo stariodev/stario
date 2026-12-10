@@ -1,8 +1,9 @@
 """HTTP testing: the production protocol on an in-memory connection, no port.
 
 `TestClient` is a `stario.Client` whose transport is the app
-(`AppTransport`): the client's HTTP/1.1 writer and parser on one end, the
-same `HttpProtocol` that `serve()` runs on the other. Routing, target
+(`AppTransport`): the client's HTTP/1.1 writer and parser (HTTP/2 with
+`TestClient(http2=True)`) on one end, the same `HttpProtocol` that
+`serve()` runs on the other. Routing, target
 validation (308 / 400), framing, compression, the request span,
 `c.disconnect`: all production code.
 
@@ -12,6 +13,9 @@ Public surface: `TestClient`, `TestResponse`, `TestStreamResponse`,
 `check_pages` / `check_page` (every HTML page checked for 5xx, broken links
 and duplicate ids).
 Tests need an async runner (for example pytest-asyncio).
+
+The 5.9 modules `cookies`, `encode`, `request`, `types` and `wire` still
+import, warn, and are removed in 6.0.
 """
 
 from typing import TYPE_CHECKING
@@ -59,8 +63,8 @@ install(
         "VirtualTimeLoop": "stario.testing.vtime",
     },
     # The submodules that read as attributes, as they did in 5.9 (its init
-    # imported them all through `client`). `request` and `wire` warn when
-    # they load: they are deprecated.
+    # imported them all through `client`). `cookies`, `encode`, `request`,
+    # `types` and `wire` warn when they load: they are deprecated.
     (
         "client",
         "cookies",

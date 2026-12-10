@@ -122,7 +122,8 @@ class TestStreamResponse(Response):
     Use `body`, `iter_bytes`, `iter_lines` or `iter_events` to read the body
     as the handler writes it. Leaving the `stream` context hangs up the
     connection (the handler sees `c.disconnected`) and waits for the handler
-    to finish.
+    to finish, up to the request's deadline; a handler still running then
+    is cancelled.
     """
 
     __test__ = False

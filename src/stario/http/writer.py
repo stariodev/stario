@@ -25,6 +25,11 @@ class Writer(Protocol):
     ``write_headers`` do nothing and never raise, on HTTP/1.1 and HTTP/2, in
     any task. ``disconnected`` is the signal, as ``r.Context()`` is in Go's
     net/http.
+
+    The rule holds until the request finishes. Once the handler has
+    returned and the response is complete, ``write``, ``write_headers`` and
+    ``respond`` raise ``StarioRuntime``, and ``end``, ``drain`` and
+    ``abort`` do nothing. Background work must not write to such a request.
     """
 
     headers: Headers
@@ -46,10 +51,11 @@ class Writer(Protocol):
 
     @property
     def closing(self) -> bool:
-        """Whether the connection is closing or closed.
+        """Whether this response should stop.
 
-        It reports the connection, not the HTTP/2 stream: use
-        ``disconnected`` to see whether this request's client left.
+        True when the connection is closing or closed, when this request's
+        client left (an HTTP/2 reset included), or when the app drains. Use
+        ``disconnected`` to see only whether the client left.
         """
         ...
 
@@ -60,8 +66,10 @@ class Writer(Protocol):
         HTTP/1.1: the connection closed. HTTP/2: the stream was reset or the
         connection was lost. A broadcaster that holds only ``w`` drops a gone
         subscriber with ``if w.disconnected: subs.remove(w)``. A connection
-        the server closed reads ``True`` too (writes go nowhere either way);
-        ``w.server_closed`` tells the two apart.
+        the server closed reads ``True`` too, once it has closed (on a later
+        turn of the event loop, not yet when the body read raises); writes go
+        nowhere either way. ``w.server_closed`` is ``True`` at once and tells
+        the two apart.
         """
         ...
 

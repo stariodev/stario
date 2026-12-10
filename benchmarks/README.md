@@ -1,11 +1,14 @@
 # Stario benchmarks
 
-Two suites, one per layer we care about:
+Three suites, one per layer we care about:
 
 - `html/` — HTML generation speed: stario against other Python renderers, plus
   microbenchmarks for stario's own hot paths.
 - `server/` — end-to-end HTTP throughput: the current Stario checkout against a
   few Python framework/server combinations under `wrk`.
+- `client/` — the HTTP client (`stario.Client`) against `httpx` and
+  `aiohttp`. [`client/README.md`](client/README.md) says how to run it and
+  read the numbers.
 
 The goal is repeatable local signal, not lab-grade numbers. Run on a quiet
 machine and compare repeated runs before drawing conclusions.

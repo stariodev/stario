@@ -63,9 +63,11 @@ class StatusError(ClientError):
 class Request:
     """One request as the transport will send it.
 
-    `content` is bytes, an async iterator of bytes (sent chunked on HTTP/1.1),
-    or None for no body. `deadline` is the event loop time when the whole
-    exchange must be over (`timeout` after it started); the client sets it.
+    `content` is bytes, an async iterator of bytes, or None for no body.
+    HTTP/1.1 sends an async iterator chunked; with a `content-length`
+    header it goes out with that length instead, on both protocols.
+    `deadline` is the event loop time when the whole exchange must be over
+    (`timeout` after it started); the client sets it.
     `first_url` is set on a request that follows a redirect: the URL the
     call started at (see `left_origin`).
     """
@@ -122,7 +124,8 @@ class Request:
 
         Client middleware runs on every hop of a redirect chain. One that
         adds a credential must not add it when this is True: the client
-        dropped `authorization` and `cookie` for that hop on purpose.
+        dropped `authorization`, `cookie` and `proxy-authorization` for that
+        hop on purpose.
         """
         first = self.first_url
         return first is not None and origin_of(first) != origin_of(self.url)

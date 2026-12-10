@@ -501,9 +501,8 @@ real sockets, recycle the thread-local exchange spare, hit compression.
 ### 8. The HTTP client
 
 `docs/client-design.md`, section 7, has the model: one `Client`, its
-connections per event loop. Stage 4 of the client measured what a shared
-client costs on 3.14t and found three things that hold for any hot Python
-code here:
+connections per event loop. Measurements of a shared client on 3.14t
+found three things that hold for any hot Python code here:
 
 - **Constants from a `.pyc` are mortal.** On 3.14.0t only strings come out
   of a `.pyc` immortal. A float, a tuple, a frozenset, a slice such as

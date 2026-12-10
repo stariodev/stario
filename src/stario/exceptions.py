@@ -24,8 +24,10 @@ Failure types:
 - `RedirectException` — optional handler shortcut for 3xx redirects. Uncaught
   in a handler with nothing sent, the protocol answers with the redirect.
 
-- `ClientDisconnected` — peer closed during request body read. The protocol
-  logs the failure and aborts if the handler did not finish a response.
+- `ClientDisconnected` — a request body read found the client gone (an
+  HTTP/1.1 disconnect, an HTTP/2 reset or a lost connection). Writes never
+  raise it. A handler that ends with it is a quiet end: the protocol aborts
+  an unfinished response and logs no error.
 
 Uncaught handler exceptions are logged. If nothing was sent, the framework
 writes **500**; bytes already on the wire are not rewritten.
@@ -147,8 +149,9 @@ class ClientDisconnected(Exception):
     """
     The client left: raised by a request body read that cannot finish (an
     HTTP/1.1 disconnect, an HTTP/2 reset or a lost connection). Writes never
-    raise it: `w.write()`, `w.drain()`, `respond()` and `end()` to a client
-    that left do nothing, in any task. `w.disconnected` is the signal.
+    raise it: `w.write()`, `w.drain()`, `respond()`, `end()` and
+    `write_headers()` to a client that left do nothing, in any task.
+    `w.disconnected` is the signal.
 
     A handler that ends with it is a quiet end: the server aborts the
     response and marks the span `request.client_left`, with no error. A

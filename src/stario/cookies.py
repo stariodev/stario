@@ -3,6 +3,7 @@
 Read inbound cookies via `req.cookies` (Cython ``ParsedCookies``, on demand).
 Write outbound cookies with `set_cookie` / `delete_cookie` on a `Writer`.
 `SignedCookie` signs a JSON payload that the client can read but not change.
+`morsels_from_lines` reads `Set-Cookie` lines into `(name, Morsel)` pairs.
 """
 
 import base64
