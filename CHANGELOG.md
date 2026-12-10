@@ -18,8 +18,8 @@ line with the 6.0 spelling (see Deprecated). The design is in
 
 Documentation:
 
-- Recipes: https://stario.dev/how-tos/outside-apis
-- Reference and full rules: https://stario.dev/reference/client
+- Recipes: https://stario.dev/docs/how-tos/outside-apis
+- Reference and full rules: https://stario.dev/docs/reference/client
 
 ### Added
 
@@ -86,9 +86,9 @@ Documentation:
   disconnect, an HTTP/2 stream reset or a lost connection), the same
   signal as `c.disconnected`. A broadcaster that holds only `w` drops a
   gone subscriber with `if w.disconnected: subs.remove(w)`. `w.closing`
-  reports the connection, not the HTTP/2 stream, so it misses a reset. A
-  connection the server closed reads True too; `w.server_closed` tells the
-  two apart.
+  is True in more cases: also while the connection closes or the app
+  drains. A connection the server closed reads True too; `w.server_closed`
+  tells the two apart.
 
 Benchmark (`benchmarks/client/README.md`, Apple M1, TLS): 100 small JSON
 requests at a time run at 31,970 requests/s with Stario, against 521 with
@@ -123,7 +123,7 @@ buffer.
   affected.
 
 The client's rules hold whatever a redirect function says. Each rule has a
-test. The full rules are at https://stario.dev/reference/client.
+test. The full rules are at https://stario.dev/docs/reference/client.
 
 - Decompression is bounded: `max_response_bytes` counts decoded bytes, and
   a bomb raises `ResponseTooLarge`. A zstd response may use a window of at
@@ -185,7 +185,7 @@ What the client does not do, so an app has to:
 - **`TestClient` runs on the client.** It is a `Client` whose transport is
   the app. What a 5.9 test observes stays, each checked against 5.9.0:
   - `client.cookies` is a plain dict that is read on every request;
-  - 301, 302 and 303 turn any method into a GET (HEAD included);
+  - 301, 302 and 303 turn any method but HEAD into a GET;
   - the query is written again as 5.9 wrote it (`?q=a b&flag` goes as
     `q=a+b&flag=`);
   - a `host` header is sent as given;
@@ -245,8 +245,11 @@ What the client does not do, so an app has to:
   One rule for writes, as in Go's net/http (where `Write` returns an error
   most code ignores and `r.Context()` is the signal): `write()`, `drain()`,
   `respond()`, `end()` and `write_headers()` to a client that left do
-  nothing and never raise, on HTTP/1.1 and HTTP/2, in any task, at any
-  time. HTTP/1.1 in 5.9 already worked so. `await w.drain()` to a client
+  nothing and never raise, on HTTP/1.1 and HTTP/2, in any task, until the
+  request finishes. HTTP/1.1 in 5.9 already worked so. A request finishes
+  when its handler returned and its response is complete; as in 5.9, a
+  `write()`, `respond()` or `write_headers()` to it then raises
+  `StarioRuntime`. `await w.drain()` to a client
   that left yields to the event loop once, so a
   `while True: w.write(...); await w.drain()` loop can no longer hold the
   event loop. Check `c.disconnected` (or `w.disconnected`) or use
