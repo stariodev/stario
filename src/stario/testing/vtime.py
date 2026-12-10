@@ -16,6 +16,9 @@ Use it where the test runner lets you pick the loop. With pytest-asyncio::
 
 in a `conftest.py` applies it to every test under that directory.
 
+The clock starts at `START` in every loop, not at `time.monotonic()`, so
+a test does the same arithmetic on every run and its margins are exact.
+
 Limits: it is a stdlib loop (uvloop has no hook for this). A thread that
 takes longer than `idle_grace` to answer looks like elapsed time to the
 loop; raise `idle_grace` on the loop for a test that blocks in a thread.
@@ -26,8 +29,16 @@ from __future__ import annotations
 
 import asyncio
 import selectors
-import time
 from typing import Any, cast
+
+# Where every virtual clock starts. Between 2**20 and 2**21 s a float has a
+# step of 2**-32 s, so whole seconds and halves, quarters and so on add up
+# exactly for 2**20 s (12 days) of virtual time. A start read from
+# `time.monotonic()` has a fraction in its last bits, and loses one of them
+# when the clock crosses a power of two: a deadline 15 ticks of 1 s away
+# then measured 14.999999999999998 s, and fired one tick late. CI runners
+# boot fresh, so their clocks start near 1024, 2048 or 4096 s.
+START = 2.0**20
 
 
 class _JumpingSelector:
@@ -62,7 +73,7 @@ class VirtualTimeLoop(asyncio.SelectorEventLoop):
 
     def __init__(self, selector: selectors.BaseSelector | None = None) -> None:
         super().__init__(selector)
-        self._virtual_now = time.monotonic()
+        self._virtual_now = START
         self.jumps = 0
         inner: selectors.BaseSelector = cast(Any, self)._selector
         self._selector = _JumpingSelector(inner, self)

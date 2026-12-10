@@ -12,15 +12,69 @@ time the name is read, and caches the value in the package.
 package names its public names for type checkers in an
 `if TYPE_CHECKING:` block, and defines no `__getattr__` they can see, so a
 misspelt name is still an error for them.
+
+A name loads through `import_once`, which waits out an import race of
+CPython 3.14 and older instead of failing with `KeyError` (see there).
 """
 
 from __future__ import annotations
 
 import sys
 from collections.abc import Iterable, Mapping
-from importlib import import_module
+from importlib import _bootstrap, import_module
 from types import ModuleType
 from typing import Any
+
+# The importlib function whose `sys.modules[parent]` raises in the race.
+_FIND_AND_LOAD = getattr(_bootstrap, "_find_and_load_unlocked", None)
+
+
+def import_once(module: str) -> ModuleType:
+    """`import_module(module)`, safe from CPython's import race.
+
+    The race (CPython 3.14 and older, GIL and free-threaded builds): when a
+    module finishes loading, `importlib._bootstrap._load_unlocked` runs
+    `module = sys.modules.pop(name)` and then `sys.modules[name] = module`,
+    to move the module to the end of `sys.modules`. Between the two
+    statements the module is not in `sys.modules`. Thread A finishes
+    `stario.telemetry`; thread B imports `stario.telemetry.core`. B saw the
+    parent in `sys.modules` (still initializing), so it did not import it,
+    and then reads `sys.modules["stario.telemetry"]` inside that gap:
+    `KeyError`. Every package has the gap. Stario's packages load on first
+    use, so two threads meet it there, not at `import stario`. Python 3.15
+    waits for the parent first (hierarchical import locks).
+
+    The `KeyError` leaves nothing behind: importlib removes every module
+    whose load it stopped. So the import runs again after
+    `import_module(parent)`, which waits for the thread still loading the
+    parent, or raises the parent's own error if that load failed. Only that
+    `KeyError` runs it again, once for each package: a package that is
+    loaded stays loaded.
+    """
+    waited: set[str] = set()
+    while True:
+        try:
+            return import_module(module)
+        except KeyError as exc:
+            parent = _vanished_parent(exc)
+            if parent is None or parent in waited:
+                raise
+            waited.add(parent)
+        import_module(parent)
+
+
+def _vanished_parent(exc: KeyError) -> str | None:
+    """The package missing from `sys.modules`, if `exc` is the race above."""
+    tb = exc.__traceback__
+    if tb is None or _FIND_AND_LOAD is None:
+        return None
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    frame = tb.tb_frame
+    if frame.f_code is not _FIND_AND_LOAD.__code__:
+        return None
+    parent = frame.f_locals.get("parent")
+    return parent if exc.args == (parent,) else None
 
 
 def load(package: str, name: str, module: str, attribute: str | None) -> Any:
@@ -31,7 +85,7 @@ def load(package: str, name: str, module: str, attribute: str | None) -> Any:
     `from package import name` do not swallow it.
     """
     try:
-        loaded = import_module(module)
+        loaded = import_once(module)
     except AttributeError as exc:
         raise ImportError(
             f"importing {module} for {package}.{name} failed: {exc!r}",
