@@ -66,8 +66,10 @@ class Writer(Protocol):
         HTTP/1.1: the connection closed. HTTP/2: the stream was reset or the
         connection was lost. A broadcaster that holds only ``w`` drops a gone
         subscriber with ``if w.disconnected: subs.remove(w)``. A connection
-        the server closed reads ``True`` too (writes go nowhere either way);
-        ``w.server_closed`` tells the two apart.
+        the server closed reads ``True`` too, once it has closed (on a later
+        turn of the event loop, not yet when the body read raises); writes go
+        nowhere either way. ``w.server_closed`` is ``True`` at once and tells
+        the two apart.
         """
         ...
 

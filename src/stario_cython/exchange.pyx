@@ -4074,7 +4074,9 @@ cdef class RequestHandle:
         HTTP/1.1: the connection closed. HTTP/2: the stream was reset or the
         connection was lost. Writes to it go nowhere and never raise, so a
         broadcaster that holds only ``w`` drops it by this. A connection the
-        server closed reads True too; ``server_closed`` tells the two apart.
+        server closed reads True too, once it has closed (on a later turn of
+        the event loop, not yet when the body read raises);
+        ``server_closed`` is True at once and tells the two apart.
         """
         cdef RequestExchange ex = self._ex
         cdef object fut
@@ -4101,8 +4103,10 @@ cdef class RequestHandle:
         """True when the server, not the client, ended this connection.
 
         A protocol error in the request (a malformed body, trailers past
-        the limit) or the server's own close. ``closing`` and
-        ``disconnected`` are then True too; this tells the two apart.
+        the limit) or the server's own close. It is True at once, when the
+        body read raises. ``closing`` is True then too. ``disconnected``
+        turns True once the connection has closed, on a later turn of the
+        event loop; this property tells the two apart.
         """
         cdef RequestExchange ex = self._ex
         return ex is not None and ex._server_closed

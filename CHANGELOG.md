@@ -87,8 +87,9 @@ Documentation:
   signal as `c.disconnected`. A broadcaster that holds only `w` drops a
   gone subscriber with `if w.disconnected: subs.remove(w)`. `w.closing`
   is True in more cases: also while the connection closes or the app
-  drains. A connection the server closed reads True too; `w.server_closed`
-  tells the two apart.
+  drains. A connection the server closed reads True too, once it has
+  closed (a later turn of the event loop, not yet when the body read
+  raises); `w.server_closed` is True at once and tells the two apart.
 
 Benchmark (`benchmarks/client/README.md`, Apple M1, TLS): 100 small JSON
 requests at a time run at 31,970 requests/s with Stario, against 521 with
