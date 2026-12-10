@@ -1,8 +1,10 @@
 """Tests for Datastar signal parsing via `stario.datastar.read_signals`."""
 
+from typing import Any, NotRequired, TypedDict, assert_type
+
 import pytest
 
-from stario.datastar import read_signals
+from stario.datastar import FileSignal, read_signals
 from stario.exceptions import RequestBodyError
 from tests.helpers import make_request
 
@@ -87,3 +89,109 @@ class TestReadSignals:
         result = await read_signals(req)
 
         assert result == {"from": "body"}
+
+
+class Counter(TypedDict):
+    n: int
+    step: NotRequired[int]
+
+
+class Form(TypedDict):
+    title: str
+    price: float
+    done: bool
+    note: str | None
+    tags: list[str]
+    file: NotRequired[FileSignal]
+
+
+class TestReadSignalsSchema:
+    async def test_no_schema_types_a_plain_dict(self):
+        req = make_request(method="POST", body=b'{"n":1}')
+
+        sig = await read_signals(req)
+
+        assert_type(sig, dict[str, Any])
+
+    async def test_typeddict_schema_types_the_result(self):
+        req = make_request(method="POST", body=b'{"n":1,"extra":true}')
+
+        sig = await read_signals(req, Counter)
+
+        assert_type(sig, Counter)
+        # Unknown keys pass through; the value is the parsed dict.
+        assert sig == {"n": 1, "extra": True}
+        assert sig.get("step", 1) == 1
+
+    async def test_schema_works_with_get_query_and_max_size(self):
+        req = make_request(method="GET", query={"datastar": '{"n":2,"step":3}'})
+
+        sig = await read_signals(req, Counter, max_size=100)
+
+        assert sig["n"] + sig.get("step", 1) == 5
+
+    async def test_missing_required_key_raises_400(self):
+        req = make_request(method="POST", body=b'{"step":1}')
+
+        with pytest.raises(
+            RequestBodyError, match="Missing Datastar signals: n"
+        ) as info:
+            await read_signals(req, Counter)
+        assert info.value.status_code == 400
+
+    async def test_empty_payload_is_missing_required_keys(self):
+        req = make_request(method="GET")
+
+        with pytest.raises(RequestBodyError, match="Missing Datastar signals: n"):
+            await read_signals(req, Counter)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b'{"n":"5"}',
+            b'{"n":true}',
+            b'{"n":1.5}',
+            b'{"n":null}',
+            b'{"n":1,"step":"2"}',
+        ],
+    )
+    async def test_wrong_scalar_type_raises_400(self, body: bytes):
+        req = make_request(method="POST", body=body)
+
+        with pytest.raises(RequestBodyError, match="Invalid Datastar signal") as info:
+            await read_signals(req, Counter)
+        assert info.value.status_code == 400
+
+    async def test_int_passes_for_float_and_containers_are_not_checked(self):
+        body = b'{"title":"a","price":5,"done":false,"note":null,"tags":[1],"file":7}'
+
+        sig = await read_signals(make_request(method="POST", body=body), Form)
+
+        assert sig == {
+            "title": "a",
+            "price": 5,
+            "done": False,
+            "note": None,
+            "tags": [1],
+            "file": 7,
+        }
+
+    @pytest.mark.parametrize(
+        ("key", "body"),
+        [
+            ("price", b'{"title":"a","price":true,"done":false,"note":null,"tags":[]}'),
+            ("done", b'{"title":"a","price":1,"done":0,"note":null,"tags":[]}'),
+            ("note", b'{"title":"a","price":1,"done":false,"note":3,"tags":[]}'),
+            ("title", b'{"title":null,"price":1,"done":false,"note":null,"tags":[]}'),
+        ],
+    )
+    async def test_scalar_rules_reject_other_json_types(self, key: str, body: bytes):
+        with pytest.raises(RequestBodyError, match=f"Invalid Datastar signal: {key}"):
+            await read_signals(make_request(method="POST", body=body), Form)
+
+    @pytest.mark.parametrize("schema", [dict, int, object])
+    async def test_non_typeddict_schema_raises_type_error(self, schema: type):
+        req = make_request(method="POST", body=b'{"n":1}')
+
+        with pytest.raises(TypeError, match="must be a TypedDict class"):
+            await read_signals(req, schema)
