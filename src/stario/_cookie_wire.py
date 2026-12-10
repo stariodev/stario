@@ -9,12 +9,15 @@ Its own module so the client does not import `stario.cookies`, which loads
 `hashlib`, `hmac` and the server's request and writer types.
 """
 
-import http.cookies
 import re
 import string
 from collections.abc import Iterable, Iterator
 
-CookieError = http.cookies.CookieError
+# Not `import http.cookies` and then `http.cookies.CookieError`: importlib
+# sets the `cookies` attribute of `http` only after it marks the submodule
+# loaded, so a thread that imports it in between does not wait and finds
+# no attribute (CPython 3.14). A from-import reads `sys.modules`.
+from http.cookies import CookieError, Morsel, SimpleCookie
 
 # `http.cookies._LegalChars`: the characters of a name, and of a value that
 # needs no quotes.
@@ -72,14 +75,14 @@ def cookie_pair(name: str, value: object) -> str:
 
 def morsels_from_lines(
     header_values: Iterable[str],
-) -> Iterator[tuple[str, http.cookies.Morsel[str]]]:
+) -> Iterator[tuple[str, Morsel[str]]]:
     """Yield `(name, morsel)` from header field-values; skip malformed lines."""
     for header_value in header_values:
         if not header_value:
             continue
-        parsed = http.cookies.SimpleCookie()
+        parsed = SimpleCookie()
         try:
             parsed.load(header_value)
-        except http.cookies.CookieError:
+        except CookieError:
             continue
         yield from parsed.items()
