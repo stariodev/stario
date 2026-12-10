@@ -289,6 +289,142 @@ def test_a_lazy_name_waits_for_a_package_another_thread_is_loading() -> None:
     assert done.stdout.strip() == "ok", output
 
 
+# importlib's deadlock check sees a cycle that is not there. T loads
+# `stario.telemetry.spans`; B loads `noop` and waits for `spans` (owner T);
+# D loads `stario.http.server`, whose `env` runs `from .noop import
+# NoOpTracer`, and checks for a deadlock before it waits for B: B waits for
+# `spans`, owned by T. Trace functions hold D there while T finishes `spans`
+# (B goes on into noop's body and holds) and T asks for `stario.http.server`,
+# owned by D. D's check goes on: T waits for D, a "cycle". The real waits are
+# T -> D -> B, and B runs. `_lock_unlock_module` takes the `_DeadlockError`
+# as a circular import and gives D the partial `noop`: "cannot import name
+# 'NoOpTracer' from partially initialized module". `stario._lazy.import_once`
+# waits for B and imports again.
+_FALSE_DEADLOCK = r"""
+import importlib._bootstrap as bootstrap, os, sys, threading, time, traceback
+
+HOLD = 5.0
+import stario
+if not hasattr(bootstrap, "_has_deadlocked"):
+    print("skip: importlib changed: no _has_deadlocked")
+    sys.exit(0)
+# What the four modules need, so the threads load only those four.
+import asyncio, contextlib, contextvars, dataclasses, pathlib, signal, socket, stat, sysconfig, uuid
+import stario._env, stario.exceptions, stario.http.drain, stario.telemetry.core, stario.telemetry.formatters
+for name in ("stario.http.server", "stario.telemetry.env", "stario.telemetry.noop", "stario.telemetry.spans"):
+    assert name not in sys.modules, name
+
+ROOT = os.path.dirname(stario.__file__)
+
+
+def line_of(relative, start):
+    path = os.path.join(ROOT, *relative.split("/"))
+    with open(path, encoding="utf-8") as f:
+        for number, line in enumerate(f, 1):
+            if line.startswith(start):
+                return path, number
+    print("skip: no line", relative, start)
+    sys.exit(0)
+
+
+SPANS = line_of("telemetry/spans.py", "from .core import")
+NOOP = line_of("telemetry/noop.py", "_NOOP_SPAN_ID =")
+WALK = bootstrap._has_deadlocked.__code__
+events = {n: threading.Event() for n in ("t_held", "t_go", "b_held", "b_go", "d_held", "d_go")}
+ident = {}
+errors = []
+
+
+def hold(held, go):
+    events[held].set()
+    events[go].wait(HOLD)
+
+
+def trace(frame, event, arg):
+    me = threading.current_thread().name
+    if event == "call":
+        if (
+            me == "D"
+            and frame.f_code is WALK
+            and frame.f_locals.get("candidate_ids") == [ident.get("T")]
+            and not events["d_held"].is_set()
+        ):
+            hold("d_held", "d_go")  # D read: B waits for spans, spans' owner is T
+            return None
+        return trace if frame.f_code.co_filename in (SPANS[0], NOOP[0]) else None
+    if event == "line":
+        where = (frame.f_code.co_filename, frame.f_lineno)
+        if me == "T" and where == SPANS and not events["t_held"].is_set():
+            hold("t_held", "t_go")
+        if me == "B" and where == NOOP and not events["b_held"].is_set():
+            hold("b_held", "b_go")
+    return trace
+
+
+def run(name, *lines):
+    ident[name] = threading.get_ident()
+    try:
+        for line in lines:
+            exec(line, {})
+    except BaseException:
+        errors.append(f"{name}: " + traceback.format_exc())
+
+
+def waits_for(name, module):
+    locks = bootstrap._blocking_on.get(ident.get(name)) or []
+    return any(lock.name == module for lock in locks)
+
+
+def until(check):
+    end = time.monotonic() + HOLD
+    while not check() and time.monotonic() < end:
+        time.sleep(0.001)
+    return check()
+
+
+threading.settrace(trace)
+t = threading.Thread(target=run, name="T", args=("T", "import stario.telemetry.spans", "from stario import serve"))
+b = threading.Thread(target=run, name="B", args=("B", "from stario.telemetry.noop import NoOpTracer"))
+d = threading.Thread(target=run, name="D", args=("D", "from stario import serve"))
+t.start()
+reached = events["t_held"].wait(HOLD)
+b.start()
+reached = reached and until(lambda: waits_for("B", "stario.telemetry.spans"))
+d.start()
+reached = reached and events["d_held"].wait(HOLD)
+events["t_go"].set()
+reached = reached and events["b_held"].wait(HOLD)
+reached = reached and until(lambda: waits_for("T", "stario.http.server"))
+events["d_go"].set()
+time.sleep(0.2)  # D fails now without the fix
+events["b_go"].set()
+for thread in (t, b, d):
+    thread.join()
+threading.settrace(None)
+if errors:
+    print("\n".join(errors))
+elif not reached:
+    print("skip: the threads did not reach the order (importlib changed?)")
+else:
+    print("ok")
+"""
+
+
+def test_a_lazy_name_survives_a_false_deadlock_in_importlib() -> None:
+    done = subprocess.run(
+        [sys.executable, "-c", _FALSE_DEADLOCK],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "STARIO_TRACER": "noop"},
+    )
+    output = done.stdout + done.stderr
+    if done.stdout.startswith("skip:"):
+        pytest.skip(done.stdout.strip())
+    assert done.returncode == 0, output
+    assert done.stdout.strip() == "ok", output
+
+
 def _cycles(src: Path) -> list[list[str]]:
     """Cycles in the module-level import graph of `stario`, with the edge from
     a submodule to its package that importing it implies."""

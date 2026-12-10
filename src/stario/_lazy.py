@@ -13,8 +13,8 @@ package names its public names for type checkers in an
 `if TYPE_CHECKING:` block, and defines no `__getattr__` they can see, so a
 misspelt name is still an error for them.
 
-A name loads through `import_once`, which waits out an import race of
-CPython 3.14 and older instead of failing with `KeyError` (see there).
+A name loads through `import_once`, which waits out two import races of
+CPython instead of failing with `KeyError` or `ImportError` (see there).
 """
 
 from __future__ import annotations
@@ -50,17 +50,36 @@ def import_once(module: str) -> ModuleType:
     parent, or raises the parent's own error if that load failed. Only that
     `KeyError` runs it again, once for each package: a package that is
     loaded stays loaded.
+
+    The second race (CPython 3.12 and newer, free-threaded builds most):
+    `from .noop import NoOpTracer` finds `noop` in `sys.modules` while
+    thread B still runs its body, and waits for B's module lock. Before it
+    waits, `_ModuleLock.has_deadlock` walks the wait graph without a
+    snapshot: it reads one thread's wait, then the next thread's wait a
+    moment later. A thread that finished one import and started the next
+    in between joins two real waits into a cycle that never existed. The
+    check raises `_DeadlockError`, `_lock_unlock_module` takes it as a
+    circular import and hands back the module without waiting, and the
+    import fails with "cannot import name ... from partially initialized
+    module". Our failed load removed every module it ran, so a module
+    that is still in `sys.modules` belongs to another thread's load:
+    `import_module` waits for that thread, and the import runs again.
+    A real circular import fails the same way the second time.
     """
     waited: set[str] = set()
     while True:
         try:
             return import_module(module)
         except KeyError as exc:
-            parent = _vanished_parent(exc)
-            if parent is None or parent in waited:
+            other = _vanished_parent(exc)
+            if other is None or other in waited:
                 raise
-            waited.add(parent)
-        import_module(parent)
+        except ImportError as exc:
+            other = _partial_elsewhere(exc)
+            if other is None or other in waited:
+                raise
+        waited.add(other)
+        import_module(other)
 
 
 def _vanished_parent(exc: KeyError) -> str | None:
@@ -75,6 +94,18 @@ def _vanished_parent(exc: KeyError) -> str | None:
         return None
     parent = frame.f_locals.get("parent")
     return parent if exc.args == (parent,) else None
+
+
+def _partial_elsewhere(exc: ImportError) -> str | None:
+    """The module another thread is loading, if `exc` is the race above.
+
+    A `from module import name` that failed names `module` in `exc.name`
+    and `name` in `exc.name_from`.
+    """
+    module = exc.name
+    if getattr(exc, "name_from", None) is None or module is None:
+        return None
+    return module if module in sys.modules else None
 
 
 def load(package: str, name: str, module: str, attribute: str | None) -> Any:
