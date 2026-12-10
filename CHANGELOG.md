@@ -10,7 +10,8 @@ Stario is now an HTTP client too. `stario.Client` calls outside APIs over
 HTTP/1.1 and HTTP/2 with no new dependency, and `TestClient` runs on it.
 `import stario` is lighter: every name loads on first use.
 
-A 5.9 app and its tests upgrade with no edit. Where `TestClient` will
+A 5.9 app and its tests upgrade with no edit. A write never raises: no
+5.9 app sees a new exception from writing. Where `TestClient` will
 behave differently in 6.0, 5.10 keeps the 5.9 behaviour and warns at your
 line with the 6.0 spelling (see Deprecated). The design is in
 `docs/client-design.md`.
@@ -81,6 +82,13 @@ Documentation:
   query and the headers.
 - **Free threading:** one client is safe to share between worker loops. How
   the work scales with the loops is not measured yet.
+- **`w.disconnected`:** True once the request's client left (an HTTP/1.1
+  disconnect, an HTTP/2 stream reset or a lost connection), the same
+  signal as `c.disconnected`. A broadcaster that holds only `w` drops a
+  gone subscriber with `if w.disconnected: subs.remove(w)`. `w.closing`
+  reports the connection, not the HTTP/2 stream, so it misses a reset. A
+  connection the server closed reads True too; `w.server_closed` tells the
+  two apart.
 
 Benchmark (`benchmarks/client/README.md`, Apple M1, TLS): 100 small JSON
 requests at a time run at 31,970 requests/s with Stario, against 521 with
@@ -231,8 +239,20 @@ What the client does not do, so an app has to:
     `async with` and `async for` forms work as before);
   - the handler runs to its end: a form POST is not cut off between two
     steps, and the code after a `while not c.disconnected:` loop runs;
-  - its writes go nowhere, and a body read raises `ClientDisconnected`, as
-    on an HTTP/1.1 disconnect.
+  - its writes go nowhere and never raise, and a body read raises
+    `ClientDisconnected`, as on an HTTP/1.1 disconnect.
+
+  One rule for writes, as in Go's net/http (where `Write` returns an error
+  most code ignores and `r.Context()` is the signal): `write()`, `drain()`,
+  `respond()`, `end()` and `write_headers()` to a client that left do
+  nothing and never raise, on HTTP/1.1 and HTTP/2, in any task, at any
+  time. HTTP/1.1 in 5.9 already worked so. `await w.drain()` to a client
+  that left yields to the event loop once, so a
+  `while True: w.write(...); await w.drain()` loop can no longer hold the
+  event loop. Check `c.disconnected` (or `w.disconnected`) or use
+  `c.alive()` to stop. A handler that ends with `ClientDisconnected` (from
+  a body read) while its client is gone is a quiet end: no error is
+  logged.
 
   One connection holds at most 64 handlers of reset streams that still run.
   A reset past that cancels the oldest of them, as 5.9 did to every one. New
@@ -240,23 +260,6 @@ What the client does not do, so an app has to:
   stream limit is never refused. The rapid-reset budget (CVE-2023-44487,
   CVE-2025-8671) and its GOAWAY stay. When the connection closes, its reset
   handlers still running are cancelled 5 s later.
-- **A write more than 5 s after the client left raises
-  `ClientDisconnected` in the handler's own task,** on both protocols.
-  Before that, writes to a client that left do nothing. `await w.drain()`
-  to a client that left yields to the event loop once, and after 5 s raises
-  `ClientDisconnected` too, by the same rule. So a
-  `while True: w.write(...); await w.drain()` loop can no longer hold the
-  event loop, and a handler that streams on without checking ends. A
-  handler that ends with `ClientDisconnected` while its client is gone is a
-  quiet end: no error is logged. `respond()` and `end()` never raise for
-  it, and neither do `write()` and `drain()` after `end()`. The exact rule:
-  - the caller is the handler's task (`asyncio.current_task()`): it raises;
-  - any other task, such as a broadcaster that writes to the writers of
-    parked handlers: nothing is sent and nothing raises, as in 5.9, and a
-    `DeprecationWarning` (once per request) says 6.0 raises there too (see
-    Deprecated).
-  The rule for streaming handlers: check `c.disconnected` or use
-  `c.alive()`. HTTP/1.1 otherwise keeps 5.9's behaviour: no cancel.
 - **At an HTTP/2 reset, `except asyncio.CancelledError` in a handler no
   longer runs,** because nothing cancels it (unless it waits in
   `c.alive()`). Its `finally` runs when the handler ends.
@@ -305,16 +308,6 @@ What the client does not do, so an app has to:
 
 Each name keeps its 5.9 behaviour, warns with the replacement at your line,
 and is removed in 6.0. `TestClient` used the normal way does not warn.
-
-The server:
-
-- **A write or drain more than 5 s after the client left, from a task
-  other than the handler's,** does nothing, as in 5.9, and warns once per
-  request at your line. In 6.0 it raises `ClientDisconnected`, as it does
-  in the handler's own task now. Check `c.disconnected` (or use
-  `c.alive()`) and stop writing to that writer once it is True: a
-  broadcaster keeps the handler's `c` beside its `w`, or the handler
-  removes its `w` from the broadcaster's list when it ends.
 
 `stario_cython`:
 
