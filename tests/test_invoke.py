@@ -232,6 +232,44 @@ def test_on_handler_done_does_not_fail_when_the_client_left(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("traced", [False, True], ids=["log", "span"])
+def test_on_handler_done_is_quiet_when_the_server_closed(
+    caplog: pytest.LogCaptureFixture, traced: bool
+) -> None:
+    """A clean return with no response after the server closed the
+    connection (bad framing, a limit): abort, mark the span, log nothing."""
+
+    async def run() -> None:
+        app = App()
+        with TestTracer() as tracer:
+            ctx = make_context("/upload", app=app, loop=asyncio.get_running_loop())
+            span = tracer.create("request")
+            if traced:
+                span.start()
+                ctx.span = span
+            w = DummyWriter()
+            w.gone = True
+            w.server_closed = True  # type: ignore[attr-defined]
+
+            async def silent() -> None:
+                return None
+
+            task = app.create_task(silent(), eager_start=True)
+            with caplog.at_level(logging.INFO, logger="stario.http"):
+                on_handler_done(ctx, w, task)  # type: ignore[arg-type]
+            assert w.completed
+            assert w.status is None
+            assert caplog.text == ""
+            if traced:
+                finished = tracer.get_span(span.id)
+                assert finished is not None
+                assert finished.ok
+                assert finished.attributes["request.server_closed"] is True
+                assert "request.client_left" not in finished.attributes
+
+    asyncio.run(run())
+
+
 def test_on_handler_done_marks_client_left_when_the_task_was_cancelled(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

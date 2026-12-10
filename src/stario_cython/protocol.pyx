@@ -37,19 +37,18 @@ from cpython.object cimport PyObject_Call
 from cpython.unicode cimport PyUnicode_DecodeLatin1
 
 from stario._env import env_bool
-from stario.http.config import (
+# Not `stario.http.config`, which loads TLS and file paths, nor the handler
+# and telemetry modules: the client imports this module for `Connections`.
+# The server's names come from `exchange.bind_server_names()`.
+from stario.http.request import (
+    DEFAULT_BODY_TIMEOUT,
     DEFAULT_HEADER_TIMEOUT,
     DEFAULT_KEEP_ALIVE_TIMEOUT,
+    DEFAULT_MAX_BODY_SIZE,
+    DEFAULT_MAX_HEADER_BYTES,
     DEFAULT_MAX_PIPELINED_REQUESTS,
     DEFAULT_WRITE_TIMEOUT,
 )
-from stario.http.invoke import finish_request_span
-from stario.http.request import (
-    DEFAULT_BODY_TIMEOUT,
-    DEFAULT_MAX_BODY_SIZE,
-    DEFAULT_MAX_HEADER_BYTES,
-)
-from stario.telemetry.noop import NoOpTracer
 
 from stario_cython.exchange cimport (
     ABORT_TOO_LARGE,
@@ -63,15 +62,21 @@ from stario_cython.exchange cimport (
     CRouter,
     HttpConnection,
     Headers,
+    Ticked,
     RequestExchange,
     RequestHandle,
     _host_without_port_n,
+    bind_server_names,
+    server_finish_request_span,
+    server_noop_tracer,
     wake_waiters,
     acquire_exchange,
     canonical_path,
     decode_path_full,
     host_value_ok,
     query_has_nul,
+    stario_flag_get,
+    stario_flag_set,
     scan_request_path,
     _status_line,
 )
@@ -255,8 +260,21 @@ cdef enum:
     # bytes on one connection, a stream dispatches at its next DATA frame
     # instead, so its handler reads (or the body backpressure pauses it).
     H2_DEFERRED_MAX = 1024 * 1024
+    # Handlers of reset streams that still run, per connection. A reset past
+    # this cancels the oldest of them (what 5.9 did to every one). With
+    # H2_MAX_CONCURRENT open streams this bounds the handlers a client can
+    # keep running on one connection: 256 + 64. 64 is a quarter of the
+    # stream limit: far more than a browser leaves behind in a few seconds
+    # of navigation (handlers that use c.alive() or check c.disconnected end
+    # at once and do not stay), and few enough that a flood holds little.
+    H2_ABANDONED_MAX = 64
 
 cdef bytes H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+# A handler whose client left (HTTP/2 stream reset, or the connection lost)
+# runs on; its writes go nowhere and never raise. Handlers of reset streams
+# still running when their connection closes are cancelled this long after
+# the close. It equals the default graceful shutdown timeout.
+cdef double H2_ABANDONED_AFTER_CLOSE = 5.0
 cdef object _settings_lock = Lock()
 cdef object _asyncio_Task = asyncio.Task
 cdef object _task_done = asyncio.Task.done
@@ -284,12 +302,6 @@ cdef inline bint _task_clean(object task):
     except BaseException:
         return False
     return True
-
-
-def _cancel_unless_cancelling(task):
-    """Cancel ``task`` unless an ``alive()`` cancel is already in flight."""
-    if not task.done() and task.cancelling() == 0:
-        task.cancel()
 
 
 cdef Py_ssize_t _h2_unsent(RequestExchange ex) noexcept:
@@ -372,6 +384,24 @@ cdef int PAUSE_REJECTED = 8
 # Per-field overhead in the header budget (RFC 7541 §4.1 counts 32 octets),
 # so a byte limit also bounds how many fields a request can carry.
 cdef int HEADER_FIELD_OVERHEAD = 32
+# Chunk extensions on one chunk-size line, at most (as the client's
+# MAX_CHUNK_LINE). llhttp skips them without a bound: without this, one
+# line of `1;` plus 1 GiB is read in full for a 1-byte body
+# (CVE-2024-22019 class). Past it: 400 and close.
+cdef Py_ssize_t MAX_CHUNK_EXTENSIONS = 16 * 1024
+# Go's rule against chunked bodies that are mostly framing (CVE-2023-39326,
+# net/http/internal/chunked.go): each chunk may carry 16 bytes of overhead
+# plus twice its data; the excess beyond that, never below 0, may not pass
+# 16 KiB. Overhead is every wire byte of the body that is not data: size
+# lines with their leading zeros and extensions, and the CRLF after data.
+cdef long long CHUNK_EXCESS_MAX = 16 * 1024
+# A head may be this much longer on the wire than ``max_header_bytes`` (OWS,
+# an over-long target or field that already earned its 431) before the
+# server stops reading it: 431 and close.
+cdef long long HEAD_WIRE_ALLOWANCE = 16 * 1024
+# Where a chunked request paused llhttp (``h1_pause``).
+cdef int PAUSE_AT_BODY = 1
+cdef int PAUSE_AT_CHUNK = 2
 # Wait for the shutdown-notice PING ACK before the final GOAWAY (one RTT).
 cdef double H2_GOAWAY_GRACE = 1.0
 # HTTP/1 lingering close: read and drop input this long after the FIN.
@@ -382,6 +412,10 @@ cdef int TIMEOUT_HEADER = 1
 cdef int TIMEOUT_IDLE = 2
 # Deferred small request bodies: body_timeout with progress resets.
 cdef int TIMEOUT_BODY = 3
+# A request body drained after its handler returned: one deadline from the
+# first drained read, not refreshed by drained bytes (keep_alive_timeout, or
+# body_timeout when that is off).
+cdef int TIMEOUT_DRAIN = 4
 
 cdef bytes H1_OVERLOADED = (
     b"HTTP/1.1 503 Service Unavailable\r\n"
@@ -468,31 +502,48 @@ cdef object _method_str(int method):
     return _method_from_bytes(name, strlen(name))
 
 
-cdef void _bind_settings():
+cdef void _bind_settings() except *:
+    """The llhttp settings for request mode, built once, at import.
+
+    Under the import lock, before any thread can make a protocol, and never
+    changed afterwards: every thread reads ``_SETTINGS`` with no lock. (A
+    first build from ``__cinit__`` behind an unlocked check of the pointer
+    raced when worker loops made their first protocols at once: the thread
+    sanitizer reported it, and on ARM the pointer could be seen before the
+    fields it points to.)
+    """
     global _SETTINGS
-    cdef llhttp_settings_t* settings
-    if _SETTINGS != NULL:
+    cdef llhttp_settings_t* settings = stario_settings_new()
+    if settings == NULL:
+        raise MemoryError()
+    settings.on_message_begin = _cb_message_begin
+    settings.on_url = _cb_url
+    settings.on_header_field = _cb_header_field
+    settings.on_header_value = _cb_header_value
+    settings.on_header_value_complete = _cb_header_value_complete
+    settings.on_headers_complete = _cb_headers_complete
+    settings.on_body = _cb_body
+    settings.on_message_complete = _cb_message_complete
+    settings.on_chunk_header = _cb_chunk_header
+    settings.on_chunk_extension_name = _cb_chunk_extension
+    settings.on_chunk_extension_value = _cb_chunk_extension
+    _SETTINGS = settings
+
+
+# Process-wide malloc tuning, done once at the first protocol (not at import:
+# a process that never serves keeps its allocator as it is). A flag with an
+# acquire load and a release store; the lock only orders the first ones.
+cdef int _malloc_tuned = 0
+
+
+cdef void _tune_malloc_once():
+    if stario_flag_get(&_malloc_tuned):
         return
-    _settings_lock.acquire()
-    try:
-        if _SETTINGS != NULL:
-            return
-        settings = stario_settings_new()
-        if settings == NULL:
-            raise MemoryError()
-        settings.on_message_begin = _cb_message_begin
-        settings.on_url = _cb_url
-        settings.on_header_field = _cb_header_field
-        settings.on_header_value = _cb_header_value
-        settings.on_header_value_complete = _cb_header_value_complete
-        settings.on_headers_complete = _cb_headers_complete
-        settings.on_body = _cb_body
-        settings.on_message_complete = _cb_message_complete
-        _SETTINGS = settings
-        if env_bool("STARIO_MALLOC_TUNE", True):
-            stario_malloc_tune()
-    finally:
-        _settings_lock.release()
+    with _settings_lock:
+        if not stario_flag_get(&_malloc_tuned):
+            if env_bool("STARIO_MALLOC_TUNE", True):
+                stario_malloc_tune()
+            stario_flag_set(&_malloc_tuned, 1)
 
 
 cdef int _cb_message_begin(llhttp_t* parser) noexcept:
@@ -528,7 +579,14 @@ cdef int _cb_header_value_complete(llhttp_t* parser) noexcept:
 cdef int _cb_headers_complete(llhttp_t* parser) noexcept:
     cdef CHttpProtocol proto = <CHttpProtocol>stario_parser_get_data(parser)
     proto._on_headers_complete()
-    return -1 if proto.rejected else 0
+    if proto.rejected:
+        return -1
+    if proto.h1_chunked:
+        # A chunked body: stop llhttp once, so ``_h1_exec`` reads where the
+        # body starts (framing counts from there). Other requests never pause.
+        proto.h1_pause = PAUSE_AT_BODY
+        return HPE_PAUSED
+    return 0
 
 
 cdef int _cb_body(llhttp_t* parser, const char* at, size_t length) noexcept:
@@ -541,6 +599,31 @@ cdef int _cb_message_complete(llhttp_t* parser) noexcept:
     cdef CHttpProtocol proto = <CHttpProtocol>stario_parser_get_data(parser)
     proto._on_message_complete()
     return -1 if proto.rejected else 0
+
+
+cdef int _cb_chunk_header(llhttp_t* parser) noexcept:
+    # The chunk-size line ended: the next line counts its extensions afresh,
+    # and this chunk earns its overhead credit (llhttp holds its size here).
+    cdef CHttpProtocol proto = <CHttpProtocol>stario_parser_get_data(parser)
+    proto.h1_chunk_ext = 0
+    if proto.rejected:
+        return -1
+    if not proto.h1_chunked:
+        return 0
+    proto.h1_credit = 16 + 2 * <long long>stario_parser_content_length(parser)
+    # Stop llhttp here: ``_h1_exec`` reads where the size line ended and
+    # counts the framing before it (one extra execute per chunk).
+    proto.h1_pause = PAUSE_AT_CHUNK
+    return HPE_PAUSED
+
+
+cdef int _cb_chunk_extension(llhttp_t* parser, const char* at, size_t length) noexcept:
+    cdef CHttpProtocol proto = <CHttpProtocol>stario_parser_get_data(parser)
+    proto._on_chunk_extension(length)
+    return -1 if proto.rejected else 0
+
+
+_bind_settings()
 
 
 cdef int _h2_on_begin_headers(
@@ -577,7 +660,7 @@ cdef int _h2_on_header(
             # without validating it. No client sends such a block by
             # accident, and each one still cost a decode up to the cutoff:
             # they draw from the reset budget too.
-            proto._h2_count_cancelled_handler()
+            proto._h2_count_abandoned_stream()
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
     except Exception:
         _log.exception("HTTP/2 stream callback failed; resetting the stream")
@@ -711,13 +794,22 @@ cdef class Connections:
 
     Nothing here is shared between loops, so nothing is locked. Iterable and
     sized like the set it replaces.
+
+    The client's connections and request deadlines (``Ticked`` objects) are
+    held in a second list, ``watch()`` / ``unwatch()``: the same tick
+    compares them, and they are not counted, iterated or capped as server
+    connections. ``drain_clients()`` closes the idle ones when the server
+    drains.
     """
 
     cdef list _live
+    cdef list _ticked
     cdef Py_ssize_t _timed
     cdef object _tick_handle
     cdef object _loop
     cdef double _interval
+    # Loop time of the next scheduled tick (``_tick_handle.when()``).
+    cdef double _next_at
     # ``loop.time()`` at the last tick, for anything that wants a cheap,
     # slightly stale clock.
     cdef public double now
@@ -735,10 +827,12 @@ cdef class Connections:
 
     def __cinit__(self):
         self._live = []
+        self._ticked = []
         self._timed = 0
         self._tick_handle = None
         self._loop = None
         self._interval = 1.0
+        self._next_at = 0.0
         self.now = 0.0
         self._date_second = -1
         self._date_line = b""
@@ -821,12 +915,68 @@ cdef class Connections:
         """True while a tick is scheduled (a connection with timeouts exists)."""
         return self._tick_handle is not None
 
+    def watch(self, Ticked entry not None, loop):
+        """Compare ``entry``'s deadlines on every tick until ``unwatch``."""
+        if entry._tick_index >= 0:
+            return
+        entry._tick_index = len(self._ticked)
+        self._ticked.append(entry)
+        if self._loop is None:
+            self._loop = loop
+        if self._tick_handle is None:
+            self._schedule()
+        entry.due(self._next_at)
+
+    def unwatch(self, Ticked entry not None):
+        cdef Py_ssize_t i = entry._tick_index
+        cdef Ticked last
+        if i < 0 or i >= len(self._ticked) or self._ticked[i] is not entry:
+            return
+        entry._tick_index = -1
+        entry.unwatched()
+        last = <Ticked>self._ticked[len(self._ticked) - 1]
+        if last is not entry:
+            self._ticked[i] = last
+            last._tick_index = i
+        self._ticked.pop()
+        if self._timed == 0 and not self._ticked and self._tick_handle is not None:
+            self._tick_handle.cancel()
+            self._tick_handle = None
+
+    @property
+    def watched(self):
+        """How many client entries (connections, request deadlines) the tick holds."""
+        return len(self._ticked)
+
+    def drain_clients(self):
+        """The server is draining: client connections close when idle, now or later."""
+        cdef Ticked entry
+        for entry in list(self._ticked):
+            try:
+                entry.drain()
+            except Exception:
+                _log.exception("Draining a client connection failed")
+
     cpdef void sweep(self, double now):
         """Compare every connection's stored deadlines to ``now``."""
         cdef Py_ssize_t i = 0
         cdef list live = self._live
+        cdef list ticked = self._ticked
         cdef CHttpProtocol proto
+        cdef Ticked entry
+        cdef double next_tick = now + self._interval
         self.now = now
+        while i < len(ticked):
+            entry = <Ticked>ticked[i]
+            try:
+                entry.tick(now)
+                if entry._tick_index >= 0:
+                    entry.due(next_tick)
+            except Exception:
+                _log.exception("Timeout sweep failed for a client entry")
+            if i < len(ticked) and ticked[i] is entry:
+                i += 1
+        i = 0
         # A firing timeout may close the connection, which swaps the last
         # entry into this slot: only advance when the slot is unchanged.
         while i < len(live):
@@ -845,11 +995,12 @@ cdef class Connections:
             self.sweep(self._loop.time())
         finally:
             # A failing sweep must not stop every later timeout on this loop.
-            if self._timed > 0:
+            if self._timed > 0 or self._ticked:
                 self._schedule()
 
     cdef void _schedule(self):
         self._tick_handle = self._loop.call_later(self._interval, self._tick)
+        self._next_at = self._tick_handle.when()
 
     cdef void _bind_task_kwargs(self, object loop):
         """Build the task kwargs for ``loop`` once; later protocols reuse them."""
@@ -884,9 +1035,62 @@ cdef class Connections:
         if proto.timeout_cleanup != CLEANUP_SWEEP:
             return
         self._timed -= 1
-        if self._timed == 0 and self._tick_handle is not None:
+        if self._timed == 0 and not self._ticked and self._tick_handle is not None:
             self._tick_handle.cancel()
             self._tick_handle = None
+
+
+cdef class _AbandonedAfterClose(Ticked):
+    """Handlers of reset streams whose connection closed: cancelled at
+    ``deadline`` by the loop's tick (no timer of their own)."""
+
+    cdef list _tasks
+    cdef double _deadline
+    cdef Connections _owner
+
+    def __cinit__(self, list tasks, double deadline):
+        self._tasks = tasks
+        self._deadline = deadline
+        self._owner = None
+
+    cdef void tick(self, double now):
+        cdef object task
+        if now < self._deadline:
+            for task in self._tasks:
+                if not _task_done(task):
+                    return
+        for task in self._tasks:
+            if not _task_done(task) and task.cancelling() == 0:
+                task.cancel()
+        self._tasks = []
+        if self._owner is not None:
+            self._owner.unwatch(self)
+            self._owner = None
+
+
+_LOOP_ATTRIBUTE = "_stario_connections"
+
+
+def loop_connections(loop):
+    """The ``Connections`` of ``loop``: the server's, or one made on first use.
+
+    Stored on the loop object, so a loop with no server (a script, a job in
+    its own thread) still gets one clock for its client deadlines.
+    """
+    try:
+        return getattr(loop, _LOOP_ATTRIBUTE)
+    except AttributeError:
+        pass
+    connections = Connections()
+    setattr(loop, _LOOP_ATTRIBUTE, connections)
+    return connections
+
+
+def bind_loop_connections(loop, Connections connections not None):
+    """Make ``connections`` the loop's clock for client deadlines, unless it has one."""
+    if getattr(loop, _LOOP_ATTRIBUTE, None) is None:
+        setattr(loop, _LOOP_ATTRIBUTE, connections)
+    return getattr(loop, _LOOP_ATTRIBUTE)
 
 
 cdef class CHttpProtocol(HttpConnection):
@@ -913,6 +1117,9 @@ cdef class CHttpProtocol(HttpConnection):
     cdef RequestExchange reading_exchange
     cdef RequestExchange active_exchange
     cdef RequestExchange idle_exchange
+    # The response said close but its handler still reads the body: the
+    # connection closes when that handler returns (``close_on_handler_return``).
+    cdef RequestExchange close_on_return
     cdef object pending_exchanges
     cdef int head_bytes
     cdef int max_header_bytes
@@ -935,7 +1142,6 @@ cdef class CHttpProtocol(HttpConnection):
     cdef object held_data
     cdef Py_ssize_t held_offset
     cdef bint pump_scheduled
-    cdef AppState _app_state
     cdef object _in_buf
     cdef object _in_view
     cdef public int parse_mode
@@ -956,6 +1162,9 @@ cdef class CHttpProtocol(HttpConnection):
     # 0.0 = arm on the next tick; the final GOAWAY goes out at the deadline.
     cdef double h2_goaway_deadline
     cdef double h2_cancel_tokens
+    # Exchanges of reset streams whose handler still runs, oldest first
+    # (a dict as an ordered set). At most H2_ABANDONED_MAX.
+    cdef dict h2_abandoned_handlers
     # Body bytes held by streams whose handler has not been dispatched yet.
     cdef Py_ssize_t h2_deferred_bytes
     cdef double h2_cancel_ts
@@ -968,6 +1177,25 @@ cdef class CHttpProtocol(HttpConnection):
     cdef bint h1_headers_too_large
     # Set at headers-complete: later header callbacks are chunked trailers.
     cdef bint h1_in_trailers
+    # Chunk-extension bytes on the current chunk-size line.
+    cdef Py_ssize_t h1_chunk_ext
+    # Wire position of HTTP/1 input: bytes executed before the current
+    # ``llhttp_execute`` call, and that call's start, so a callback's
+    # ``at`` maps to ``h1_wire + (at - h1_exec_ptr)``.
+    cdef long long h1_wire
+    cdef const char* h1_exec_ptr
+    # Wire position where this request's target starts (-1 before it): the
+    # head's wire size, OWS included, is measured from here.
+    cdef long long h1_head_start
+    # Chunked body framing (Go's excess rule): end of the last data, header
+    # or trailer span; the excess; the credit of the chunk whose size line
+    # just ended (16 + 2 * size, taken at its first data).
+    cdef bint h1_chunked
+    # Why llhttp paused (PAUSE_AT_BODY, PAUSE_AT_CHUNK), 0 when it did not.
+    cdef int h1_pause
+    cdef long long h1_mark
+    cdef long long h1_excess
+    cdef long long h1_credit
     cdef int deferred_status
     cdef list _write_waiters
     # Bound once per connection: skips a method lookup on every request.
@@ -980,7 +1208,7 @@ cdef class CHttpProtocol(HttpConnection):
     cdef bint deferred_head
 
     def __cinit__(self):
-        _bind_settings()
+        _tune_malloc_once()
         self.parser = stario_parser_new()
         if self.parser == NULL:
             raise MemoryError()
@@ -1012,6 +1240,7 @@ cdef class CHttpProtocol(HttpConnection):
         self.h2_in_send = False
         self.h2_cancel_tokens = H2_RST_BURST
         self.h2_cancel_ts = 0.0
+        self.h2_abandoned_handlers = {}
         self.h2_deferred_bytes = 0
         self.h2_goaway_sent = False
         self.h2_goaway_pending = False
@@ -1075,11 +1304,17 @@ cdef class CHttpProtocol(HttpConnection):
         self._task_kw_eager = self.connections._task_kw_eager
         self._task_kw_lazy = self.connections._task_kw_lazy
         self._task_factory = loop.get_task_factory()
+        bind_server_names()  # bound already when an App was made
         self.noop_span = (
-            tracer.create("request") if isinstance(tracer, NoOpTracer) else None
+            tracer.create("request")
+            if isinstance(tracer, server_noop_tracer())
+            else None
         )
         self.compression = compression
         self._app_state = getattr(app, "_app_state", None)
+        if self._app_state is not None:
+            # Held by ``_app_state`` for this connection's life.
+            self.shutdown_flag = &self._app_state._shutting_down
         # Protocols are built on the loop's thread, so this is the same set
         # App.tasks returns here; binding it skips a threading.local lookup
         # per request.
@@ -1179,12 +1414,20 @@ cdef class CHttpProtocol(HttpConnection):
         # loss (both route through RequestExchange.c_abort).
         if ex._stream_disc is None:
             ex._stream_disc = self.loop.create_future()
-            if self.closed and not ex._stream_disc.done():
+            if (self.closed or ex._client_gone) and not ex._stream_disc.done():
                 ex._stream_disc.set_result(None)
         return ex._stream_disc
 
+    @property
+    def h2_abandoned(self):
+        """Handlers of reset streams that still run on this connection."""
+        return len(self.h2_abandoned_handlers)
+
     def connection_lost(self, exc):
         cdef RequestExchange exchange
+        cdef double now = self.loop.time()
+        cdef list tasks
+        cdef _AbandonedAfterClose after
         self.closed = True
         self._cancel_timeout()
         self.h2_goaway_pending = False
@@ -1197,12 +1440,27 @@ cdef class CHttpProtocol(HttpConnection):
             nghttp2_session_del(self.h2)
             self.h2 = NULL
         self.h2_deferred_bytes = 0
+        if self.h2_abandoned_handlers:
+            # Handlers of reset streams outlive their connection by
+            # H2_ABANDONED_AFTER_CLOSE, then are cancelled: a client cannot
+            # leave them behind across connections. The loop's tick holds
+            # the deadline.
+            tasks = [
+                (<RequestExchange>exchange)._handler_task
+                for exchange in self.h2_abandoned_handlers
+            ]
+            for exchange in self.h2_abandoned_handlers:
+                exchange._h2_abandoned = False
+            self.h2_abandoned_handlers.clear()
+            after = _AbandonedAfterClose(tasks, now + H2_ABANDONED_AFTER_CLOSE)
+            after._owner = self.connections
+            self.connections.watch(after, self.loop)
         for exchange in list(self.h2_streams.values()):
             # The session is gone, so no response bytes of this stream can
             # still be in flight: the exchange may recycle once its handler
             # and response are done.
             exchange._h2_outbound = False
-            exchange.c_abort()
+            exchange.c_client_gone()
             if not exchange.handler_started:
                 exchange.cancel_before_start()
         self.h2_streams.clear()
@@ -1210,8 +1468,9 @@ cdef class CHttpProtocol(HttpConnection):
         if self.idle_exchange is not None:
             self.idle_exchange.recycle()
             self.idle_exchange = None
+        self.close_on_return = None
         if self.reading_exchange is not None:
-            self.reading_exchange.c_abort()
+            self.reading_exchange.c_client_gone()
         for exchange in self.pending_exchanges:
             exchange.cancel_before_start()
         self.pending_exchanges.clear()
@@ -1221,7 +1480,7 @@ cdef class CHttpProtocol(HttpConnection):
         ):
             self.reading_exchange.cancel_before_start()
         if self.active_exchange is not None:
-            self.active_exchange.c_abort()
+            self.active_exchange.c_client_gone()
 
         if self.disconnect is not None and not self.disconnect.done():
             self.disconnect.set_result(None)
@@ -1446,6 +1705,12 @@ cdef class CHttpProtocol(HttpConnection):
                     seconds = self.header_timeout
                 elif self.timeout_kind == TIMEOUT_BODY:
                     seconds = self.body_timeout
+                elif self.timeout_kind == TIMEOUT_DRAIN:
+                    seconds = (
+                        self.keep_alive_timeout
+                        if self.keep_alive_timeout > 0
+                        else self.body_timeout
+                    )
                 else:
                     seconds = self.keep_alive_timeout
                 if seconds <= 0.0:
@@ -1622,8 +1887,7 @@ cdef class CHttpProtocol(HttpConnection):
             return
 
         if self.parse_mode == PARSE_H2:
-            if not self.h2_streams:
-                self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
+            self._h2_arm_idle()
             return
 
         if (
@@ -1637,13 +1901,19 @@ cdef class CHttpProtocol(HttpConnection):
         if (
             self.parse_mode == PARSE_H1
             and self.reading_exchange is not None
-            and (
-                self.reading_exchange._discard_body
-                or self.h1_headers_too_large
-            )
             and not self.reading_exchange._body_complete
         ):
-            self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
+            if self.reading_exchange._discard_body:
+                # A drain after the handler: one deadline, which drained
+                # bytes (a trickle, leading zeros) do not move.
+                self._arm_timeout(
+                    TIMEOUT_DRAIN,
+                    self.keep_alive_timeout
+                    if self.keep_alive_timeout > 0
+                    else self.body_timeout,
+                )
+            elif self.h1_headers_too_large:
+                self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
 
     cdef void _pump_data(self, object data, Py_ssize_t offset) noexcept:
         cdef const char* ptr = NULL
@@ -1773,6 +2043,34 @@ cdef class CHttpProtocol(HttpConnection):
         self.lingering = True
         self.linger_deadline = 0.0
 
+    cdef void _close_when_done(self, RequestExchange exchange):
+        """Close after this response, or when its handler returns.
+
+        Go decides ``Connection: close`` at the head, but body reads keep
+        working until the handler returns. So while the handler runs and
+        the body is unfinished, only stop taking new requests; the close
+        (lingering, after the discard cap) waits for the handler.
+        """
+        if (
+            exchange.handler_started
+            and not exchange.handler_done
+            and exchange._body_active
+            and not exchange._body_complete
+        ):
+            self.close_on_return = exchange
+            exchange._close_on_return = True
+            return
+        self._close_after_response(exchange)
+
+    cdef void close_on_handler_return(self, RequestExchange exchange):
+        cdef object transport = self.transport
+        if self.close_on_return is not exchange:
+            return
+        self.close_on_return = None
+        if transport is None or transport.is_closing():
+            return
+        self._close_after_response(exchange)
+
     cdef void _close_after_response(self, RequestExchange exchange):
         # The client may still be sending the body of this request.
         if exchange._body_active and not exchange._body_complete:
@@ -1869,8 +2167,14 @@ cdef class CHttpProtocol(HttpConnection):
         """A future to await before writing more, or None to go ahead."""
         cdef object fut
         cdef object transport = self.transport
-        if self.closed or transport is None or transport.is_closing():
-            return None
+        if (
+            self.closed
+            or exchange._client_gone
+            or transport is None
+            or transport.is_closing()
+        ):
+            # w.drain() yields once instead of returning at once.
+            return False
         if self.pause_reasons & PAUSE_WRITE:
             fut = self.loop.create_future()
             self._write_waiters.append(fut)
@@ -1924,6 +2228,10 @@ cdef class CHttpProtocol(HttpConnection):
     cdef void _on_message_begin(self) noexcept:
         if self.rejected:
             return
+        if self.close_on_return is not None:
+            # The last response said close: no request after it is read.
+            self.rejected = True
+            return
         # Pool miss: constructing an exchange can raise. Keep-alive reuse
         # in ``_take_exchange`` is noexcept.
         try:
@@ -1934,38 +2242,156 @@ cdef class CHttpProtocol(HttpConnection):
             return
         # Seed the header budget: the request line itself costs a field.
         self.head_bytes = 40
+        self.h1_head_start = -1
         self.request_dispatched = False
         self.header_timeout_reset = True
         self.h1_headers_too_large = False
         self.h1_in_trailers = False
+        self.h1_chunk_ext = 0
+        self.h1_chunked = False
 
     cdef void _on_url(self, const char* at, size_t length) noexcept:
         if self.rejected or self.reading_exchange is None:
             return
+        if self.h1_head_start < 0:
+            self.h1_head_start = self._wire_at(at)
         if self.h1_headers_too_large or self._header_too_large(length):
             return
         if self.reading_exchange.append_request_url(at, length) != 0:
             self.h1_headers_too_large = True
 
-    cdef void _on_header_field(self, const char* at, size_t length) noexcept:
-        if self.rejected or self.reading_exchange is None or self.h1_in_trailers:
+    cdef inline long long _wire_at(self, const char* at) noexcept:
+        return self.h1_wire + <long long>(at - self.h1_exec_ptr)
+
+    cdef void _chunk_overhead(self, long long gap) noexcept:
+        """Go's excess rule for one chunk: add its framing, take its credit."""
+        cdef RequestExchange exchange = self.reading_exchange
+        self.h1_excess += gap - self.h1_credit
+        self.h1_credit = 0
+        if self.h1_excess < 0:
+            self.h1_excess = 0
+        if exchange is not None:
+            # Wire bytes, not data alone, count toward the drain cap.
+            exchange._wire_extra += <Py_ssize_t>gap
+        if self.h1_excess > CHUNK_EXCESS_MAX:
+            self._protocol_error(400, "Invalid HTTP request")
+
+    cdef void _check_chunk_pending(self) noexcept:
+        """After a read: a chunk-size line still open counts as framing too.
+
+        Leading zeros and extensions without end give no callback; this
+        bounds them as Go's line limit and excess rule do.
+        """
+        if self.rejected or self.reading_exchange is None:
             return
-        if self.h1_headers_too_large or self._header_too_large(length):
+        if (
+            self.h1_excess + (self.h1_wire - self.h1_mark) - self.h1_credit
+            > CHUNK_EXCESS_MAX
+        ):
+            self._protocol_error(400, "Invalid HTTP request")
+
+    cdef inline bint _head_wire_over(self, const char* end) noexcept:
+        """True when the head, in wire bytes up to ``end``, passes the limit.
+
+        Spans alone leave out the whitespace before a value, so a field of
+        ``a:`` plus 15 KB of spaces cost 33 bytes. The wire size from the
+        request target counts it. Normal heads are smaller on the wire than
+        in the budget (each field is charged 32 bytes for about 4 bytes of
+        separators), so only padded heads meet this check.
+        """
+        if (
+            self._wire_at(end) - self.h1_head_start
+            <= <long long>self.max_header_bytes
+        ):
+            return False
+        self._head_wire_refuse(self._wire_at(end))
+        return True
+
+    cdef void _head_wire_refuse(self, long long end) noexcept:
+        """Past ``max_header_bytes`` on the wire: the 431 of an over-long head
+        (keep-alive when it can be). Past ``HEAD_WIRE_ALLOWANCE`` more: 431
+        and close now, so the rest of the head is never read."""
+        self.h1_headers_too_large = True
+        if (
+            end - self.h1_head_start
+            > <long long>self.max_header_bytes + HEAD_WIRE_ALLOWANCE
+        ):
+            self._protocol_error(431, "Request header fields too large")
+
+    cdef void _check_head_pending(self) noexcept:
+        """After a read: an unfinished head (a line of OWS, a target or a
+        field without end) counts in wire bytes too."""
+        if (
+            self.h1_head_start >= 0
+            and self.h1_wire - self.h1_head_start
+            > <long long>self.max_header_bytes + HEAD_WIRE_ALLOWANCE
+        ):
+            self._head_wire_refuse(self.h1_wire)
+
+    cdef void _trailer_bytes(self, size_t length) noexcept:
+        """Count chunked trailer bytes against ``max_header_bytes``.
+
+        Trailers are dropped (RFC 9110 6.5), but they still cost parse
+        time: the head and its trailers share one budget, as Go bounds a
+        trailer by its read buffer. Past it, the request ends like an
+        over-long head: 431 and close, or only the close once a response
+        has started (``_protocol_error`` picks).
+        """
+        if self._header_too_large(length):
+            self.h1_headers_too_large = False
+            self._protocol_error(431, "Request header fields too large")
+
+    cdef void _trailer_wire(self, const char* end) noexcept:
+        """Charge the trailer bytes since the last span (``h1_mark``), OWS
+        and line breaks included, and move the mark to ``end``."""
+        cdef long long wire = self._wire_at(end)
+        cdef long long gap = wire - self.h1_mark
+        self.h1_mark = wire
+        if gap > 0:
+            self._trailer_bytes(<size_t>gap)
+
+    cdef void _on_header_field(self, const char* at, size_t length) noexcept:
+        if self.rejected or self.reading_exchange is None:
+            return
+        if self.h1_in_trailers:
+            # Trailer bytes are counted against max_header_bytes, not as
+            # framing, in wire bytes: the line break before the field too.
+            self._trailer_wire(at + length)
+            return
+        if (
+            self._head_wire_over(at + length)
+            or self.h1_headers_too_large
+            or self._header_too_large(length)
+        ):
             return
         if self.reading_exchange.append_request_header_name(at, length) != 0:
             self._protocol_error(400, "Invalid HTTP request")
 
     cdef void _on_header_value(self, const char* at, size_t length) noexcept:
-        if self.rejected or self.reading_exchange is None or self.h1_in_trailers:
+        if self.rejected or self.reading_exchange is None:
             return
-        if self.h1_headers_too_large or self._header_too_large(length):
+        if self.h1_in_trailers:
+            # The colon and the whitespace before the value count too.
+            self._trailer_wire(at + length)
+            return
+        if (
+            self._head_wire_over(at + length)
+            or self.h1_headers_too_large
+            or self._header_too_large(length)
+        ):
             return
         if self.reading_exchange.append_request_header_value(at, length) != 0:
             self._protocol_error(400, "Invalid HTTP request")
 
     cdef void _on_header_value_complete(self) noexcept:
         # Trailers (RFC 9110 §6.5) are dropped, never merged into headers.
-        if self.h1_headers_too_large or self.rejected or self.h1_in_trailers:
+        if self.rejected:
+            return
+        if self.h1_in_trailers:
+            if self.reading_exchange is not None:
+                self._trailer_bytes(HEADER_FIELD_OVERHEAD)
+            return
+        if self.h1_headers_too_large:
             return
         if self._header_too_large(HEADER_FIELD_OVERHEAD):
             return
@@ -1987,6 +2413,10 @@ cdef class CHttpProtocol(HttpConnection):
         self.h1_in_trailers = True
 
         flags = stario_parser_flags(self.parser)
+        if flags & F_CHUNKED:
+            self.h1_chunked = True
+            self.h1_excess = 0
+            self.h1_credit = 0
         content_length = stario_parser_content_length(self.parser)
         http_major = <int>llhttp_get_http_major(self.parser)
         http_minor = <int>llhttp_get_http_minor(self.parser)
@@ -2026,6 +2456,8 @@ cdef class CHttpProtocol(HttpConnection):
         # answer, then close.
         if (flags & F_TRANSFER_ENCODING) and http_minor == 0:
             exchange._keep_alive = False
+        # RFC 9112 C.2.2: an HTTP/1.0 keep-alive needs the answer to say so.
+        exchange._h10_keep_alive = http_minor == 0 and exchange._keep_alive
 
         if self.h1_headers_too_large:
             # Keep-alive only when there is no body to drain. A huge POST
@@ -2096,15 +2528,35 @@ cdef class CHttpProtocol(HttpConnection):
         if self.timeout_kind == TIMEOUT_BODY:
             # Deferred-body progress: re-arm on the next sweep, no loop.time().
             self.timeout_deadline = 0.0
+        if self.h1_chunked:
+            # Framing counts again from the end of this data.
+            self.h1_mark = self._wire_at(at + length)
         if self.reading_exchange.c_feed(at, length) != 0:
+            self._protocol_error(400, "Invalid HTTP request")
+
+    cdef void _on_chunk_extension(self, size_t length) noexcept:
+        """Bound the extensions of one chunk-size line (MAX_CHUNK_EXTENSIONS).
+
+        Past it the body is malformed: 400 and close, as any other bad
+        chunked framing. The size digits need no bound: llhttp refuses a
+        size that overflows, and leading zeros hold no memory.
+        """
+        if self.rejected or self.reading_exchange is None:
+            return
+        self.h1_chunk_ext += <Py_ssize_t>length
+        if self.h1_chunk_ext > MAX_CHUNK_EXTENSIONS:
             self._protocol_error(400, "Invalid HTTP request")
 
     cdef void _on_message_complete(self) noexcept:
         cdef RequestExchange exchange
         cdef object transport
         cdef bint keep_alive
+        self.h1_chunked = False
         if self.rejected:
             return
+        if self.timeout_kind == TIMEOUT_DRAIN:
+            # The drained body is in; the connection is idle again.
+            self._cancel_timeout()
 
         exchange = self.reading_exchange
         if self.h1_headers_too_large:
@@ -2533,7 +2985,7 @@ cdef class CHttpProtocol(HttpConnection):
                 span = exchange.span
                 if span is not None:
                     try:
-                        finish_request_span(
+                        server_finish_request_span()(
                             span,
                             method=exchange._method,
                             path=exchange.decode_request_path(),
@@ -2576,17 +3028,17 @@ cdef class CHttpProtocol(HttpConnection):
         if conn is not None and (
             conn == b"close" or conn.lower() == b"close"
         ):
-            self._close_after_response(exchange)
+            self._close_when_done(exchange)
             self._drop_pending()
             return
 
         keep = exchange._keep_alive
         if not keep or (
-            self._app_state.shutting_down
+            stario_flag_get(&self._app_state._shutting_down)
             if self._app_state is not None
             else self.app.shutting_down
         ):
-            self._close_after_response(exchange)
+            self._close_when_done(exchange)
             self._drop_pending()
             return
 
@@ -2629,7 +3081,9 @@ cdef class CHttpProtocol(HttpConnection):
         try:
             if span is None and self.tracer is not None:
                 span = self.tracer.create("request")
-            finish_request_span(span, status=status, method=method, path=path)
+            server_finish_request_span()(
+                span, status=status, method=method, path=path
+            )
         except Exception:
             _log.exception("Failed to finish the protocol span")
 
@@ -2748,8 +3202,14 @@ cdef class CHttpProtocol(HttpConnection):
         self.request_dispatched = True
         self.rejected = True
         self._cancel_timeout()
+        # The server ends this connection: ``w.server_closed`` tells a
+        # handler's ClientDisconnected apart from a client that left.
+        if exchange is not None:
+            exchange._server_closed = True
         try:
             if transport is None or transport.is_closing():
+                if self.active_exchange is not None:
+                    self.active_exchange._server_closed = True
                 self._abort_reading_and_pending()
                 return
 
@@ -2769,6 +3229,11 @@ cdef class CHttpProtocol(HttpConnection):
                 self._finish_protocol_span(status, span, method, path)
                 self._set_pause_reason(PAUSE_REJECTED, True)
                 return
+            # Not deferred: the connection closes now, under the active
+            # handler too. (A deferred error leaves the earlier responses
+            # to go out normally, so their handlers are not marked.)
+            if self.active_exchange is not None:
+                self.active_exchange._server_closed = True
 
             if exchange is not None and (
                 exchange._status_code >= 0 or exchange._completed
@@ -3081,6 +3546,33 @@ cdef class CHttpProtocol(HttpConnection):
             _log.exception("Failed to dispatch request")
             self._h2_fail_stream(ex._h2_stream_id)
 
+    cdef void h2_handler_ended(self, RequestExchange ex):
+        self.h2_abandoned_handlers.pop(ex, None)
+        if self.h2 != NULL:
+            self._h2_arm_idle()
+
+    cdef void _h2_abandon(self, RequestExchange ex):
+        """Hold the handler of a reset stream; past the cap, cancel the oldest.
+
+        The connection holds at most H2_MAX_CONCURRENT open streams
+        (nghttp2 refuses more) plus H2_ABANDONED_MAX of these, so no new
+        stream is ever refused for them and a client inside the stream limit
+        is never charged for one.
+        """
+        cdef RequestExchange oldest
+        cdef object task
+        if len(self.h2_abandoned_handlers) >= H2_ABANDONED_MAX:
+            oldest = <RequestExchange>next(iter(self.h2_abandoned_handlers))
+            del self.h2_abandoned_handlers[oldest]
+            oldest._h2_abandoned = False
+            task = oldest._handler_task
+            # 5.9's rule, past the cap only. Its disconnect future resolved
+            # at its own reset, so no alive() cancel can be in flight.
+            if task is not None and not _task_done(task) and task.cancelling() == 0:
+                task.cancel()
+        ex._h2_abandoned = True
+        self.h2_abandoned_handlers[ex] = None
+
     cdef void _h2_begin_stream(self, int32_t stream_id):
         cdef RequestExchange ex
         if stream_id in self.h2_streams:
@@ -3373,8 +3865,7 @@ cdef class CHttpProtocol(HttpConnection):
             nghttp2_session_set_stream_user_data(self.h2, stream_id, NULL)
         ex = self.h2_streams.pop(stream_id, None)
         if ex is None:
-            if not self.h2_streams and not self.rejected:
-                self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
+            self._h2_arm_idle()
             return
 
         self._h2_settle(ex)
@@ -3386,21 +3877,22 @@ cdef class CHttpProtocol(HttpConnection):
 
         if not ex._completed:
             task = ex._handler_task
-            ex.c_abort()
             if task is not None and not task.done():
-                # alive() already cancelled through the stream disconnect
-                # future; a second bare cancel here would escape __aexit__
-                # as a foreign CancelledError, so defer it one tick.
-                if ex._stream_disc is not None:
-                    self.loop.call_soon(_cancel_unless_cancelling, task)
-                else:
-                    # Recycle from on_handler_done after CancelledError so
-                    # the handler cannot touch a pooled exchange.
-                    task.cancel()
-                self._h2_count_cancelled_handler()
+                # Go's model: the client leaving is a signal, not a cancel.
+                # c.disconnected turns True and every disconnect wait wakes
+                # (an alive() block cancels itself, as on HTTP/1.1); writes
+                # go nowhere and the handler runs on until it returns. The
+                # exchange is not recycled before that: _maybe_recycle waits
+                # for handler_done, set by on_handler_done. The connection
+                # holds the handler, capped (_h2_abandon).
+                ex.c_client_gone()
+                self._h2_abandon(ex)
+                self._h2_count_abandoned_stream()
             elif not ex.handler_started:
+                ex.c_abort()
                 ex.cancel_before_start()
             else:
+                ex.c_abort()
                 ex._completed = True
                 # A finished task whose done-callback is still queued
                 # recycles from that callback, not here.
@@ -3409,10 +3901,25 @@ cdef class CHttpProtocol(HttpConnection):
         else:
             ex._maybe_recycle()
 
-        if not self.h2_streams and not self.rejected:
+        self._h2_arm_idle()
+
+    cdef void _h2_arm_idle(self):
+        """Idle timeout once no stream is open and no reset handler runs.
+
+        A connection whose only work is handlers of reset streams stays
+        open until they end, so their work is not cut by the idle close (the
+        close would start their H2_ABANDONED_AFTER_CLOSE countdown). There
+        are at most H2_ABANDONED_MAX.
+        """
+        if (
+            not self.h2_streams
+            and not self.h2_abandoned_handlers
+            and not self.rejected
+            and not self.closed
+        ):
             self._arm_timeout(TIMEOUT_IDLE, self.keep_alive_timeout)
 
-    cdef void _h2_count_cancelled_handler(self):
+    cdef void _h2_count_abandoned_stream(self):
         """Rate-limit streams the server had to give up on.
 
         Called for a stream that closes while its handler is running, and
@@ -3421,8 +3928,8 @@ cdef class CHttpProtocol(HttpConnection):
         nghttp2's reset limit counts RST_STREAM frames the client sends. A
         client can also make the server reset a stream it already dispatched
         (MadeYouReset, CVE-2025-8671: a DATA frame past content-length,
-        malformed trailers, a window overflow), which starts and cancels a
-        handler per stream under any concurrency limit. Both kinds draw
+        malformed trailers, a window overflow), which starts a handler per
+        stream and frees its stream slot at once. Both kinds draw
         from this bucket; an empty one ends the connection.
         """
         cdef double now
@@ -3478,6 +3985,30 @@ cdef class CHttpProtocol(HttpConnection):
     cdef void h2_handler_finished(self, RequestExchange ex):
         self._h2_reset_if_half_open(ex)
         self._h2_send()
+
+    cdef void h1_drain_started(self, RequestExchange ex):
+        """The handler returned with the body unfinished: arm TIMEOUT_DRAIN.
+
+        Armed here, not by the next read, so a client that goes silent
+        once the handler is done still meets the deadline. It replaces an
+        idle deadline from ``response_completed`` (a read while the handler
+        ran may have cleared that one). A head that said close skips it:
+        the lingering close has its own deadline.
+        """
+        if (
+            self.reading_exchange is not ex
+            or self.close_on_return is ex
+            or self.rejected
+            or self.lingering
+        ):
+            return
+        if self.timeout_kind == TIMEOUT_NONE or self.timeout_kind == TIMEOUT_IDLE:
+            self._arm_timeout(
+                TIMEOUT_DRAIN,
+                self.keep_alive_timeout
+                if self.keep_alive_timeout > 0
+                else self.body_timeout,
+            )
 
     cdef void _h2_fail_stream(self, int32_t stream_id) noexcept:
         """Reset one stream after a server-side failure; others keep going."""
@@ -3989,6 +4520,31 @@ cdef class CHttpProtocol(HttpConnection):
                 return
         self._h1_execute_ptr(ptr, n)
 
+    cdef inline int _h1_exec(self, const char* ptr, Py_ssize_t n) noexcept:
+        """``llhttp_execute`` that keeps the wire position and resumes the
+        pause at each chunk-size line, after counting its framing."""
+        cdef int err
+        cdef const char* stop
+        while True:
+            self.h1_exec_ptr = ptr
+            err = llhttp_execute(self.parser, ptr, <size_t>n)
+            if err != HPE_PAUSED or self.h1_pause == 0:
+                self.h1_wire += n
+                return err
+            stop = llhttp_get_error_pos(self.parser)
+            self.h1_wire += <long long>(stop - ptr)
+            n -= stop - ptr
+            ptr = stop
+            if self.h1_pause == PAUSE_AT_CHUNK:
+                self._chunk_overhead(self.h1_wire - self.h1_mark)
+            self.h1_pause = 0
+            self.h1_mark = self.h1_wire
+            if self.rejected:
+                return HPE_OK
+            llhttp_resume(self.parser)
+            if n <= 0:
+                return HPE_OK
+
     cdef void _h1_execute_ptr(self, const char* ptr, Py_ssize_t n) noexcept:
         cdef Py_ssize_t offset = 0
         cdef Py_ssize_t end
@@ -3996,9 +4552,15 @@ cdef class CHttpProtocol(HttpConnection):
         if self.parser == NULL or n <= 0:
             return
         if n <= PARSER_QUANTUM:
-            err = llhttp_execute(self.parser, ptr, <size_t>n)
+            err = self._h1_exec(ptr, n)
+            if self.rejected:
+                return
             if err != HPE_OK:
                 self._protocol_error(400, "Invalid HTTP request")
+            elif self.h1_chunked:
+                self._check_chunk_pending()
+            elif self.reading_exchange is not None and not self.h1_in_trailers:
+                self._check_head_pending()
             return
         # Bound each execute so a pause flag set by a callback can stop the
         # rest of a large read; the remainder is held, not lost.
@@ -4006,10 +4568,20 @@ cdef class CHttpProtocol(HttpConnection):
             end = offset + PARSER_QUANTUM
             if end > n:
                 end = n
-            err = llhttp_execute(self.parser, ptr + offset, <size_t>(end - offset))
+            err = self._h1_exec(ptr + offset, end - offset)
+            if self.rejected:
+                return
             if err != HPE_OK:
                 self._protocol_error(400, "Invalid HTTP request")
                 return
+            if self.h1_chunked:
+                self._check_chunk_pending()
+                if self.rejected:
+                    return
+            elif self.reading_exchange is not None and not self.h1_in_trailers:
+                self._check_head_pending()
+                if self.rejected:
+                    return
             offset = end
             if self.pause_reasons:
                 if offset < n:

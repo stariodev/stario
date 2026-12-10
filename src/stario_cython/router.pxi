@@ -68,20 +68,29 @@ cdef object _ROUTER_MATCH_CLS = None
 cdef object _NF_HIT = None
 
 
+# Set (release store) once the names above are written; see bind_server_names.
+cdef int _router_symbols_bound = 0
+cdef object _router_symbols_lock = _threading.Lock()
+
+
 cdef void _router_symbols():
     global _ROUTER_EMPTY_ROUTE, _ROUTER_EMPTY_MATCH
     global _ROUTER_DEFAULT_NF, _ROUTER_DEFAULT_MNA, _ROUTER_MATCH_CLS, _NF_HIT
-    if _ROUTER_EMPTY_ROUTE is not None:
+    if stario_flag_get(&_router_symbols_bound):
         return
-    from stario.http.context import EMPTY_MATCH, Match
-    from stario.http.dispatch import default_not_found, method_not_allowed_handler
-    from stario.http.route import EMPTY_ROUTE
-    _ROUTER_EMPTY_ROUTE = EMPTY_ROUTE
-    _ROUTER_EMPTY_MATCH = EMPTY_MATCH
-    _ROUTER_DEFAULT_NF = default_not_found
-    _ROUTER_DEFAULT_MNA = method_not_allowed_handler
-    _ROUTER_MATCH_CLS = Match
-    _NF_HIT = (default_not_found, EMPTY_ROUTE, EMPTY_MATCH)
+    with _router_symbols_lock:
+        if stario_flag_get(&_router_symbols_bound):
+            return
+        from stario.http.context import EMPTY_MATCH, Match
+        from stario.http.dispatch import default_not_found, method_not_allowed_handler
+        from stario.http.route import EMPTY_ROUTE
+        _ROUTER_EMPTY_ROUTE = EMPTY_ROUTE
+        _ROUTER_EMPTY_MATCH = EMPTY_MATCH
+        _ROUTER_DEFAULT_NF = default_not_found
+        _ROUTER_DEFAULT_MNA = method_not_allowed_handler
+        _ROUTER_MATCH_CLS = Match
+        _NF_HIT = (default_not_found, EMPTY_ROUTE, EMPTY_MATCH)
+        stario_flag_set(&_router_symbols_bound, 1)
 
 
 cdef object _pack(object handler, object route, object match):
@@ -583,9 +592,20 @@ cdef class CRouter:
 @cython.final
 cdef class AppState:
     def __cinit__(self):
+        bind_server_names()
         self.host_routing = False
-        self.shutting_down = False
+        self._shutting_down = 0
         self.router = None
+
+    @property
+    def shutting_down(self):
+        """Set by the thread that shuts the app down, read by every loop:
+        an atomic flag (``stario_atomic.h``), never a plain field."""
+        return stario_flag_get(&self._shutting_down) != 0
+
+    @shutting_down.setter
+    def shutting_down(self, bint value):
+        stario_flag_set(&self._shutting_down, value)
 
 
 cpdef CRouter compile_router(object router):

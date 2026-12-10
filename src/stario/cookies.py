@@ -3,6 +3,7 @@
 Read inbound cookies via `req.cookies` (Cython ``ParsedCookies``, on demand).
 Write outbound cookies with `set_cookie` / `delete_cookie` on a `Writer`.
 `SignedCookie` signs a JSON payload that the client can read but not change.
+`morsels_from_lines` reads `Set-Cookie` lines into `(name, Morsel)` pairs.
 """
 
 import base64
@@ -10,14 +11,15 @@ import hashlib
 import hmac
 import http.cookies
 import re
-import string
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Any, Literal
 
+from stario._cookie_wire import cookie_pair as _cookie_pair
+from stario._cookie_wire import morsels_from_lines as morsels_from_lines
 from stario.exceptions import StarioError
 from stario.http.request import Request
 from stario.http.writer import Writer
@@ -26,32 +28,7 @@ from stario_cython.exchange import ParsedCookies
 
 _SAMESITE = frozenset(("lax", "strict", "none"))
 
-# The `Set-Cookie` line `http.cookies.SimpleCookie` writes, without building
-# a SimpleCookie and Morsel per call (most of set_cookie's cost): the same
-# legal-name set, value quoting, control-character check, and attribute order.
-_LEGAL_CHARS = string.ascii_letters + string.digits + "!#$%&'*+-.^_`|~:"
-_is_legal = re.compile(f"[{re.escape(_LEGAL_CHARS)}]+").fullmatch
-_QUOTE = {
-    n: f"\\{n:03o}"
-    for n in set(range(256)) - set(map(ord, _LEGAL_CHARS + " ()/<=>?@[]{}"))
-}
-_QUOTE.update({ord('"'): '\\"', ord("\\"): "\\\\"})
 _has_control = re.compile(r"[\x00-\x1F\x7F]").search
-# Morsel's reserved attribute names: a cookie may not be named one of them.
-_RESERVED = frozenset(
-    (
-        "expires",
-        "path",
-        "comment",
-        "domain",
-        "max-age",
-        "secure",
-        "httponly",
-        "version",
-        "samesite",
-        "partitioned",
-    )
-)
 
 
 def _cookie_line(
@@ -66,11 +43,8 @@ def _cookie_line(
     secure: bool,
 ) -> str:
     """`SimpleCookie` output for one cookie; `CookieError` where it raises one."""
-    if name.lower() in _RESERVED or not _is_legal(name):
-        raise http.cookies.CookieError(f"Illegal key {name!r}")
     text = str(value)
-    coded = text if _is_legal(text) else '"' + text.translate(_QUOTE) + '"'
-    parts = [f"{name}={coded}"]
+    parts = [_cookie_pair(name, text)]
     # Morsel writes its attributes sorted by key and skips empty ones.
     if domain:
         parts.append(f"Domain={domain}")
@@ -90,21 +64,6 @@ def _cookie_line(
     if _has_control(line) or _has_control(text):
         raise http.cookies.CookieError("Control characters are not allowed in cookies")
     return line.strip()
-
-
-def morsels_from_lines(
-    header_values: Iterable[str],
-) -> Iterator[tuple[str, http.cookies.Morsel[str]]]:
-    """Yield `(name, morsel)` from header field-values; skip malformed lines."""
-    for header_value in header_values:
-        if not header_value:
-            continue
-        parsed = http.cookies.SimpleCookie()
-        try:
-            parsed.load(header_value)
-        except http.cookies.CookieError:
-            continue
-        yield from parsed.items()
 
 
 def parse_cookie_headers(cookie_strings: Iterable[str]) -> dict[str, str]:

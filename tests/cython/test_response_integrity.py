@@ -227,7 +227,8 @@ async def test_chunked_trailers_are_not_merged_into_headers() -> None:
 
 
 @pytest.mark.asyncio
-async def test_oversized_trailers_do_not_break_the_request() -> None:
+async def test_oversized_trailers_end_the_request_with_431() -> None:
+    """Trailers share the head's max_header_bytes budget (as Go bounds them)."""
     app = App()
 
     async def upload(c, w) -> None:
@@ -242,11 +243,12 @@ async def test_oversized_trailers_do_not_break_the_request() -> None:
             b"GET /missing HTTP/1.1\r\nHost: t\r\n\r\n"
         )
         first = await read_response(reader)
-        second = await read_response(reader)
+        async with asyncio.timeout(2):
+            rest = await reader.read()
         writer.close()
-    assert first.startswith(b"HTTP/1.1 200")
-    assert first.endswith(b"abc")
-    assert second.startswith(b"HTTP/1.1 404")
+    assert first.startswith(b"HTTP/1.1 431")
+    assert b"connection: close" in first.lower()
+    assert rest == b""
 
 
 @pytest.mark.asyncio
@@ -399,14 +401,13 @@ async def test_h2_no_rst_stream_after_client_reset() -> None:
     started = asyncio.Event()
     aborted = asyncio.Event()
 
-    async def page(_c, w) -> None:
+    async def page(c, w) -> None:
         started.set()
-        try:
-            await asyncio.sleep(5)
-        except asyncio.CancelledError:
-            w.abort()
-            aborted.set()
-            raise
+        # The reset does not cancel the handler; it sees the client leave.
+        while not c.disconnected:
+            await asyncio.sleep(0.01)
+        w.abort()
+        aborted.set()
 
     app.add(Route("GET /"), page)
     async with running_server(app) as port:

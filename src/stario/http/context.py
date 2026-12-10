@@ -75,12 +75,20 @@ class Context(Protocol):
 
     @property
     def disconnect(self) -> asyncio.Future[None]:
-        """Completes when the client closes this request's connection."""
+        """Completes when this request's client leaves.
+
+        HTTP/1.1: the connection closed. HTTP/2: the stream was reset or the
+        connection was lost. ``disconnected`` turns True at the same time.
+        """
         ...
 
     @property
     def disconnected(self) -> bool:
-        """``True`` when the client closed this request's connection."""
+        """``True`` once this request's client left (``w.disconnected`` too).
+
+        HTTP/1.1: the connection closed. HTTP/2: the stream was reset or the
+        connection was lost.
+        """
         ...
 
     @property

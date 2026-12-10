@@ -20,6 +20,7 @@ from stario.exceptions import StarioError
 from stario.http.config import RequestPolicy, ServerConfig
 from stario.http.server import SHUTDOWN_SIGNALS, Server
 from stario.telemetry.json import JsonTracer
+from tests.cython import h2wire as h2
 from tests.helpers import make_context
 
 
@@ -496,6 +497,80 @@ class TestServerRunLifecycle:
             "TestServerRunLifecycle.test_shutdown_names_each_cancelled_task.<locals>.deaf_loop",
             "ticker",
         ]
+
+    @pytest.mark.parametrize("ends", [True, False], ids=["finishes", "never-ends"])
+    async def test_shutdown_drains_a_handler_whose_h2_stream_was_reset(
+        self, listen_target, ends: bool
+    ) -> None:
+        """A reset does not cancel the handler, so it still counts as running
+        for the drain: it is waited for, and cancelled past the graceful
+        timeout like any other handler."""
+        output = StringIO()
+        tracer = JsonTracer(output)
+        apps: list[App] = []
+        saw_reset = asyncio.Event()
+        events: list[str] = []
+
+        async def serve_bootstrap(app: App, span: Any):
+            apps.append(app)
+
+            async def work(c, _w) -> None:
+                while not c.disconnected:
+                    await asyncio.sleep(0.01)
+                saw_reset.set()
+                if ends:
+                    await asyncio.sleep(0.3)
+                    events.append("finished")
+                else:
+                    await asyncio.Event().wait()
+
+            app.add(Route("GET /"), work)
+            yield
+
+        server = Server(
+            serve_bootstrap,
+            tracer,
+            config=listen_target.config(graceful_shutdown_timeout=3.0 if ends else 0.2),
+        )
+
+        run_task = asyncio.create_task(_serve(server))
+        _reader, writer = await listen_target.connect()
+        try:
+            writer.write(
+                h2.H2_PREFACE
+                + h2.pack_frame(h2.TYPE_SETTINGS, 0, 0)
+                + h2.pack_frame(
+                    h2.TYPE_HEADERS,
+                    h2.FLAG_END_HEADERS | h2.FLAG_END_STREAM,
+                    1,
+                    h2.encode_request(),
+                )
+            )
+            await writer.drain()
+            await asyncio.sleep(0.05)
+            writer.write(
+                h2.pack_frame(
+                    h2.TYPE_RST_STREAM, 0, 1, h2.NGHTTP2_CANCEL.to_bytes(4, "big")
+                )
+            )
+            await writer.drain()
+            async with asyncio.timeout(2.0):
+                await saw_reset.wait()
+            apps[0].signal_shutdown()
+            async with asyncio.timeout(5.0):
+                await run_task
+        finally:
+            writer.close()
+
+        spans = [json.loads(line) for line in output.getvalue().splitlines()]
+        shutdown_span = next(s for s in spans if s["name"] == "server.shutdown")
+        cancelled = shutdown_span["attributes"]["server.shutdown.cancelled_tasks"]
+        if ends:
+            assert events == ["finished"]
+            assert cancelled == 0
+        else:
+            assert events == []
+            assert cancelled == 1
 
     @pytest.mark.skipif(
         sys.platform == "win32",

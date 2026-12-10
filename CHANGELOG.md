@@ -4,6 +4,463 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 5.10.0 - 2026-12-10
+
+Stario is now an HTTP client too. `stario.Client` calls outside APIs over
+HTTP/1.1 and HTTP/2 with no new dependency, and `TestClient` runs on it.
+`import stario` is lighter: every name loads on first use.
+
+A 5.9 app and its tests upgrade with no edit. A write never raises: no
+5.9 app sees a new exception from writing. Where `TestClient` will
+behave differently in 6.0, 5.10 keeps the 5.9 behaviour and warns at your
+line with the 6.0 spelling (see Deprecated). The design is in
+`docs/client-design.md`.
+
+Documentation:
+
+- Recipes: https://stario.dev/docs/how-tos/outside-apis
+- Reference and full rules: https://stario.dev/docs/reference/client
+
+### Added
+
+- **`stario.Client` and `stario.Transport`**, in the root import. They load
+  on first use, so a server that never calls out does not import them.
+  `Client` is policy. `Transport` is connections.
+- **Requests:** `get`, `post`, `put`, `patch`, `delete`, `head`, `options`,
+  `query` and `request`. The names are httpx's, plus `query` (httpx has none).
+  The shortcuts' keywords are typed (`**kwargs: Unpack[...]`), so a type
+  checker refuses a wrong one.
+- **Responses and streams:** `client.stream(...)` returns at the headers.
+  `body()`, `iter_bytes()`, `iter_lines()` and `iter_events()` read the
+  rest. `iter_events()` reads server-sent events by the WHATWG rules.
+  `iter_lines()` holds a line of at most `max_line_length` characters
+  (1 MiB) and `iter_events()` an event of at most `max_event_bytes`
+  (1 MiB); past either the response ends with `ProtocolError`.
+- **The `stario.http.client` names:**
+  - `Request`, `Response`, `CookieJar`
+  - `ClientMiddleware`, `Send`
+  - `ClientError`, `ConnectError`, `ProtocolError`, `ResponseTooLarge`,
+    `StatusError` (five, besides the builtin `TimeoutError`)
+  - `tls_context`
+
+  Reading a response on another event loop raises a private `ClientError`
+  subclass: it signals a programming bug, so it is not a public name.
+- **`bearer(token)`:** the middleware for a bearer token. `token` is a
+  string or a function. It adds nothing on a hop that left the origin.
+- **`AppTransport(app)`:** a Stario app as the other end of the client, in
+  memory. It replaces `httpx.MockTransport` in app tests. `http2=True` runs
+  the HTTP/2 path.
+- **`TestClient(http2=True)`:** runs the server's HTTP/2 path in memory.
+- **`stario.datastar` exports `string_literal` and `SignalValue`.** The
+  `stario.datastar.format` paths keep working.
+- **Defaults:** `timeout` 30 s, `connect_timeout` 10 s,
+  `max_response_bytes` 10 MiB. An unused connection closes after 90 s. No
+  cookies, no redirects. `None` turns a limit off, and it has to be written.
+- **Deadlines fire on time.** `timeout`, `connect_timeout` and
+  `stall_timeout` sit on the loop's 1 s tick; one that falls before the
+  next tick gets a `loop.call_at` timer of its own, so `timeout=0.2` ends
+  the call at 0.2 s. A call that ends before the last second of its
+  deadline arms no timer.
+- **Uploads:** a large body goes out in 64 KiB pieces, each written once
+  the socket took the one before (HTTP/1.1: a bytes body over 256 KiB and
+  any large streamed piece; HTTP/2: at most 64 KiB of frames per write).
+  So `stall_timeout` sees a slow, steady upload move. A streamed upload
+  stops when the response ends or a final head of 300 or more arrives (Go's
+  rule; a 1xx or 2xx head lets the upload go on), and the response is
+  returned: a server that answers 413 and stops reading no longer makes the
+  call time out. The client looks for that answer between pieces and while
+  it waits for the socket or the window, not while the body's own iterator
+  waits for data (Go reads the response at the same time). The HTTP/1.1
+  connection then closes after the response; the HTTP/2 stream ends with
+  `RST_STREAM` `NO_ERROR` (RFC 9113 8.1).
+- **Transport:** one retry, only where nothing can happen twice, never on a
+  status code. HTTP/2 pings (15 s), bounds its receive window and refuses
+  server push. HTTP/1.1 has no pipelining. Addresses are tried as RFC 8305
+  says. Proxies come from `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`; no
+  SOCKS.
+- **Tracing:** `span=c.span` records a `client.request` step, without the
+  query and the headers.
+- **Free threading:** one client is safe to share between worker loops. How
+  the work scales with the loops is not measured yet.
+- **`w.disconnected`:** True once the request's client left (an HTTP/1.1
+  disconnect, an HTTP/2 stream reset or a lost connection), the same
+  signal as `c.disconnected`. A broadcaster that holds only `w` drops a
+  gone subscriber with `if w.disconnected: subs.remove(w)`. `w.closing`
+  is True in more cases: also while the connection closes or the app
+  drains. A connection the server closed reads True too, once it has
+  closed (a later turn of the event loop, not yet when the body read
+  raises); `w.server_closed` is True at once and tells the two apart.
+
+Benchmark (`benchmarks/client/README.md`, Apple M1, TLS): 100 small JSON
+requests at a time run at 31,970 requests/s with Stario, against 521 with
+httpx and 21,588 with aiohttp. An open HTTP/1.1 stream over TLS costs
+319 KB, against 58 KB for httpx: asyncio's TLS layer keeps a 256 KiB read
+buffer.
+
+### Security
+
+- **The server bounds chunk extensions** (CVE-2024-22019 class). The
+  extensions of one chunk-size line may take 16 KiB; past that, the
+  request ends with 400 and the connection closes. 5.9 read them without a
+  limit: one line of `1;` and 1 GiB of extension bytes was parsed in full
+  for a 1-byte body, outside `max_body_bytes` and the body timeout.
+- **The server refuses chunked bodies that are mostly framing**, with Go's
+  rule for CVE-2023-39326: each chunk may carry 16 bytes of framing (size
+  line, leading zeros, extensions, CRLFs) plus twice its data, and the
+  excess may not pass 16 KiB. Past it: 400 and close, or only the close
+  once the response has started. The rule holds while a handler reads and
+  while the server drains. Real uploads (1-byte chunks, 8 KiB chunks)
+  pass.
+- **The server counts header whitespace against `max_header_bytes`.** The
+  whitespace before a field value was outside the count: 1000 fields of
+  `a:`, 15 KB of spaces and `x` (15 MB) passed the 64 KiB default, in the
+  head and in chunked trailers. The head is now also measured on the wire,
+  from the request target on, and trailers are counted in wire bytes. A
+  head over `max_header_bytes` on the wire gets the 431 of an over-long
+  head. One more than 16 KiB over it ends with 431 and a close at once, and
+  the rest is not read; 5.9 read an over-long head to its end, however
+  long, to answer a keep-alive 431. Ordinary heads are smaller on the wire
+  than in the count (each field is charged 32 bytes), so they are not
+  affected.
+
+The client's rules hold whatever a redirect function says. Each rule has a
+test. The full rules are at https://stario.dev/docs/reference/client.
+
+- Decompression is bounded: `max_response_bytes` counts decoded bytes, and
+  a bomb raises `ResponseTooLarge`. A zstd response may use a window of at
+  most 8 MiB (RFC 9659); a frame that asks for more fails with
+  `ProtocolError` at its header, before the window is allocated (libzstd
+  allows 128 MiB, which a 5 KB frame could make one stream hold).
+- A `base_url` keeps every request on its origin: a scheme, `//`, a
+  backslash, or `.` and `..` segments raise `ValueError`.
+- A redirect to another origin drops the default headers, the params, and
+  `Authorization`, `Cookie` and `Proxy-Authorization`.
+- A redirect from `https` to `http` is not followed.
+- TLS is verified by default, and no flag turns it off. A context that
+  does not check certificates or host names is used as given, with a
+  warning; `tls_context(cafile=...)` is the way for a private CA.
+- The response parser refuses the request-smuggling shapes, among them
+  any second `Content-Length` field (even an equal one) and a list value.
+- The client refuses a URL with a user name, a CR or LF in a header, an
+  odd host name, and a `Host`, `Content-Length` or `Transfer-Encoding`
+  header from the caller: the client writes those three itself (only a
+  streamed body may declare its own `Content-Length`).
+- Cookies follow RFC 6265, and the jar has size limits.
+- Bytes nobody asked for close the connection.
+- Error messages, and the `repr` of a `Request` or `Response`, show a URL
+  without its query string, fragment and credentials.
+- A proxy URL with a path, a query or an `@` after the host is refused. The
+  absolute-form target sent to an HTTP proxy has no fragment.
+- A body is never cut short: a close without `close_notify` fails it.
+
+A client middleware runs on every hop of a redirect chain. A middleware
+that adds a credential must check `request.left_origin`. `bearer` does.
+
+What the client does not do, so an app has to:
+
+- **No guard against private addresses.** An app that fetches URLs that its
+  users give must check the host itself. The client connects to
+  `127.0.0.1`, `10.0.0.0/8` and `169.254.169.254` like any address. A check
+  of the URL text is not enough: the resolver reads `http://127.1/` as
+  `127.0.0.1`, and a name can resolve to a private address.
+- **No public-suffix list by default.** The jar cannot know that `co.uk` is a
+  public suffix unless the app passes `CookieJar(public_suffix=...)`. A client
+  with `cookies=True` should talk to sites the app trusts.
+- **Only three headers are dropped on a redirect to another origin.**
+  `authorization`, `cookie` and `proxy-authorization` do not follow. Any
+  other header of the call, such as `x-api-key`, does. Put a key in the
+  default `headers` of the client, or use `bearer`.
+- **A redirect back to the first origin** gets the default headers and the
+  call's headers again.
+- **A DNS lookup cannot be cancelled.** `connect_timeout` ends the wait,
+  but the lookup thread runs on. Many requests to a name that does not
+  answer can fill the default executor of asyncio.
+- **A body that ends where the connection ends** fails with `ProtocolError`
+  after a reset, or a TLS close without `close_notify`. Through
+  `client.stream()`, the bytes read before the error stay with the caller.
+- **A path under `base_url` is checked as text.** An encoded slash alone
+  (`group%2Fproject`) passes.
+
+### Changed
+
+- **`TestClient` runs on the client.** It is a `Client` whose transport is
+  the app. What a 5.9 test observes stays, each checked against 5.9.0:
+  - `client.cookies` is a plain dict that is read on every request;
+  - 301, 302 and 303 turn any method but HEAD into a GET;
+  - the query is written again as 5.9 wrote it (`?q=a b&flag` goes as
+    `q=a+b&flag=`);
+  - a `host` header is sent as given;
+  - a test's own `content-length` is replaced by the body's length, and its
+    `transfer-encoding` is sent next to it, so the app answers 400 (both
+    warn: see Deprecated);
+  - leaving a `stream()` block waits for the handler until the request's
+    deadline (`request_timeout`, 30 s), then cancels it;
+  - a redirect chain that fails (too many redirects, a timeout) records
+    each hop it read in `client.exchanges`;
+  - `raise_for_status()` says `"404 Not Found: <the whole body>"` (the
+    client's own says only `"404 Not Found"`, the body stays on
+    `exc.response`), and too many redirects says `"Too many redirects. Exceeded configured limit of
+    20."`, as `RuntimeError` subclasses (`StatusError`, `ClientError`);
+  - every 5.9 module path under `stario.testing` imports.
+
+  `TestResponse` is still the 5.9 dataclass. `TestResponse` and
+  `TestStreamResponse` are also the client's `Response` plus `span_id`, so
+  they gain `http_version`, `elapsed` and `iter_lines()`.
+- **Three 5.9 errors in `TestClient` are fixed:**
+  - a stream with `Content-Encoding` is decoded as it arrives (5.9 raised
+    `RuntimeError`);
+  - a charset that Python cannot use reads as UTF-8 (5.9 raised
+    `LookupError`);
+  - a 3xx with an empty `Location` is returned, not followed (5.9 followed
+    it to the same URL until the redirect limit).
+- **`xxh64` is part of `stario_cython.codecs`.** Fingerprints are
+  byte-identical to 5.9.0, so no asset URL changes. The separate extension
+  is gone: about 100 KB of RSS less.
+- **One cookie wire format for the server and the client.** `Set-Cookie`
+  lines are byte-identical to 5.9.0.
+- **The free-threading helpers are in `stario_cython.exchange`:** `freeze`,
+  `freeze_owned`, `freeze_code`, `new_shared`, `Shared` and
+  `FREE_THREADED`. Server code can use them without loading the client.
+- **`import stario` is lighter.** It no longer imports `asyncio`, and the
+  server does not load the client. Resident memory of a fresh process
+  (CPython 3.14, Apple M1; `tests/test_import_memory.py` guards it):
+
+  | | 5.9 | Now |
+  |---|---|---|
+  | `import stario` | 34.3 MB, 271 modules | 22.1 MB, 89 modules |
+  | An app with a running server | 34.9 MB | 31.6 MB |
+  | `from stario import Client` | 36.8 MB | 31.1 MB |
+  | `from stario.testing import TestClient` | 39.4 MB | 32.6 MB |
+
+  On 3.14t: `import stario` 40.2 to 24.9 MB, a running app 40.6 to 36.5 MB.
+- **An HTTP/2 reset no longer cancels the handler; it marks the client
+  gone, as on HTTP/1.1.** 5.9 cancelled the handler of a reset stream. Now
+  a client that leaves is a signal on both protocols, as in Go's net/http:
+  - `c.disconnected` turns True, and `c.alive()` ends its block (its
+    `async with` and `async for` forms work as before);
+  - the handler runs to its end: a form POST is not cut off between two
+    steps, and the code after a `while not c.disconnected:` loop runs;
+  - its writes go nowhere and never raise, and a body read raises
+    `ClientDisconnected`, as on an HTTP/1.1 disconnect.
+
+  One rule for writes, as in Go's net/http (where `Write` returns an error
+  most code ignores and `r.Context()` is the signal): `write()`, `drain()`,
+  `respond()`, `end()` and `write_headers()` to a client that left do
+  nothing and never raise, on HTTP/1.1 and HTTP/2, in any task, until the
+  request finishes. HTTP/1.1 in 5.9 already worked so. A request finishes
+  when its handler returned and its response is complete; as in 5.9, a
+  `write()`, `respond()` or `write_headers()` to it then raises
+  `StarioRuntime`. `await w.drain()` to a client
+  that left yields to the event loop once, so a
+  `while True: w.write(...); await w.drain()` loop can no longer hold the
+  event loop. Check `c.disconnected` (or `w.disconnected`) or use
+  `c.alive()` to stop. A handler that ends with `ClientDisconnected` (from
+  a body read) while its client is gone is a quiet end: no error is
+  logged.
+
+  One connection holds at most 64 handlers of reset streams that still run.
+  A reset past that cancels the oldest of them, as 5.9 did to every one. New
+  streams are never refused for them, so a client that stays inside the 256
+  stream limit is never refused. The rapid-reset budget (CVE-2023-44487,
+  CVE-2025-8671) and its GOAWAY stay. When the connection closes, its reset
+  handlers still running are cancelled 5 s later.
+- **At an HTTP/2 reset, `except asyncio.CancelledError` in a handler no
+  longer runs,** because nothing cancels it (unless it waits in
+  `c.alive()`). Its `finally` runs when the handler ends.
+- **The span of a reset request gets `request.client_left` only when the
+  handler did not answer** (or ended with `ClientDisconnected`). A handler
+  that answers after the reset leaves a span without that attribute and
+  without a status code: its response went nowhere. 5.9 cancelled such a
+  handler and always set the attribute.
+- **Free-threading fixes.** The llhttp settings are built once, at import,
+  and the shutdown flag is atomic. The import graph has no cycle, so a
+  first use from two threads cannot deadlock. Outgoing connections of a
+  worker loop close when that worker drains.
+- **HTTP/1 keep-alive follows Go's net/http and RFC 9112:**
+  - A response head says `Connection: close` when more than 256 KiB of the
+    request body is still unsent, or a chunked body is unfinished and
+    unread, or a read of it failed (RFC 9112 9.6). As in Go, the handler
+    can still read the body after that response: the connection closes
+    (a lingering close) when the handler returns. After the handler
+    returns, the server drains at most 256 KiB of an unread body on a
+    kept connection (5.9 drained up to `max_body_bytes`), counted in wire
+    bytes, chunk framing included. The drain has one deadline,
+    `keep_alive_timeout` (`body_timeout` when that is off), which drained
+    bytes do not move. It starts when the handler returns, so a client that
+    sends nothing more after that is closed at it too (5.9 could leave such
+    a connection with no deadline at all).
+  - `w.server_closed` is True when the server, not the client, ended the
+    connection (a malformed body, trailers past the limit). A handler that
+    then ends with `ClientDisconnected` is not marked
+    `request.client_left`. A handler that then returns without a response
+    is not logged as an error: the server's 400 or 431 was the answer, and
+    the span gets `request.server_closed`. A protocol error behind
+    pipelined requests marks only the failing request; the requests before
+    it are answered normally and their `w.server_closed` stays False.
+  - While the app shuts down, every HTTP/1 response head says
+    `Connection: close` (5.9 closed without saying so).
+  - Chunked trailers count against `max_header_bytes` together with the
+    head, in wire bytes. Past it the request ends with 431 and a close, or
+    only a close if the response has started (5.9 read trailers without a
+    limit).
+  - An HTTP/1.0 request with `Connection: keep-alive` gets
+    `Connection: keep-alive` on a response of known length (RFC 9112
+    C.2.2), so the client reuses the connection. A streamed HTTP/1.0
+    response still closes.
+
+### Deprecated
+
+Each name keeps its 5.9 behaviour, warns with the replacement at your line,
+and is removed in 6.0. `TestClient` used the normal way does not warn.
+
+`stario_cython`:
+
+- **`stario_cython.xxh64`:** import `xxh64` from `stario_cython.codecs`.
+  Removed in 6.0.
+
+`stario.datastar`:
+
+- **The 5.8 `debounce=` and `throttle=` tuple warnings** now point at your
+  line, so the default warning filters show them. A filter keyed to
+  `stario.datastar.attributes` no longer matches.
+- **`stario.datastar.format.legacy_duration`, `legacy_duration_ms` and
+  `warn_deprecated`:** internal helpers, now warning. Removed in 6.0.
+
+`stario.testing`:
+
+- **`TestStreamResponse.iter_events()` without `rules=`** reads by the 5.9
+  rules and warns once when 6.0 would give another result. In 6.0 it
+  follows WHATWG, as `Response.iter_events()` does now:
+  - a heartbeat or an event with no data is not yielded;
+  - the `id` carries over to later events;
+  - exactly one space is stripped after the colon;
+  - a line that starts with a space is not a continuation, and a CR alone
+    ends a line;
+  - key order is `event`, `data`, `id`.
+
+  Write `iter_events(rules="whatwg")` to read by the 6.0 rules now, with no
+  warning.
+- **An event over `max_event_bytes` under the 5.9 rules** (1 MiB, 65 bytes
+  per data line counted on top) is yielded and warns. In 6.0 it raises
+  `ProtocolError`, as `rules="whatwg"` does now. A new bound: an unfinished
+  event over 64 MiB ends the stream with `ProtocolError`.
+- **A `content-length` or `transfer-encoding` header on a `TestClient`
+  request** warns at your line. 5.10 keeps 5.9's outcome: the client writes
+  the length from the body, and a test's `transfer-encoding` goes on the
+  wire next to it (the app answers 400). In 6.0 both raise `ValueError`, as
+  on `stario.Client`. Leave them out. A streamed body (`content=` an async
+  iterable) may still declare its `content-length`. Over HTTP/2
+  (`http2=True`, which 5.9 did not have) `transfer-encoding` raises now.
+- **`stario.testing.wire` and `stario.testing.request`:** use `TestClient`,
+  or `Client(transport=AppTransport(app))`. `Client.build_request(...)`
+  builds the request of a call; set each field with
+  `request.headers.set(name, value)` to merge headers. Removed in 6.0.
+- **`stario.testing.cookies`, `encode` and `types`:** the import raises
+  `ModuleNotFoundError` in 6.0. The warning of a name says what to write.
+  - `cookies.parse_set_cookie_headers`, `encode.parse_response_cookies`:
+    read `response.cookies`;
+  - `cookies.merge_cookie_jar`: `TestClient` updates `client.cookies`;
+    `Client(cookies=True)` keeps a `CookieJar`;
+  - `cookies.serialize_cookie_header`: no replacement;
+  - `cookies.morsels_from_lines`: `stario.cookies.morsels_from_lines`;
+  - `encode.encode_request_body`, `encode.expand_pairs`:
+    `Client.build_request(method, url, json=..., data=..., files=...)`;
+  - `encode.decode_content_encoding`: no replacement;
+  - `encode.parse_set_cookie_headers`: read `response.cookies`, or with no
+    response, `{name: m.value for name, m in
+    stario.cookies.morsels_from_lines(lines) if m.value}`;
+  - `encode.FileData`, `FormData`, `QueryParamInput`: no replacement;
+  - `encode._encode_multipart`, `encode._quote_disposition`: private, no
+    replacement;
+  - `types.CookieMap`, `FileData`, `FileValue`, `FormData`, `FormValue`,
+    `HeaderMap`, `QueryParamInput`, `QueryScalar`, `QueryValue`: annotate
+    with `Mapping[str, str]` and the like;
+  - `types.Headers`: import it from `stario.http.headers`.
+
+### Client, aligned with Go's net/http
+
+Nine changes to the client before 5.10 is tagged. Each has a test in
+`tests/client/test_go_alignment.py`. `TestClient` keeps its 5.9 behaviour
+for the redirect hop body, the redirect methods and the decoded headers.
+
+Added:
+
+- **`Transport(max_idle_connections_per_host=100)`.** A finished HTTP/1.1
+  connection released over the cap is closed, so a burst of N parallel calls
+  no longer leaves N connections open for 90 s. The cap is 100 per origin
+  per event loop. Go differs: its `MaxIdleConnsPerHost` defaults to 2 per
+  host, and its 100 is `MaxIdleConns`, one total across all hosts. `None`
+  keeps all, `0` keeps none. HTTP/2 is one connection per origin and is not
+  affected.
+- **A streamed upload with a known length.** With `content=` an async
+  iterable and a `content-length` header (one value, plain digits), the
+  body goes out with that length and no chunked framing, on HTTP/1.1 and
+  HTTP/2. A stream that yields fewer or more bytes raises `ProtocolError`
+  and closes the connection or resets the stream; no byte past the declared
+  length is sent. `content-length` stays refused with a bytes body and with
+  no body; `transfer-encoding` and `host` stay refused. (`TestClient` keeps
+  5.9's handling of the first two, with a warning: see Deprecated.)
+- **`CookieJar(public_suffix=...)`** (keyword-only): a function `(domain) -> bool`. A
+  `Set-Cookie` whose `Domain` is a public suffix is ignored, or host-only
+  when it is the request host (RFC 6265 section 5.3, step 5). Stario ships no
+  list: build the function from the `publicsuffixlist` package (see the
+  class docstring). With no function, nothing changes.
+- **`Response.decoded_from`:** the encoding the client decoded the body from
+  (`"gzip"`, `"br"`, `"zstd"`, `"deflate"`), else `None`.
+
+Changed:
+
+- **A redirect hop's body is read up to 2 KiB** (Go's maxBodySlurpSize). A
+  body that ends within it is kept as the hop's `content` in `history`. A
+  longer one closes the HTTP/1.1 connection or resets the HTTP/2 stream, and
+  the hop's `content` is empty. Before, a hop was read whole, up to
+  `max_response_bytes`, and a large one raised `ResponseTooLarge`. As in
+  Go, an error in that read (a corrupt encoding, a body cut short, a TLS
+  close without `close_notify`) is ignored: the hop's `content` is empty,
+  its connection is not used again, and the redirect is followed. The hop
+  is read before `max_redirects` is checked, as Go does.
+- **A decoded response has no `Content-Encoding` and no `Content-Length`**
+  in `response.headers` (Go does the same), so that forwarded headers match
+  the body in hand. This is decided when the headers arrive, for any
+  response that can have a body (not HEAD, 204 or 304), even an empty one;
+  the decoder itself is built at the first body byte. An app that reads
+  these headers after a call reads `response.decoded_from` instead.
+- **`idle_timeout` is `stall_timeout`:** `Client(stall_timeout=)`, and the
+  `stall_timeout=` of `request()`, `stream()`, `build_request()` and
+  `Request`. It is the longest gap between bytes. "Idle" now means an idle
+  connection (`idle_connection_timeout`). `TestClient` never had the
+  argument.
+- **`raise_for_status()` of the client says only the status and reason.** A
+  vendor's body can echo a token into logs and spans; it stays on
+  `exc.response`. `TestResponse` keeps the 5.9 message with the body.
+- **Retries:** `X-Idempotency-Key` counts as `Idempotency-Key`. A request
+  that failed on a reused connection before any byte was written is retried
+  once for any method, when its body is empty or bytes. A stream body is
+  never retried. The rule for a request that was sent is unchanged.
+- **TCP keepalive:** every client socket sets SO_KEEPALIVE, with probes
+  after 30 s idle and every 30 s where the platform names the option
+  (Go's DefaultTransport dialer).
+- **A redirect drops the body on 301, 302 and 303 for every method,** as
+  Go does (a GET or HEAD body included). `max_redirects` counts redirects
+  followed, 10 by default (httpx's default is 20); Go stops after 10
+  requests, which is 9 redirects.
+- **`CookieJar` takes `public_suffix` by keyword only.** Nothing else about
+  the jar changed.
+
+Security:
+
+- **301 and 302 turn any method but GET and HEAD into a GET with no body**
+  (Go's rule in client.go; RFC 9110 15.4.2 and 15.4.3 allow it only for POST,
+  so this is a stricter choice). Before, only POST did, so a `PUT` or
+  `DELETE` body went along with a 302 to another origin. `QUERY` is safe and
+  idempotent: on 301 and 302 it keeps its method and a bytes body, and a
+  reused connection that dies is retried for it as for GET. 303
+  turns any method but HEAD into a GET; 307 and 308 keep the method and
+  resend only a body that can be sent again. `content-type` and
+  `content-length` go with the body.
+- **Never a byte past a declared stream length** (request smuggling): the
+  writer stops and fails first.
+
 ## 5.9.0 - 2026-11-24
 
 Safer escaping, Datastar helpers that say when a call cannot mean what it

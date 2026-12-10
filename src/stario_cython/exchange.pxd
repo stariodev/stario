@@ -3,6 +3,10 @@ from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
 
 from stario_cython.compression_buf cimport StarioBrotli, StarioGzip, StarioZstd
 
+cdef extern from "stario_atomic.h":
+    int stario_flag_get(int* flag) noexcept nogil
+    void stario_flag_set(int* flag, int value) noexcept nogil
+
 cdef inline void _lower_copy(
     char* dst,
     const char* src,
@@ -23,8 +27,9 @@ cdef enum:
     ABORT_DISCONNECTED = 2
     ABORT_TIMEOUT = 3
     # Bodies this size dispatch once complete (body() is already bytes).
-    # An unread declared body this small is drained on keep-alive
-    # instead of closing the connection.
+    # Also Go's maxPostHandlerReadBytes: an HTTP/1 response head says
+    # ``Connection: close`` when more than this of the body is still
+    # unsent, and the server drains at most this much after the handler.
     SMALL_BODY = 256 * 1024
     # The largest body a read can accept (the limits are C ints).
     # ``RequestPolicy.max_body_bytes`` is only the default for one read.
@@ -40,6 +45,9 @@ cdef enum:
     PATH_OPTIONS_STAR = 16
 
 cdef int _fold_header_name(object name, char* buf, Py_ssize_t* out_n) except -1
+# 256 bytes: nonzero for an RFC 9110 tchar (the lowercase byte), 0 otherwise.
+# Filled at import; the client checks request methods and names with it.
+cdef const uint8_t* header_name_table() noexcept
 cdef object _intern_name(const char* src, size_t n)
 cdef object _encode_name(str name)
 cdef bint host_value_ok(const char* value, size_t n) noexcept
@@ -136,12 +144,20 @@ cdef Request make_request(
     object body,
 )
 
+cdef class AppState
+
 cdef class HttpConnection:
     """``cdef`` hooks implemented by ``CHttpProtocol``. Per-request flags live on RequestExchange."""
     cdef public int timeout_cleanup
+    # The app's shared flags (None for an app without one).
+    cdef AppState _app_state
+    # ``&_app_state._shutting_down``, or a constant 0 without an AppState:
+    # an HTTP/1 head reads it with one atomic load, no refcount, no call.
+    cdef int* shutdown_flag
     cdef void release_exchange(self, RequestExchange exchange)
     cdef void response_completed(self, RequestExchange exchange)
     cdef void close_lingering(self)
+    cdef void close_on_handler_return(self, RequestExchange exchange)
     cdef object date_line(self)
     cdef void set_body_paused(self, RequestExchange exchange, bint paused)
     cdef object ensure_disconnect(self)
@@ -169,10 +185,22 @@ cdef class HttpConnection:
     cdef void h2_end(self, RequestExchange ex)
     cdef void h2_abort(self, RequestExchange ex)
     cdef void h2_handler_finished(self, RequestExchange ex)
+    cdef void h1_drain_started(self, RequestExchange ex)
+    cdef void h2_handler_ended(self, RequestExchange ex)
+
+cdef class Ticked:
+    """Something with deadlines that a loop's ``Connections`` tick checks (client side)."""
+    cdef Py_ssize_t _tick_index
+    cdef void tick(self, double now)
+    cdef void drain(self)
+    cdef void due(self, double next_tick)
+    cdef void unwatched(self)
 
 cdef class AppState:
     cdef public bint host_routing
-    cdef public bint shutting_down
+    # Set by the thread that shuts the app down, read by every worker loop:
+    # an atomic flag (stario_atomic.h), behind the ``shutting_down`` property.
+    cdef int _shutting_down
     cdef public object router
 
 cdef class CNode
@@ -306,6 +334,16 @@ cdef class RequestExchange:
     # HTTP/1 keep-alive for this request. Set at headers-complete.
     # Recycle resets it; snapshot first if the connection still needs it.
     cdef bint _keep_alive
+    # An HTTP/1.0 request that asked for keep-alive: a response of known
+    # length says ``Connection: keep-alive`` (RFC 9112 C.2.2).
+    cdef bint _h10_keep_alive
+    # The response said close while the handler still runs with the body
+    # unfinished: the connection closes when the handler returns, so body
+    # reads keep working until then (as Go).
+    cdef bint _close_on_return
+    # The server closed the connection itself (a protocol error, or its
+    # own close), not the client: ``w.server_closed``.
+    cdef bint _server_closed
     cdef int _path_flags
     # Protocol-level answer (keep-alive 413/431) sent in order at dispatch.
     cdef int _protocol_status
@@ -366,6 +404,13 @@ cdef class RequestExchange:
     cdef Py_ssize_t _h2_body_mark
     # Stream-scoped disconnect future, resolved when this stream dies (HTTP/2).
     cdef object _stream_disc
+    # The client left while the handler runs (an HTTP/2 stream closed, or
+    # the connection was lost): writes go nowhere and never raise,
+    # ``c.disconnected`` / ``w.disconnected`` is True.
+    cdef bint _client_gone
+    # The stream was reset while the handler runs: the connection holds it
+    # in ``h2_abandoned`` (capped) until the handler task ends.
+    cdef bint _h2_abandoned
     cdef object _h2_date_line
     cdef object _h2_date_bare
     cdef object _handler_task
@@ -373,6 +418,12 @@ cdef class RequestExchange:
     cdef bint _expect_continue
     cdef bint _waiting
     cdef bint _discard_body
+    # ``_total_read`` past which a discarded HTTP/1 body closes the
+    # connection: SMALL_BODY more than had arrived when the handler ended.
+    cdef Py_ssize_t _discard_limit
+    # Chunked framing bytes of this body (size lines, extensions, CRLFs),
+    # added by the protocol: the drain cap counts wire bytes, not data.
+    cdef Py_ssize_t _wire_extra
     cdef object _body_buf
     cdef Py_ssize_t _body_used
     cdef Py_ssize_t _body_cap
@@ -392,6 +443,7 @@ cdef class RequestExchange:
     cdef object _h2_date_value(self)
     cdef void _h2_respond(self, object body, object content_type, int status, Py_ssize_t nbytes)
     cdef void start_response(self)
+    cdef void _h1_connection_field(self, Headers headers, bint known_length)
     cdef void _clear_request_binding(self) noexcept
     cdef const char* path_ptr(self, Py_ssize_t* n) noexcept
     cdef RequestHeaders _ensure_view(self)
@@ -445,6 +497,7 @@ cdef class RequestExchange:
     cdef int c_feed(self, const char* at, size_t length) noexcept
     cdef int c_complete(self) noexcept
     cdef void c_abort(self)
+    cdef void c_client_gone(self)
     cdef void _clear_body_storage(self) noexcept
     cdef char* _body_ptr(self) noexcept
     cdef int _body_reserve(self, Py_ssize_t need) noexcept
@@ -547,3 +600,10 @@ cdef RequestExchange acquire_exchange(
     int max_body_size,
     double body_timeout,
 )
+
+
+# Names from the server's Python modules, bound when an `App` is made (see
+# exchange.pyx): the client imports this module without them.
+cdef int bind_server_names() except -1
+cdef object server_finish_request_span()
+cdef object server_noop_tracer()

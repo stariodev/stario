@@ -23,12 +23,12 @@ from stario.markup.render import render_bytes
 from stario_cython.exchange import _warn_html_str
 from stario_cython.markup import check_raw_text
 
+from ._legacy import legacy_duration_ms
 from .format import (
     Duration,
     SignalValue,
     encode_signals,
     expand_signal_paths,
-    legacy_duration_ms,
     require_mapping,
 )
 

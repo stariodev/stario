@@ -1,4 +1,4 @@
-"""Request/response and telemetry snapshot types for the test client."""
+"""The request record and the telemetry snapshot types of the test client."""
 
 from dataclasses import dataclass, field
 from typing import Any

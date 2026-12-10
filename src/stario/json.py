@@ -10,16 +10,17 @@ functions must be safe to call from any thread.
 """
 
 import json as json_module
-import sysconfig
-import warnings
+import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, cast, overload
+
+from stario._deprecate import warn_deprecated
 
 if TYPE_CHECKING:
     from typing_extensions import deprecated
 else:
     # The decorator only informs type checkers. Runtime warnings are explicit
-    # warnings.warn calls, so warnings.deprecated would warn a second time.
+    # warn_deprecated calls, so warnings.deprecated would warn a second time.
     def deprecated(message: str, /) -> Callable[[Any], Any]:
         def decorator(obj: Any) -> Any:
             return obj
@@ -83,11 +84,9 @@ class StdlibJsonCodec:
     __slots__ = ()
 
     def __init__(self) -> None:
-        warnings.warn(
+        warn_deprecated(
             "StdlibJsonCodec is deprecated: stario.json uses the standard "
-            "library by default. Removed in 6.0.",
-            DeprecationWarning,
-            stacklevel=2,
+            "library by default. Removed in 6.0."
         )
 
     def dumps(
@@ -121,9 +120,12 @@ class StdlibJsonCodec:
 _STDLIB_ENCODER = json_module.JSONEncoder(
     allow_nan=False, ensure_ascii=False, separators=(",", ":")
 )
-if sysconfig.get_config_var("Py_GIL_DISABLED"):
-    # Free-threaded build: one shared encoder would have its refcount
-    # written by every thread on every call. An encoder per call scales.
+# The GIL is off (a free-threaded build that kept it off), read without
+# `sysconfig`, which costs a process 0.3 MB. A build that turns the GIL back
+# on never turns it off again, so the shared encoder stays safe there.
+if not getattr(sys, "_is_gil_enabled", lambda: True)():
+    # Free-threaded: one shared encoder would have its refcount written by
+    # every thread on every call. An encoder per call scales.
     def _stdlib_encode(value: Any, /) -> str:
         return json_module.dumps(
             value, allow_nan=False, ensure_ascii=False, separators=(",", ":")
@@ -180,12 +182,10 @@ def set_codec(encode: object, decode: object = None, /) -> None:
         _legacy = None
         return
     if hasattr(encode, "dumps_bytes") and hasattr(encode, "loads"):
-        warnings.warn(
+        warn_deprecated(
             "Passing a codec object to set_codec is deprecated: pass two "
             "functions instead, for example "
-            "set_codec(orjson.dumps, orjson.loads). Removed in 6.0.",
-            DeprecationWarning,
-            stacklevel=2,
+            "set_codec(orjson.dumps, orjson.loads). Removed in 6.0."
         )
         codec = cast(JsonCodec, encode)
         _encode = codec.dumps_bytes
@@ -214,11 +214,9 @@ def dumps(value: object, /, *, default: JsonDefault | None = None) -> str:
     if default is None:
         out = _encode(value)
         return out if type(out) is str else cast(bytes, out).decode()
-    warnings.warn(
+    warn_deprecated(
         "default= on stario.json.dumps is deprecated and only applies to the "
-        "standard library encoder. Removed in 6.0.",
-        DeprecationWarning,
-        stacklevel=2,
+        "standard library encoder. Removed in 6.0."
     )
     if _legacy is not None:
         return _legacy.dumps(value, default=default)
@@ -241,11 +239,9 @@ def dumps_bytes(value: object, /, *, default: JsonDefault | None = None) -> byte
     if default is None:
         out = _encode(value)
         return out if type(out) is bytes else cast(str, out).encode()
-    warnings.warn(
+    warn_deprecated(
         "default= on stario.json.dumps_bytes is deprecated and only applies "
-        "to the standard library encoder. Removed in 6.0.",
-        DeprecationWarning,
-        stacklevel=2,
+        "to the standard library encoder. Removed in 6.0."
     )
     if _legacy is not None:
         return _legacy.dumps_bytes(value, default=default)

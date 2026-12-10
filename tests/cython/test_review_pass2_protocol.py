@@ -47,7 +47,14 @@ async def test_malformed_body_after_complete_response_adds_no_second_status() ->
     200, which a client (or a front end that reuses the connection) would
     read as the response to its next request."""
     app = App()
-    app.add(Route("POST /"), _ok)
+
+    async def one_chunk(c, w) -> None:
+        # Started reading, so the head keeps the connection.
+        async for _ in c.req.stream(max_chunk=1):
+            break
+        w.text("ok")
+
+    app.add(Route("POST /"), one_chunk)
     proto, transport = _attach(app)
     try:
         proto.data_received(

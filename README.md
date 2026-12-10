@@ -17,7 +17,7 @@
 
 ---
 
-Stario is a small Python framework for enjoyable realtime hypermedia apps. It helps you build web apps where HTTP, HTML, and streaming stay visible in your code. Handlers are plain async functions; routes are registered explicitly; responses go through a dedicated writer. When the UI needs live updates, you can add [Datastar](https://stario.dev/docs/how-tos/datastar-sdk) and [Relay](https://stario.dev/docs/reference/toolbox#relay) without throwing away the same request/response mental model. The idea is [Go-to architecture](https://stario.dev/docs/explanation/go-to-architecture). The [SDK](https://stario.dev/docs/how-tos/datastar-sdk) and [tiles tutorial](https://stario.dev/docs/tutorials/realtime-tiles) live here.
+Stario is a small Python framework for enjoyable realtime hypermedia apps. It helps you build web apps where HTTP, HTML, and streaming stay visible in your code. Handlers are plain async functions; routes are registered explicitly; responses go through a dedicated writer. When the UI needs live updates, you can add [Datastar](https://stario.dev/docs/how-tos/datastar-sdk) and [Relay](https://stario.dev/docs/reference/relay) without throwing away the same request/response mental model. [Live pages](https://stario.dev/docs/explanation/live-pages) explains the shape. The [SDK](https://stario.dev/docs/how-tos/datastar-sdk) and [tiles tutorial](https://stario.dev/docs/tutorials/realtime-tiles) live here.
 
 Full guides, API reference, and tutorials live at [stario.dev](https://stario.dev). This page is a short orientation for people landing on the repository.
 
@@ -181,6 +181,45 @@ async def bootstrap(app: App, span: Span):
 `Assets` hashes names and 307s the logical path. Both send strong ETags
 and `X-Content-Type-Options: nosniff`.
 
+### Calling outside APIs
+
+`stario.Client` calls other services over HTTP/1.1 and HTTP/2. It needs no
+extra package. Open one client per outside service in bootstrap, and pass
+it to the handlers that use it:
+
+```python
+from stario import App, Client, Context, Route, Span, Writer
+
+WEATHER = Route("GET", "/weather")
+
+
+def weather(api: Client):
+    async def handler(c: Context, w: Writer) -> None:
+        r = await api.get("/now", params={"city": "Krakow"}, span=c.span)
+        r.raise_for_status()
+        w.json(r.json())
+
+    return handler
+
+
+async def bootstrap(app: App, span: Span):
+    async with Client(base_url="https://weather.example.com") as api:
+        app.add(WEATHER, weather(api))
+        yield
+```
+
+The method names are httpx's. Every limit has a default: `timeout` 30 s
+for the whole exchange, 10 s to connect, 10 MiB for a whole body. Redirects
+and cookies are off until you turn them on. A `base_url` client takes paths
+only, so a value in a path cannot send its keys to another host.
+
+In tests, a fake outside service is a Stario app:
+`Client(base_url="https://weather.example.com", transport=AppTransport(fake))`,
+with `AppTransport` from `stario.http.client`. `TestClient` runs on the same
+client, and `TestClient(http2=True)` runs the server's HTTP/2 path. See
+[Calling outside APIs](https://stario.dev/docs/how-tos/outside-apis) and the
+[Client reference](https://stario.dev/docs/reference/client).
+
 ## What you get
 
 - Explicit wiring: async-generator `bootstrap(app, span)` with a single `yield`, `Route` endpoints, no hidden registration.
@@ -190,6 +229,7 @@ and `X-Content-Type-Options: nosniff`.
   hashes names and 307s the logical path. Both use strong ETags and 304.
   Import from `stario` or `stario.filesystem`.
 - Hypermedia by default: HTML and SSE are first-class; realtime layers are optional when the product needs them.
+- An HTTP client too: `stario.Client` calls outside APIs over HTTP/1.1 and HTTP/2, with no extra dependency, and `TestClient` runs on it. See [Calling outside APIs](https://stario.dev/docs/how-tos/outside-apis).
 - Observable runs: spans for startup and requests are part of how you structure apps, not an afterthought.
 
 ## What Stario is not

@@ -39,10 +39,10 @@ Rules:
 Reference: https://data-star.dev/reference/attributes
 """
 
-import warnings
 from collections.abc import Mapping
 from typing import Literal
 
+from stario._deprecate import warn_deprecated
 from stario.exceptions import StarioError
 from stario.json import dumps as json_dumps
 from stario.markup.escape import escape_attribute_value as escape_attr
@@ -51,6 +51,7 @@ from stario.markup.types import Attrs
 from stario_cython.markup import FRAGMENT_CACHE_MAX, fragment_cache, remember_attrs
 
 from ._jsevents import JSEvent
+from ._legacy import legacy_duration
 from .format import (
     Case,
     Debounce,
@@ -65,13 +66,11 @@ from .format import (
     filter_js,
     js_object,
     key_case,
-    legacy_duration,
     require_mapping,
     signal_attr_key,
     signal_object,
     throttle_to_string,
     to_kebab_key,
-    warn_deprecated,
 )
 
 # Fragment caches, one per helper (see stario_cython.markup.remember_attrs).
@@ -112,14 +111,6 @@ def _code(
             else f'data.{helper}("$ready = true")',
         )
     return "; ".join(statements)
-
-
-def _deprecated(old: str, new: str) -> None:
-    warnings.warn(
-        f"{old} is deprecated: {new}. Removed in 6.0.",
-        DeprecationWarning,
-        stacklevel=3,
-    )
 
 
 def _reject_uppercase_key(helper: str, key: str, alternative: str) -> None:
@@ -578,7 +569,7 @@ class DatastarAttributes:
 
         if target is not None:
             validate_attribute_key(target)
-            _deprecated(f"data.on(target={target!r})", f"write {target}=True")
+            warn_deprecated(f"data.on(target={target!r})", f"write {target}=True")
             if target == "window":
                 window = True
             elif target == "document":
@@ -821,7 +812,7 @@ class DatastarAttributes:
         `data.signal("name", "Bob")` reads a variable named `Bob`. Write
         `data.signals({"name": "Bob"})` for a value. Removed in 6.0.
         """
-        _deprecated(
+        warn_deprecated(
             "data.signal(name, expression)",
             "write data.signals({name: value}) for a value, or "
             "data.computed(name, expression) for an expression",

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import sqlite3
 import time
-import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from stario._deprecate import warn_deprecated
 from stario._env import env_float, env_int, env_path
 
 from .buffered import _BufferedTracer
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from typing_extensions import deprecated
 else:
     # The decorator only informs type checkers. Runtime warnings are explicit
-    # warnings.warn calls, so warnings.deprecated would warn a second time.
+    # warn_deprecated calls, so warnings.deprecated would warn a second time.
     def deprecated(message: str, /) -> Callable[[Any], Any]:
         def decorator(obj: Any) -> Any:
             return obj
@@ -196,11 +196,9 @@ class SqliteTracer(_BufferedTracer):
         max_pending_spans: int = _DEFAULT_MAX_PENDING_SPANS,
         max_batch_spans: int = _DEFAULT_MAX_BATCH_SPANS,
     ) -> None:
-        warnings.warn(
+        warn_deprecated(
             "SqliteTracer is deprecated: use JsonTracer(path=...) and query "
-            "the NDJSON file. Removed in 6.0.",
-            DeprecationWarning,
-            stacklevel=2,
+            "the NDJSON file. Removed in 6.0."
         )
         super().__init__(
             tracer_label="sqlite tracer",

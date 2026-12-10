@@ -17,6 +17,7 @@ import sysconfig
 import threading
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import Token
 from types import FrameType
 from typing import Any, Literal
 
@@ -26,12 +27,18 @@ from stario.http.drain import cancel_pending, record_cancelled
 from stario.telemetry.core import Span, Tracer
 from stario.telemetry.env import tracer_from_env
 from stario.telemetry.spans import ProxySpan
-from stario_cython.protocol import Connections, HttpProtocol
+from stario_cython.protocol import (
+    Connections,
+    HttpProtocol,
+    bind_loop_connections,
+    loop_connections,
+)
 
 from .app import App
 from .bootstrap import AppRun, Bootstrap, run_app
 from .compression import CompressionConfig
 from .config import RequestPolicy, ServerConfig
+from .sharing import mark_bootstrap, unmark_bootstrap
 
 type Connection = Any
 type ProtocolMaker = Callable[
@@ -410,18 +417,25 @@ class Server:
         if self._thread_count > 1:
             require_thread_workers(self._thread_count)
 
-        async with run_app(self.bootstrap, self.tracer) as run:
-            app = run.app
-            self._record_startup_attrs(run.span)
-            # Signal handlers stay active through the shutdown span; see _signal_handlers.
-            with self._signal_handlers(app):
-                if self._thread_count > 1:
-                    await self._serve_reuseport(run)
-                else:
-                    with self._listen_socket() as listen_sock:
-                        async with self._listener(listen_sock, run):
-                            # Blocks until a signal (or test code) completes app.shutdown.
-                            await app.shutdown
+        # What bootstrap opens (a Client) is shared by every worker loop.
+        mark: Token[Any] | None = mark_bootstrap(self._thread_count)
+        try:
+            async with run_app(self.bootstrap, self.tracer) as run:
+                unmark_bootstrap(mark)  # startup is over: handlers come next
+                mark = None
+                app = run.app
+                self._record_startup_attrs(run.span)
+                # Signal handlers stay active through the shutdown span; see _signal_handlers.
+                with self._signal_handlers(app):
+                    if self._thread_count > 1:
+                        await self._serve_reuseport(run)
+                    else:
+                        with self._listen_socket() as listen_sock:
+                            async with self._listener(listen_sock, run):
+                                # Blocks until a signal (or test code) completes app.shutdown.
+                                await app.shutdown
+        finally:
+            unmark_bootstrap(mark)
 
     async def _create_listener(
         self,
@@ -433,6 +447,8 @@ class Server:
     ) -> asyncio.Server:
         loop = asyncio.get_running_loop()
         make_protocol = self.make_protocol
+        # Client deadlines on this loop share the server's tick.
+        bind_loop_connections(loop, connections)
 
         def protocol_factory() -> asyncio.Protocol:
             factory = (
@@ -507,6 +523,12 @@ class Server:
         idle_closed = sum(
             1 for protocol in list(connections) if protocol.close_if_idle()
         )
+        # Outgoing client connections of this loop: the idle ones close now,
+        # busy ones when their response ends (none is kept for reuse).
+        connections.drain_clients()
+        clients = loop_connections(loop)
+        if clients is not connections:
+            clients.drain_clients()
         if idle_closed:
             await asyncio.sleep(0)
 

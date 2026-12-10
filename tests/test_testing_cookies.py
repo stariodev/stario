@@ -1,7 +1,7 @@
-"""Tests for TestClient cookie wire helpers (`stario.testing.cookies`)."""
+"""Tests for TestClient cookie wire helpers (`stario.testing._cookies`)."""
 
 import stario.cookies as cookies
-from stario.testing.cookies import (
+from stario.testing._cookies import (
     parse_set_cookie_headers,
     serialize_cookie_header,
 )

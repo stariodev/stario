@@ -104,14 +104,32 @@ int stario_brotli_decoder_push_borrowed(
     const unsigned char** out,
     size_t* out_len
 );
+int stario_brotli_decoder_push_bounded(
+    StarioBrotliDecoder* decoder,
+    const unsigned char* in,
+    size_t in_len,
+    size_t max_out,
+    size_t* consumed,
+    const unsigned char** out,
+    size_t* out_len
+);
 int stario_brotli_decoder_finished(const StarioBrotliDecoder* decoder);
 void stario_brotli_decoder_free(StarioBrotliDecoder* decoder);
 
-StarioZstdDecoder* stario_zstd_decoder_new(void);
+StarioZstdDecoder* stario_zstd_decoder_new(int window_log_max);
 int stario_zstd_decoder_push_borrowed(
     StarioZstdDecoder* decoder,
     const unsigned char* in,
     size_t in_len,
+    const unsigned char** out,
+    size_t* out_len
+);
+int stario_zstd_decoder_push_bounded(
+    StarioZstdDecoder* decoder,
+    const unsigned char* in,
+    size_t in_len,
+    size_t max_out,
+    size_t* consumed,
     const unsigned char** out,
     size_t* out_len
 );

@@ -1,8 +1,12 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, freethreading_compatible=True
-"""Brotli and zstd, using the same C codecs as the HTTP writer."""
+"""Brotli and zstd, using the same C codecs as the HTTP writer; xxHash64 for
+asset fingerprints."""
 
 cimport cython
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
+from libc.stdint cimport uint32_t, uint64_t
+from cpython.buffer cimport PyBUF_FORMAT, PyBUF_ND, PyBuffer_Release, PyObject_GetBuffer
+from libc.string cimport memcpy
 
 from stario.exceptions import StarioError, StarioRuntime
 
@@ -18,6 +22,7 @@ from stario_cython.compression_buf cimport (
     stario_brotli_decoder_free,
     stario_brotli_decoder_new,
     stario_brotli_decoder_push_borrowed,
+    stario_brotli_decoder_push_bounded,
     stario_brotli_decoder_version,
     stario_brotli_decompress_borrowed,
     stario_brotli_finish_borrowed,
@@ -28,6 +33,7 @@ from stario_cython.compression_buf cimport (
     stario_zstd_decoder_free,
     stario_zstd_decoder_new,
     stario_zstd_decoder_push_borrowed,
+    stario_zstd_decoder_push_bounded,
     stario_zstd_decompress_borrowed,
     stario_zstd_finish_borrowed,
     stario_zstd_release,
@@ -208,9 +214,16 @@ cdef class ZstdEncoder:
 
 
 cdef class BrotliDecoder:
+    """Streaming decoder. ``decompress(data, max_length)`` returns at most
+    ``max_length`` bytes (0: no bound) and keeps the input it did not take in
+    ``unconsumed_tail``, like ``zlib.decompressobj``. Call again with that
+    tail (or ``b""`` to drain held output) while the output came back full."""
+
     cdef StarioBrotliDecoder* _dec
+    cdef readonly bytes unconsumed_tail
 
     def __cinit__(self):
+        self.unconsumed_tail = b""
         self._dec = stario_brotli_decoder_new()
         if self._dec == NULL:
             raise StarioError("brotli decoder init failed")
@@ -220,15 +233,26 @@ cdef class BrotliDecoder:
             stario_brotli_decoder_free(self._dec)
             self._dec = NULL
 
-    def decompress(self, bytes data) -> bytes:
+    def decompress(self, bytes data, Py_ssize_t max_length=0) -> bytes:
         cdef const unsigned char* out = NULL
         cdef size_t out_len = 0
+        cdef size_t consumed = 0
         cdef const unsigned char* ptr
         cdef size_t n
+        if max_length < 0:
+            raise ValueError("max_length must be 0 (no bound) or positive")
         with cython.critical_section(self):
             ptr = _bytes_ptr(data, &n)
-            if stario_brotli_decoder_push_borrowed(self._dec, ptr, n, &out, &out_len) != 0:
+            if max_length == 0:
+                if stario_brotli_decoder_push_borrowed(self._dec, ptr, n, &out, &out_len) != 0:
+                    raise StarioError("brotli decompression failed")
+                self.unconsumed_tail = b""
+                return _owned_bytes(out, out_len)
+            if stario_brotli_decoder_push_bounded(
+                self._dec, ptr, n, <size_t>max_length, &consumed, &out, &out_len
+            ) != 0:
                 raise StarioError("brotli decompression failed")
+            self.unconsumed_tail = data[consumed:] if consumed < n else b""
             return _owned_bytes(out, out_len)
 
     def is_finished(self) -> bool:
@@ -237,29 +261,216 @@ cdef class BrotliDecoder:
 
 
 cdef class ZstdDecoder:
-    cdef StarioZstdDecoder* _dec
+    """Streaming decoder. ``decompress(data, max_length)`` returns at most
+    ``max_length`` bytes (0: no bound) and keeps the input it did not take in
+    ``unconsumed_tail``, like ``zlib.decompressobj``. Call again with that
+    tail (or ``b""`` to drain held output) while the output came back full.
 
-    def __cinit__(self):
-        self._dec = stario_zstd_decoder_new()
+    ``window_log_max``: the largest window a frame may ask for, as a power of
+    two (0: libzstd's limit, 2^27). HTTP's ``zstd`` coding allows 2^23, 8 MiB
+    (RFC 9659); the client passes 23. A frame over it raises ``StarioError``
+    at its header, before the window is allocated."""
+
+    cdef StarioZstdDecoder* _dec
+    cdef readonly bytes unconsumed_tail
+    cdef int _window_log_max
+
+    def __cinit__(self, int window_log_max=0):
+        if window_log_max != 0 and not (10 <= window_log_max <= 31):
+            raise ValueError("window_log_max must be 0 or between 10 and 31")
+        self.unconsumed_tail = b""
+        self._window_log_max = window_log_max
+        self._dec = stario_zstd_decoder_new(window_log_max)
         if self._dec == NULL:
             raise StarioError("zstd decoder init failed")
+
+    cdef object _failure(self, int code):
+        if code == -2:
+            return StarioError(
+                "zstd frame window is larger than "
+                f"{1 << self._window_log_max} bytes (window_log_max "
+                f"{self._window_log_max})"
+            )
+        return StarioError("zstd decompression failed")
 
     def __dealloc__(self):
         if self._dec != NULL:
             stario_zstd_decoder_free(self._dec)
             self._dec = NULL
 
-    def decompress(self, bytes data) -> bytes:
+    def decompress(self, bytes data, Py_ssize_t max_length=0) -> bytes:
         cdef const unsigned char* out = NULL
         cdef size_t out_len = 0
+        cdef size_t consumed = 0
         cdef const unsigned char* ptr
         cdef size_t n
+        cdef int code
+        if max_length < 0:
+            raise ValueError("max_length must be 0 (no bound) or positive")
         with cython.critical_section(self):
             ptr = _bytes_ptr(data, &n)
-            if stario_zstd_decoder_push_borrowed(self._dec, ptr, n, &out, &out_len) != 0:
-                raise StarioError("zstd decompression failed")
+            if max_length == 0:
+                code = stario_zstd_decoder_push_borrowed(self._dec, ptr, n, &out, &out_len)
+                if code != 0:
+                    raise self._failure(code)
+                self.unconsumed_tail = b""
+                return _owned_bytes(out, out_len)
+            code = stario_zstd_decoder_push_bounded(
+                self._dec, ptr, n, <size_t>max_length, &consumed, &out, &out_len
+            )
+            if code != 0:
+                raise self._failure(code)
+            self.unconsumed_tail = data[consumed:] if consumed < n else b""
             return _owned_bytes(out, out_len)
 
     def is_finished(self) -> bool:
         with cython.critical_section(self):
             return stario_zstd_decoder_finished(self._dec) != 0
+
+
+# -- xxHash64 (seed 0) for asset fingerprints ------------------------------------
+#
+# Matches the ``xxhash`` package API. ``stario.filesystem`` hashes every
+# asset with it; the digests must never change (they are in cached URLs).
+
+cdef extern from *:
+    uint64_t _P1 "0x9E3779B185EBCA87"
+    uint64_t _P2 "0xC2B2AE3D27D4EB4F"
+    uint64_t _P3 "0x165667B19E3779F9"
+    uint64_t _P4 "0x85EBCA77C2B2AE63"
+    uint64_t _P5 "0x27D4EB2F165667C5"
+
+
+cdef inline uint64_t _rotl(uint64_t x, int r) noexcept nogil:
+    return (x << r) | (x >> (64 - r))
+
+
+cdef inline uint64_t _rd64(const unsigned char *p) noexcept nogil:
+    cdef uint64_t v
+    memcpy(&v, p, 8)
+    return v
+
+
+cdef inline uint64_t _rd32(const unsigned char *p) noexcept nogil:
+    cdef uint32_t v
+    memcpy(&v, p, 4)
+    return v
+
+
+# The buffer protocol directly, not a typed memoryview: a memoryview
+# argument brings Cython's whole memoryview runtime into the module (about
+# 100 KB of code and 18 KB of Python objects at import, paid by every
+# server and client that loads codecs). The checks are the ones that
+# `const unsigned char[::1]` made: C-contiguous (PyBUF_ND; the exporter
+# raises BufferError), one dimension, items of format B, c or ?.
+cdef int _check_byte_buffer(Py_buffer* view) except -1:
+    cdef const char* fmt = view.format
+    if view.ndim != 1:
+        raise ValueError(
+            f"Buffer has wrong number of dimensions (expected 1, got {view.ndim})"
+        )
+    if fmt == NULL:
+        return 0
+    if fmt[0] in b"@=<>!":
+        fmt += 1
+    if fmt[0] in b"Bc?" and fmt[1] == 0:
+        return 0
+    name = fmt.decode("ascii", "replace")
+    name = {
+        "b": "signed char", "h": "short", "H": "unsigned short", "i": "int",
+        "I": "unsigned int", "l": "long", "L": "unsigned long",
+        "q": "long long", "Q": "unsigned long long", "n": "Py_ssize_t",
+        "N": "size_t", "f": "float", "d": "double",
+    }.get(name, name)
+    raise ValueError(
+        f"Buffer dtype mismatch, expected 'const unsigned char' but got '{name}'"
+    )
+
+
+cdef class xxh64:
+    cdef uint64_t v1, v2, v3, v4, total
+    cdef unsigned char tail[32]
+    cdef Py_ssize_t tail_len
+
+    def __cinit__(self):
+        self.v1, self.v2, self.v3, self.v4 = _P1 + _P2, _P2, 0, -_P1
+
+    def __init__(self, data=None):
+        if data is not None:
+            self.update(data)
+
+    def update(self, data):
+        cdef Py_buffer view
+        if data is None:  # as a typed memoryview argument took it: no bytes
+            return self
+        PyObject_GetBuffer(data, &view, PyBUF_ND | PyBUF_FORMAT)
+        try:
+            _check_byte_buffer(&view)
+            self._feed(<const unsigned char*>view.buf, view.len)
+        finally:
+            PyBuffer_Release(&view)
+        return self
+
+    cdef void _feed(self, const unsigned char* p, Py_ssize_t n) noexcept:
+        cdef Py_ssize_t i = 0
+        if n == 0:
+            return
+        self.total += n
+        with nogil:
+            if self.tail_len + n < 32:
+                memcpy(self.tail + self.tail_len, p, n)
+                self.tail_len += n
+            else:
+                if self.tail_len:
+                    i = 32 - self.tail_len
+                    memcpy(self.tail + self.tail_len, p, i)
+                    self._stripe(self.tail)
+                    self.tail_len = 0
+                while i + 32 <= n:
+                    self._stripe(p + i)
+                    i += 32
+                if i < n:
+                    memcpy(self.tail, p + i, n - i)
+                    self.tail_len = n - i
+
+    cdef inline void _stripe(self, const unsigned char *p) noexcept nogil:
+        self.v1 = _rotl(self.v1 + _rd64(p) * _P2, 31) * _P1
+        self.v2 = _rotl(self.v2 + _rd64(p + 8) * _P2, 31) * _P1
+        self.v3 = _rotl(self.v3 + _rd64(p + 16) * _P2, 31) * _P1
+        self.v4 = _rotl(self.v4 + _rd64(p + 24) * _P2, 31) * _P1
+
+    cdef uint64_t _digest(self) noexcept:
+        cdef uint64_t h
+        cdef Py_ssize_t n = self.tail_len, i = 0
+        if self.total >= 32:
+            h = _rotl(self.v1, 1) + _rotl(self.v2, 7) + _rotl(self.v3, 12) + _rotl(self.v4, 18)
+            h ^= _rotl(self.v1 * _P2, 31) * _P1; h = h * _P1 + _P4
+            h ^= _rotl(self.v2 * _P2, 31) * _P1; h = h * _P1 + _P4
+            h ^= _rotl(self.v3 * _P2, 31) * _P1; h = h * _P1 + _P4
+            h ^= _rotl(self.v4 * _P2, 31) * _P1; h = h * _P1 + _P4
+        else:
+            h = _P5
+        h += self.total
+        while i + 8 <= n:
+            h ^= _rotl(_rd64(self.tail + i) * _P2, 31) * _P1
+            h = _rotl(h, 27) * _P1 + _P4
+            i += 8
+        if i + 4 <= n:
+            h ^= _rd32(self.tail + i) * _P1
+            h = _rotl(h, 23) * _P2 + _P3
+            i += 4
+        while i < n:
+            h ^= <uint64_t>self.tail[i] * _P5
+            h = _rotl(h, 11) * _P1
+            i += 1
+        h ^= h >> 33; h *= _P2; h ^= h >> 29; h *= _P3; h ^= h >> 32
+        return h
+
+    def digest(self):
+        return self._digest().to_bytes(8, "big")
+
+    def intdigest(self):
+        return self._digest()
+
+    def hexdigest(self):
+        return f"{self._digest():016x}"

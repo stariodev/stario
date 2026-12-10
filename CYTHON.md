@@ -70,6 +70,28 @@ socket the framework is a tenth to a fifth of a small request, so expect a
 few percent end to end. When a new kind of request path is added, add a
 case to `inproc_paths.py` so the profile covers it.
 
+The training also runs `benchmarks/client/inproc.py`:
+the client on `AppTransport` over HTTP/1.1 and HTTP/2 (JSON, a 50 KiB page,
+a streamed body, gzip, Brotli and zstd bodies, server-sent events) and the
+network `Transport` over loopback, cleartext and TLS. The whole training
+run takes about 20 seconds on an M1. Measured on macOS with Homebrew GCC 16
+(PGO needs GCC; on macOS set `CC=gcc-16 LDSHARED="gcc-16 -bundle -undefined
+dynamic_lookup"`), best of four or five interleaved rounds:
+
+| | profile without the client | profile with the client |
+| --- | ---: | ---: |
+| client cases against a plain build, 28 cases (geometric mean) | -1.3% | -2.9% |
+| best client case against a plain build | -4.5% | -7.7% (HTTP/2 page over loopback) |
+| worst client case against a plain build | +0.6% | 0.0% |
+| server cases against the profile without the client | | -2.4% to +2.2% |
+
+A plain build was 5% to 13% slower than either profile on the steady
+server cases.
+
+The client gains less than the server because most of a client call is
+Python (the pool, the deadlines, `Response`) and asyncio. The server cases
+did not move beyond the noise when the client was added to the training.
+
 ```bash
 STARIO_PGO=1 uv run python setup.py build_ext --inplace --force
 ```
@@ -128,15 +150,18 @@ the allocator alone.
 | File | Holds |
 | --- | --- |
 | `protocol.pyx` | `HttpProtocol`: socket, llhttp / nghttp2 session, pause/resume, pipeline queue, timeouts. `Connections`: one loop's registry with the C timeout sweep |
-| `exchange.pyx` | `RequestExchange` (arena, upload body, response writer, HTTP/2 stream), `Request`, `RequestHeaders`, `RequestHandle` (`c` / `w`), the thread-local spare list |
+| `exchange.pyx` | `RequestExchange` (arena, upload body, response writer, HTTP/2 stream), `Request`, `RequestHeaders`, `RequestHandle` (`c` / `w`), the thread-local spare list; the process-wide immortal helpers (`freeze`, `freeze_owned`, `new_shared`, `freeze_code`, the `Shared` metaclass, `FREE_THREADED`) |
 | `path.pxi` | Request-target scan, percent decoding, canonical 308 path, host parsing |
 | `query.pxi` | `ParsedQuery` |
 | `cookies.pxi` | `ParsedCookies` |
-| `headers.pxi` | `Headers` (response, `w.headers`), name interning |
+| `headers.pxi` | `Headers` (response, `w.headers`), name interning, the header-name (tchar) table the client shares |
 | `router.pxi` | `CRouter` trie compiled from the Python `Router` |
-| `codecs.pyx` | Brotli / zstd / gzip for Python callers (`Assets`, `Files`) |
+| `client.pyx` | The client side (`stario.http.client` drives it): `ClientProtocol` (HTTP/1.1 request writer and llhttp response parser), `H2Connection` / `H2Stream` (nghttp2 client session), `Deadline`, and `EventReader` (server-sent events for `iter_events`) |
+| `codecs.pyx` | Brotli / zstd / gzip for Python callers (`Assets`, `Files`), and `xxh64` (asset fingerprints) |
+| `xxh64.py` | Deprecated: 5.9's `stario_cython.xxh64` path. It returns `codecs.xxh64` with a warning and goes in 6.0 |
 | `markup.pyx` | `Tag.__call__` (element builder), the render walk, `escape_text` / `escape_attribute_value`; `stario.markup` re-exports them |
 | `vendor/compression_buf.c` | Encoder pools (thread-local), one-shot Brotli, decoders |
+| `vendor/stario_immortal.h` | Immortal objects on free-threaded builds (`stario_immortalize`, `stario_immortalize_owned`, `stario_shared_str`): the one copy that `exchange`, `markup` and `client` include |
 
 ## Request path
 
@@ -233,10 +258,61 @@ put a process-global increment on that path.
 
 - A connection-closing protocol error behind in-flight pipelined requests is
   deferred: parsing stops, earlier responses go out, then the error and close.
+  Only the failing request gets `w.server_closed`; the earlier ones are
+  answered normally. A handler that returns without a response after a
+  server close is a quiet end (span `request.server_closed`), not an error.
   Keep-alive 413/431 go through `_dispatch` like any request.
+- An unread HTTP/1 body (Go's `maxPostHandlerReadBytes`): a response head
+  says `Connection: close` when more than 256 KiB (`SMALL_BODY`) of the
+  body is unsent, a chunked body is unfinished and unread, or a read of it
+  failed. As in Go, the handler can still read the body after that head:
+  the lingering close starts when the handler returns. On a kept
+  connection at most 256 KiB more is drained after the handler returns
+  (wire bytes, chunk framing included), within one deadline
+  (`TIMEOUT_DRAIN`: `keep_alive_timeout`, or `body_timeout` when that is
+  off) that drained bytes do not move. `handler_finished` arms it through
+  `h1_drain_started` when the drain begins, replacing the idle deadline of
+  the response, so a client that sends nothing more still meets it. Chunked bodies follow Go's
+  CVE-2023-39326 rule: 16 bytes of framing plus twice the data per chunk,
+  at most 16 KiB of excess (llhttp pauses at each chunk-size line so the
+  framing is measured on the wire). The head also says `close` while the app drains, and
+  `keep-alive` to an HTTP/1.0 keep-alive request when the length is known
+  (`RequestExchange._h1_connection_field`, off the fast path). Chunked
+  trailers share the head's `max_header_bytes` budget, in wire bytes
+  (whitespace and line breaks between spans count): past it, 431 and
+  close, or only the close once a response has started. The head itself
+  is counted by spans (plus 32 per field), and also measured on the wire
+  from the request target (`h1_head_start`): whitespace before a value is
+  in no span. Over `max_header_bytes` on the wire it is an over-long head
+  (keep-alive 431 when it can be); over it by `HEAD_WIRE_ALLOWANCE`
+  (16 KiB), 431 and close at once, checked at each header span and after
+  each read (`_check_head_pending`), so neither a padded head nor an
+  endless line is read to its end. On the fast path this is one subtract
+  and compare per header span. The extensions of
+  one chunk-size line may take 16 KiB (`MAX_CHUNK_EXTENSIONS`): past it,
+  400 and close.
 - Body backpressure: HTTP/1 pauses the socket (bodies not yet read pause after
   64 KiB once the handler started); HTTP/2 withholds per-stream WINDOW_UPDATE
   (bounded by the 1 MiB stream window) and never pauses the socket.
+- A client that leaves (HTTP/2 stream reset, or the connection lost) is a
+  signal: `RequestExchange.c_client_gone` sets `_client_gone`, which
+  `c.disconnected` (the same property as `w.disconnected`) reads, wakes the
+  disconnect waits, and makes writes no-ops. The handler task is not
+  cancelled, and the exchange recycles only after it ends (`handler_done`).
+  `h2_abandoned_handlers` holds the handlers of reset streams, at most
+  `H2_ABANDONED_MAX` (64); a reset past it cancels the oldest. No stream is
+  refused for them. When the connection closes they are cancelled
+  `H2_ABANDONED_AFTER_CLOSE` (5 s) later by an `_AbandonedAfterClose` entry
+  on the loop's tick, and the idle timeout waits while any run.
+- One rule for writes to a client that left, as in Go's net/http:
+  `write()`, `drain()`, `respond()`, `end()` and `write_headers()` do
+  nothing and never raise, on both protocols, in any task, until the
+  request finishes (then the handle is finished, see above).
+  The check is the `_client_gone or _t_is_closing()` test the write path
+  already makes; there is no clock read and no task compare. `w.drain()` to
+  a gone client yields to the event loop once, so a `write(); await
+  drain()` loop that never checks cannot hold the loop. Only a body read
+  raises `ClientDisconnected`.
 - `close_if_idle()` on HTTP/2 sends GOAWAY(last processed stream); the socket
   closes when `nghttp2_session_want_read/write` both return 0.
 

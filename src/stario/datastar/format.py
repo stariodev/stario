@@ -1,15 +1,14 @@
 """Low-level helpers for JS literals, object expressions, and modifier strings.
 
-Used by attribute and action builders. `literal()`, `Debounce` and
-`Throttle` are re-exported from `stario.datastar`; import them from there.
+Used by attribute and action builders. `literal()`, `string_literal()`,
+`SignalValue`, `Debounce` and `Throttle` are re-exported from
+`stario.datastar`; import them from there.
 """
 
 import math
 import re
-import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 
 from stario.exceptions import StarioError
@@ -36,7 +35,7 @@ type SignalValue = (
 # A duration is a string with a unit: whole milliseconds or seconds, "300ms"
 # or "2s". Datastar reads a bare number as milliseconds, Python code as
 # seconds, and a reader cannot tell which one was meant. The 5.8 arguments
-# still take a number with its 5.8 meaning and warn (`legacy_duration`);
+# still take a number with its 5.8 meaning and warn (`stario.datastar._legacy`);
 # arguments added in 5.9 raise.
 type Duration = str
 type TimeValue = Duration
@@ -154,30 +153,6 @@ def duration(value: object, name: str) -> str:
     return cast(str, value)
 
 
-# Warnings point at the first frame outside the stario package.
-_STARIO_DIR = str(Path(__file__).resolve().parent.parent)
-
-
-def _legacy_number_text(value: object) -> str | None:
-    """A 5.8 number duration as 5.8 wrote it (int: seconds, float: seconds
-    in whole milliseconds); None when `value` is not such a number."""
-    if type(value) is int and value >= 0:
-        return f"{value}s"
-    if type(value) is float and math.isfinite(value) and value >= 0:
-        return f"{int(value * 1000)}ms"
-    return None
-
-
-def warn_deprecated(old: str, new: str) -> None:
-    """DeprecationWarning `old is deprecated: new. Removed in 6.0.`, shown at
-    the first frame outside the stario package."""
-    warnings.warn(
-        f"{old} is deprecated: {new}. Removed in 6.0.",
-        DeprecationWarning,
-        skip_file_prefixes=(_STARIO_DIR,),
-    )
-
-
 def has_str(value: object) -> bool:
     """True when `value` is a `str` or a mapping or list holding one."""
     if isinstance(value, str):
@@ -187,48 +162,6 @@ def has_str(value: object) -> bool:
     if isinstance(value, (list, tuple)):
         return any(has_str(v) for v in cast(Sequence[object], value))
     return False
-
-
-def legacy_duration(value: object, name: str) -> str:
-    """`duration()` for the 5.8 arguments: a number keeps its 5.8 meaning
-    (seconds) and warns with the string to write. Removed in 6.0."""
-    if type(value) is str:
-        return duration(value, name)
-    text = _legacy_number_text(value)
-    if text is None:
-        raise _duration_error(name, value)
-    other = (
-        f", or {name}='{value}ms' if you meant milliseconds"
-        if type(value) is int
-        else ""
-    )
-    warnings.warn(
-        f"{name}={value!r} is deprecated: a duration is a string with a unit. "
-        f"A number is seconds here (as in 5.8), so {name}={value!r} waits "
-        f"{text}: write {name}='{text}'{other}. Removed in 6.0.",
-        DeprecationWarning,
-        skip_file_prefixes=(_STARIO_DIR,),
-    )
-    return text
-
-
-def legacy_duration_ms(value: object, name: str) -> int:
-    """SSE `retry=`: 5.8 took an int of milliseconds; it still works and
-    warns. Removed in 6.0."""
-    if type(value) is int:
-        warnings.warn(
-            f"{name}={value!r} is deprecated: a duration is a string with a "
-            f"unit. Write {name}='{value}ms'. Removed in 6.0.",
-            DeprecationWarning,
-            skip_file_prefixes=(_STARIO_DIR,),
-        )
-        return value
-    return duration_ms(value, name)
-
-
-def time_to_string(time: Duration) -> str:
-    """`time` checked as a Datastar duration; kept for callers of 5.8."""
-    return legacy_duration(time, "time")
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,39 +228,16 @@ class Throttle:
         object.__setattr__(self, "modifier", text)
 
 
-def _legacy_edges(kind: str, value: tuple[Any, ...], allowed: tuple[str, str]) -> str:
-    """5.8 tuple form `("300ms", "leading")`: deprecated, removed in 6.0."""
-    replacement = "Debounce" if kind == "debounce" else "Throttle"
-    warnings.warn(
-        f"{kind}=(time, flag, ...) tuples are deprecated: write "
-        f"{kind}={replacement}('300ms', ...) instead. Removed in 6.0.",
-        DeprecationWarning,
-        stacklevel=4,
-    )
-    if len(value) not in (2, 3):
-        raise StarioError(
-            f"Invalid {kind} configuration: {value!r}",
-            context={kind: repr(value)},
-            help_text=f"Write {kind}='300ms' or {kind}={replacement}('300ms', ...).",
-        )
-    for flag in value[1:]:
-        if flag not in allowed:
-            raise StarioError(
-                f"Invalid {kind} modifier: {flag!r}",
-                context={f"{kind}_modifier": repr(flag)},
-                help_text=f"Write {kind}={replacement}('300ms', ...) with booleans.",
-            )
-    return f"{kind}.{legacy_duration(value[0], kind)}." + ".".join(value[1:])
-
-
 def debounce_to_string(debounce: Duration | Debounce) -> str:
     """`debounce=` as its Datastar modifier (`debounce.300ms[.leading]`)."""
     if type(debounce) is str:
         return "debounce." + duration(debounce, "debounce")
     if type(debounce) is Debounce:
         return debounce.modifier
+    from stario.datastar._legacy import legacy_duration, legacy_edges
+
     if type(debounce) is tuple:
-        return _legacy_edges(
+        return legacy_edges(
             "debounce", cast(tuple[Any, ...], debounce), ("leading", "notrailing")
         )
     return "debounce." + legacy_duration(debounce, "debounce")
@@ -339,8 +249,10 @@ def throttle_to_string(throttle: Duration | Throttle) -> str:
         return "throttle." + duration(throttle, "throttle")
     if type(throttle) is Throttle:
         return throttle.modifier
+    from stario.datastar._legacy import legacy_duration, legacy_edges
+
     if type(throttle) is tuple:
-        return _legacy_edges(
+        return legacy_edges(
             "throttle", cast(tuple[Any, ...], throttle), ("noleading", "trailing")
         )
     return "throttle." + legacy_duration(throttle, "throttle")
@@ -349,11 +261,15 @@ def throttle_to_string(throttle: Duration | Throttle) -> str:
 def string_literal(value: str) -> str:
     """Single-quoted JS string literal for Datastar action/object expressions.
 
+    `literal()` is the general function for any value; `string_literal()` is
+    the fast path for a `str`.
+
     `<` is escaped as `\\x3c`, so the result is safe inside a `<script>`
     element and an HTML attribute — user text cannot close either early.
 
     ```python
-    from stario.datastar.format import js_object, string_literal
+    from stario.datastar import string_literal
+    from stario.datastar.format import js_object
 
     js_object(filterSignals={"include": string_literal(r"foo.*")})
     # → "{'filterSignals':{'include':'foo.*'}}"  (JS object literal string for options)
@@ -512,7 +428,8 @@ def literal(value: SignalValue) -> str:
     Every Python value that goes into a Datastar expression goes through
     here: a `str` argument to a helper is JavaScript, so text has to be
     quoted first. `<` is escaped, so the result is safe inside an HTML
-    attribute and a `<script>` element.
+    attribute and a `<script>` element. `literal()` is the general function
+    for any value; `string_literal()` is the fast path for a `str`.
 
     ```python
     data.on("click", f"$tags = $tags.filter(t => t !== {literal(tag)})")
@@ -827,3 +744,31 @@ def to_kebab_key(key: str) -> str:
         else:
             parts.append(c)
     return "".join(parts)
+
+
+# 5.9 names that moved: `time_to_string` stays as it was (a 5.8 shim that
+# warns when called); the others warn when they are read.
+_MOVED = {
+    "legacy_duration": "stario.datastar._legacy",
+    "legacy_duration_ms": "stario.datastar._legacy",
+    "warn_deprecated": "stario._deprecate",
+}
+
+
+def __getattr__(name: str) -> Any:
+    # `time_to_string` is a 5.8 shim; it lives in `_legacy`, which 6.0 deletes.
+    if name == "time_to_string":
+        from stario.datastar import _legacy
+
+        return _legacy.time_to_string
+    if name in _MOVED:
+        import importlib
+
+        from stario._deprecate import warn_deprecated
+
+        warn_deprecated(
+            f"stario.datastar.format.{name} is deprecated: it was an internal "
+            "helper, with no public replacement. Removed in 6.0."
+        )
+        return getattr(importlib.import_module(_MOVED[name]), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

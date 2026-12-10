@@ -2259,8 +2259,9 @@ async def _h2_server(app: App):
 @pytest.mark.asyncio
 async def test_h2_respond_after_client_reset_releases_exchange() -> None:
     """A handler that answers after the client reset its stream must not
-    keep the exchange out of the pool. The response has nowhere to go; the
-    exchange is detached (``c`` keeps describing the request) and reused."""
+    keep the exchange out of the pool. The reset does not cancel it: the
+    handler runs on, its response has nowhere to go and raises nothing, and
+    then the exchange is detached (``c`` keeps describing the request)."""
     app = App()
     held: list[Any] = []
     started = asyncio.Event()
@@ -2269,10 +2270,8 @@ async def test_h2_respond_after_client_reset_releases_exchange() -> None:
     async def slow(c, w) -> None:
         held.append(c)
         started.set()
-        try:
-            await gate
-        except asyncio.CancelledError:
-            w.text("late")
+        await gate
+        w.text("late")
 
     app.add(Route("GET /slow"), slow)
     server, port = await _h2_server(app)
@@ -2293,6 +2292,10 @@ async def test_h2_respond_after_client_reset_releases_exchange() -> None:
                 pack_frame(TYPE_RST_STREAM, 0, 1, NGHTTP2_CANCEL.to_bytes(4, "big"))
             )
             await writer.drain()
+            await asyncio.sleep(0.05)
+            assert held[0].disconnected
+            assert held[0]._exchange_id is not None, "handler still running"
+            gate.set_result(None)
             await asyncio.sleep(0.05)
         finally:
             writer.close()

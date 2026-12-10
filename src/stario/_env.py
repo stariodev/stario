@@ -1,7 +1,10 @@
 """Internal environment parsing helpers for env-backed framework configuration."""
 
 import os
-from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _raw(name: str) -> str | None:
@@ -81,8 +84,12 @@ def env_octal_mode(name: str, default: int) -> int:
     return value
 
 
-def env_path(name: str, default: str) -> Path:
+def env_path(name: str, default: str) -> "Path":
     """Unset → default; set but empty/whitespace → error (unlike other helpers)."""
+    # Imported here: pathlib costs every process 0.4 MB, and only the
+    # SQLite tracer reads a path from the environment.
+    from pathlib import Path
+
     if name not in os.environ:
         return Path(default)
     raw = os.environ[name].strip()

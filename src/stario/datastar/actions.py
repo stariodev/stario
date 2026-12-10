@@ -23,11 +23,11 @@ Datastar Pro actions (`clipboard`, `intl`, `fit`) say so in their docstring.
 """
 
 import math
-import warnings
 from collections.abc import Mapping
 from typing import Any, Literal, TypedDict, Unpack, cast
 from urllib.parse import urlencode
 
+from stario._deprecate import warn_deprecated
 from stario.exceptions import StarioError
 from stario_cython.markup import FRAGMENT_CACHE_MAX, fragment_cache, remember_str
 
@@ -41,7 +41,6 @@ from .format import (
     js_object,
     literal,
     string_literal,
-    warn_deprecated,
 )
 
 # Action strings by (method, url, queries, options); see remember_str.
@@ -111,15 +110,6 @@ def _quote_strings(value: Any) -> Any:
     return value
 
 
-def _deprecated(old: str, new: str, stacklevel: int) -> None:
-    """`stacklevel` counts from the caller of `_deprecated` (1 = that caller)."""
-    warnings.warn(
-        f"{old} is deprecated: {new}. Removed in 6.0.",
-        DeprecationWarning,
-        stacklevel=stacklevel + 1,
-    )
-
-
 def _warns(options: FetchOptions) -> bool:
     """True when building these options gives a DeprecationWarning."""
     if "retry_interval_ms" in options or "retry_max_wait_ms" in options:
@@ -172,8 +162,7 @@ def _retry_ms(
                 f"Pass {name}= or {old_name}=, not both",
                 help_text=f"Write {name}='2s' and drop {old_name}.",
             )
-        # user -> at.get -> _fetch -> _build -> _retry_ms
-        _deprecated(f"{old_name}={old!r}", f"write {name}='{old}ms'", 5)
+        warn_deprecated(f"{old_name}={old!r}", f"write {name}='{old}ms'")
         return int(_js_number(old_name, old, integer=True))
     if value is None:
         return None
@@ -261,11 +250,10 @@ class DatastarActions:
             # The common bare `@get('/x')`: no option to parse.
             return f"@{method}({string_literal(url)})"
         if queries is not None:
-            _deprecated(  # user -> at.get -> _fetch -> _build
+            warn_deprecated(
                 "at.get(url, queries)",
                 "build the URL with ROUTE.href(query={...}); a $signal in "
                 "queries was sent as literal text",
-                4,
             )
         content_type = options.get("content_type")
         include = options.get("include")

@@ -12,7 +12,6 @@ from stario.exceptions import RequestBodyError
 from stario.http.compression import CompressionConfig
 from stario.http.config import RequestPolicy
 from stario.testing import TestClient
-from stario.testing.wire import ResponseReader
 from stario_cython.exchange import Request
 
 
@@ -263,6 +262,10 @@ async def test_buffered_call_returns_after_the_handler_finished() -> None:
 
 
 def test_response_reader_frames_chunked_and_length_bodies() -> None:
+    # stario.testing.wire is deprecated (removed in 6.0); it still works.
+    with pytest.deprecated_call():
+        from stario.testing.wire import ResponseReader
+
     chunked = ResponseReader(head_request=False)
     chunked.feed(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n")
     chunked.feed(b"2\r\nde\r\n0\r\n\r\n")

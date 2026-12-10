@@ -164,6 +164,10 @@ class DummyWriter:
     def closing(self) -> bool:
         return self.gone or self._completed
 
+    @property
+    def disconnected(self) -> bool:
+        return self.gone
+
     def text(self, body: str, status: int = 200) -> None:
         _w_text(self, body, status)
 
@@ -343,9 +347,11 @@ class TestWriter:
 
     @property
     def closing(self) -> bool:
-        return self._completed or (
-            self._disconnect is not None and self._disconnect.done()
-        )
+        return self._completed or self.disconnected
+
+    @property
+    def disconnected(self) -> bool:
+        return self._disconnect is not None and self._disconnect.done()
 
     @property
     def body(self) -> bytes:

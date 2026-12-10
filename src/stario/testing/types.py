@@ -1,17 +1,55 @@
-"""Shared type aliases for the test client."""
+"""Deprecated, removed in Stario 6.0: the 5.9 type aliases of `TestClient`.
 
-from collections.abc import Mapping, Sequence
+Importing this module, and reading any name from it, warns. The aliases
+have no public replacement: annotate with `Mapping[str, str]` and the like.
+`Headers` is imported from `stario.http.headers`.
+The code is in `stario.testing._types` until 6.0.
+"""
 
-from stario.http.headers import Headers
+from typing import TYPE_CHECKING
 
-type QueryScalar = str | int | float | bool
-type QueryValue = QueryScalar | Sequence[QueryScalar]
-type QueryParamInput = Mapping[str, QueryValue] | Sequence[tuple[str, QueryScalar]]
-type HeaderMap = Mapping[str, str] | Headers
-type CookieMap = Mapping[str, str]
-type FormValue = str | int | float | bool
-type FormData = (
-    Mapping[str, FormValue | Sequence[FormValue]] | Sequence[tuple[str, FormValue]]
+from stario.testing import _shim
+
+if TYPE_CHECKING:
+    from stario.testing._types import (
+        CookieMap,
+        FileData,
+        FileValue,
+        FormData,
+        FormValue,
+        HeaderMap,
+        QueryParamInput,
+        QueryScalar,
+        QueryValue,
+    )
+
+_NAMES = (
+    "CookieMap",
+    "FileData",
+    "FileValue",
+    "FormData",
+    "FormValue",
+    "HeaderMap",
+    "QueryParamInput",
+    "QueryScalar",
+    "QueryValue",
 )
-type FileValue = bytes | str | tuple[str, bytes | str] | tuple[str, bytes | str, str]
-type FileData = Mapping[str, FileValue] | Sequence[tuple[str, FileValue]]
+
+REPLACEMENTS = {
+    name: "a type alias with no public replacement. Removed in 6.0." for name in _NAMES
+}
+REPLACEMENTS["Headers"] = "import it from stario.http.headers. Removed in 6.0."
+
+__all__ = [
+    "CookieMap",
+    "FileData",
+    "FileValue",
+    "FormData",
+    "FormValue",
+    "HeaderMap",
+    "QueryParamInput",
+    "QueryScalar",
+    "QueryValue",
+]
+
+_shim.install(globals(), "stario.testing._types", REPLACEMENTS)

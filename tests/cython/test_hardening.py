@@ -534,7 +534,8 @@ async def test_huge_declared_body_over_limit_closes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unread_large_body_drains_up_to_default_then_closes() -> None:
+async def test_unread_large_body_closes_at_the_head() -> None:
+    """More than 256 KiB unread: the head says close, nothing is drained."""
     app = App()
 
     async def ignore_body(_c, w) -> None:
@@ -548,11 +549,7 @@ async def test_unread_large_body_drains_up_to_default_then_closes() -> None:
         )
         await _drain(app)
         assert response_status(transport.writes) == 200
-        proto.data_received(b"y" * 500)
-        await _drain(app)
-        assert not transport.is_closing()
-        proto.data_received(b"y" * 600)
-        await _drain(app)
+        assert b"connection: close\r\n" in b"".join(transport.writes)
         _assert_lingering(proto, transport)
     finally:
         if not transport.is_closing():
@@ -561,8 +558,8 @@ async def test_unread_large_body_drains_up_to_default_then_closes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_abandoned_large_read_drains_only_up_to_default() -> None:
-    """A handler that stops a large-limit stream drains the rest only up to the default."""
+async def test_abandoned_large_read_drains_only_up_to_256_kib() -> None:
+    """A handler that stops a large-limit stream drains the rest only up to 256 KiB."""
     app = App()
 
     async def first_chunk(c, w) -> None:
@@ -570,17 +567,25 @@ async def test_abandoned_large_read_drains_only_up_to_default() -> None:
             break
         w.text("ok")
 
+    def chunk(n: int) -> bytes:
+        return b"%x\r\n" % n + b"y" * n + b"\r\n"
+
     app.add(Route("POST /"), first_chunk)
     proto, app, transport = _attach(app=app, max_body_bytes=1000)
     try:
         proto.data_received(
-            b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 1000000\r\n\r\n"
-            + (b"y" * 100)
+            b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + chunk(100)
         )
         await _drain(app)
         assert response_status(transport.writes) == 200
+        assert b"connection: close" not in b"".join(transport.writes)
         assert not transport.is_closing()
-        proto.data_received(b"y" * 2000)
+        proto.data_received(chunk(256 * 1024 - 64))
+        await _drain(app)
+        assert not transport.eof
+        assert not transport.is_closing()
+        proto.data_received(chunk(100))
         await _drain(app)
         _assert_lingering(proto, transport)
     finally:

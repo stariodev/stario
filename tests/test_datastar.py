@@ -1521,3 +1521,13 @@ class TestSignalsTakeMappingsAndSequences:
     def test_unencodable_value_still_raises(self):
         with pytest.raises(TypeError):
             data.signals({"x": object()})  # type: ignore[dict-item]
+
+
+def test_string_literal_and_signal_value_are_exported_from_the_package() -> None:
+    import stario.datastar as datastar
+    from stario.datastar import format as fmt
+
+    assert datastar.string_literal is fmt.string_literal
+    assert datastar.SignalValue is fmt.SignalValue
+    assert {"string_literal", "SignalValue"} <= set(datastar.__all__)
+    assert datastar.string_literal("O'Brien") == "'O\\'Brien'"
