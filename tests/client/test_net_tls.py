@@ -6,6 +6,7 @@ The certificates come from the `openssl` command (`tests.client.net.Certs`).
 from __future__ import annotations
 
 import asyncio
+import re
 import ssl
 import warnings
 from typing import Any
@@ -70,7 +71,8 @@ async def test_sni_is_sent_and_the_host_name_is_checked(certs: Certs) -> None:
 @pytest.mark.parametrize(
     ("leaf", "reason"),
     [
-        ("self", "self-signed"),
+        # OpenSSL 1.1 says "self signed", 3.x "self-signed".
+        ("self", "self.signed"),
         ("other", "match"),
         ("expired", "expired"),
     ],
@@ -85,7 +87,7 @@ async def test_an_untrusted_certificate_is_refused(
         ) as api:
             with pytest.raises(ConnectError, match="not valid") as info:
                 await api.get("/")
-            assert reason in str(info.value)
+            assert re.search(reason, str(info.value))
             assert "cafile" in str(info.value)  # how to fix it
             assert "connections=0" in repr(api)
         await transport.aclose()
