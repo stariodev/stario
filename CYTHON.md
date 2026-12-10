@@ -294,20 +294,23 @@ put a process-global increment on that path.
   64 KiB once the handler started); HTTP/2 withholds per-stream WINDOW_UPDATE
   (bounded by the 1 MiB stream window) and never pauses the socket.
 - A client that leaves (HTTP/2 stream reset, or the connection lost) is a
-  signal: `RequestExchange.c_client_gone` sets `c.disconnected`, wakes the
+  signal: `RequestExchange.c_client_gone` sets `_client_gone`, which
+  `c.disconnected` (the same property as `w.disconnected`) reads, wakes the
   disconnect waits, and makes writes no-ops. The handler task is not
   cancelled, and the exchange recycles only after it ends (`handler_done`).
   `h2_abandoned_handlers` holds the handlers of reset streams, at most
   `H2_ABANDONED_MAX` (64); a reset past it cancels the oldest. No stream is
   refused for them. When the connection closes they are cancelled
-  `GONE_WRITE_GRACE` (5 s) later by an `_AbandonedAfterClose` entry on the
-  loop's tick, and the idle timeout waits while any run. A `w.write()` or
-  `w.drain()` more than `GONE_WRITE_GRACE` after the client left, before
-  `end()`, raises `ClientDisconnected` in the handler's own task
-  (`_gone_past_grace`: one clock read, then one `current_task()` compare,
-  only on a write to a gone client; no timer). In another task it does
-  nothing and warns once per request (`DeprecationWarning`; 6.0 raises).
-  `w.drain()` to a gone client always yields once.
+  `H2_ABANDONED_AFTER_CLOSE` (5 s) later by an `_AbandonedAfterClose` entry
+  on the loop's tick, and the idle timeout waits while any run.
+- One rule for writes to a client that left, as in Go's net/http:
+  `write()`, `drain()`, `respond()`, `end()` and `write_headers()` do
+  nothing and never raise, on both protocols, in any task, at any time.
+  The check is the `_client_gone or _t_is_closing()` test the write path
+  already makes; there is no clock read and no task compare. `w.drain()` to
+  a gone client yields to the event loop once, so a `write(); await
+  drain()` loop that never checks cannot hold the loop. Only a body read
+  raises `ClientDisconnected`.
 - `close_if_idle()` on HTTP/2 sends GOAWAY(last processed stream); the socket
   closes when `nghttp2_session_want_read/write` both return 0.
 

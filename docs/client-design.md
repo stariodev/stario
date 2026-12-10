@@ -220,16 +220,24 @@ else, with no setting.
     work is not cut by the close. Handlers of streams that were never reset
     stay as in 5.9.
   - **The rule for handlers.** Check `c.disconnected` or use `c.alive()`.
-    A write more than 5 s after the client left raises `ClientDisconnected`
-    in the handler's own task, on both protocols. `w.drain()` to a client
-    that left yields once and after 5 s raises too, so a
-    `write(); await drain()` loop cannot hold the event loop. The check is
-    one clock read in that call, no timer. In another task (a broadcaster)
-    such a write does nothing, as in 5.9, and warns once per request; 6.0
-    raises there too. `respond()` and `end()` never raise for it, nor do
-    `write()` and `drain()` after `end()`, and a handler that only works is
-    never cut. A handler that ends with `ClientDisconnected` while
-    its client is gone ends quietly.
+    Writes to a client that left do nothing and never raise: `write()`,
+    `drain()`, `respond()`, `end()` and `write_headers()`, on both
+    protocols, in any task, at any time. This is Go's net/http, where
+    `Write` returns an error most code ignores and `r.Context()` is the
+    signal. HTTP/1.1 in 5.9 already worked so, so no 5.9 app sees a new
+    exception from a write. `w.drain()` to a client that left yields to the
+    event loop once, so a `write(); await drain()` loop that never checks
+    cannot hold the event loop. A broadcaster that holds only `w` reads
+    `w.disconnected` (the same signal as `c.disconnected`) and drops the
+    writer. `w.closing` is not enough there: it reports the connection, not
+    the HTTP/2 stream. A handler that only works is never cut. A body read
+    from a client that left still raises `ClientDisconnected`, and a
+    handler that ends with it while its client is gone ends quietly.
+
+    5.10 was first drafted to raise `ClientDisconnected` from a write or
+    drain more than 5 s after the client left, in the handler's own task,
+    with a no-op and a `DeprecationWarning` in other tasks. That was two
+    rules where one does: it was dropped before the release.
 
 ## 5. `TestClient` on the same client
 
@@ -580,9 +588,9 @@ new, so it has nothing to keep.
 3. **An HTTP/2 `RST_STREAM` is a signal to the handler, not a cancel.**
    5.9 cancelled the handler of a reset stream. 5.10 follows Go: the
    handler sees `c.disconnected` and runs to its end. A connection keeps at
-   most 64 such handlers (the oldest is cancelled past that), and a write
-   or drain more than 5 s after the client left raises `ClientDisconnected`
-   in the handler's own task (section 4). The rapid-reset budget stays as it is.
+   most 64 such handlers (the oldest is cancelled past that). Its writes go
+   nowhere and never raise, in any task; `w.disconnected` is the signal
+   (section 4). The rapid-reset budget stays as it is.
 4. **`iter_events`.** The client's `Response.iter_events` follows WHATWG
    exactly, with `max_event_bytes`. `TestStreamResponse.iter_events`
    shipped in 5.9 with the old rules, so in 5.x it keeps the 5.9 output.
