@@ -4,6 +4,18 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- **Typed signals:** `read_signals(req, Schema)` takes a `TypedDict` class
+  and returns that type, so the type checker knows each key. Stario checks
+  the top level: a missing required key, or a `str`, `int`, `float` or
+  `bool` key (or its union with `None`) with another JSON type, raises
+  `RequestBodyError` (400). An `int` passes for `float`. Lists, nested
+  objects and unnamed keys pass through unchecked. `read_signals(req)`
+  without a schema is unchanged.
+
 ## 5.10.0 - 2026-12-10
 
 Stario is now an HTTP client too. `stario.Client` calls outside APIs over
