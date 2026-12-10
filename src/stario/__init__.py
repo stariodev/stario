@@ -119,7 +119,8 @@ del _installed_version
 # server that never calls out does not import the client, and the client does
 # not import the server. A name is looked up once, then cached here. The same
 # rules as `stario._lazy.install`, written out here so that this init
-# imports nothing from the package.
+# imports nothing from the package; the first name loads through
+# `stario._lazy.load`.
 _LAZY = {
     "RedirectException": ("stario.exceptions", "RedirectException"),
     "Assets": ("stario.filesystem", "Assets"),
@@ -168,17 +169,10 @@ if not TYPE_CHECKING:  # type checkers read the names above, not this
             module, attribute = _LAZY[name]
         except KeyError:
             raise AttributeError(f"module 'stario' has no attribute {name!r}") from None
-        from importlib import import_module
+        # Imported here, at the first name, not when stario loads.
+        from stario._lazy import load
 
-        try:
-            value = import_module(module)
-        except AttributeError as exc:  # not a missing name: say so
-            raise ImportError(
-                f"importing {module} for stario.{name} failed: {exc!r}",
-                name=module,
-            ) from exc
-        if attribute is not None:
-            value = getattr(value, attribute)
+        value = load("stario", name, module, attribute)
         globals()[name] = value
         return value
 

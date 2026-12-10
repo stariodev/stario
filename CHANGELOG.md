@@ -4,6 +4,18 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- **A lazy name no longer fails with `KeyError` when two threads load its
+  package at once** (Python 3.14 and older). CPython takes a module out of
+  `sys.modules` for a moment when its load ends, and a thread that imports
+  a submodule in that moment gets `KeyError` for the parent package.
+  Stario's lazy names now wait for that package and import again. A plain
+  `import` statement in your own code still meets the race, as it does for
+  every package; Python 3.15 fixed it.
+
 ## 5.11.0 - 2026-12-10
 
 Signals can be read typed. A 5.10 app upgrades with no edit.

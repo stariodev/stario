@@ -9,6 +9,14 @@ import lines of an app and its tests, in its own random order, then makes an
 App and sends one request through TestClient. Any exception, or two threads
 seeing different objects for one name, fails the child. A child is a fresh
 interpreter, so every name is a first use.
+
+CPython 3.14 and older have an import race of their own: a package is out of
+`sys.modules` for a moment after its init runs, and a thread importing a
+submodule then gets `KeyError` (see `stario._lazy.import_once`). A lazy name
+waits it out, so a lazy name never fails with it. A plain `import` line can
+still meet it, as with any package; the child then waits for that package,
+runs the step again, and reports the race on stderr. Any other error, and
+that race inside a lazy load, fails the child.
 """
 
 from __future__ import annotations
@@ -32,7 +40,7 @@ PACKAGES = (
 )
 
 _CHILD = r"""
-import asyncio, importlib, random, sys, threading, traceback
+import asyncio, importlib, os, random, sys, threading, traceback
 
 seed, threads = int(sys.argv[1]), int(sys.argv[2])
 packages = sys.argv[3].split(",")
@@ -55,6 +63,32 @@ LINES = [
 barrier = threading.Barrier(threads)
 seen = [None] * threads
 errors = []
+races = []
+LAZY = os.path.join("stario", "_lazy.py")
+
+def cpython_race(exc):
+    # The package CPython's import race took out of sys.modules, if `exc` is
+    # that race in a plain import (a lazy load waits it out: stario._lazy).
+    if type(exc) is not KeyError:
+        return None
+    frames = traceback.extract_tb(exc.__traceback__)
+    last = frames[-1]
+    if last.name != "_find_and_load_unlocked" or "importlib._bootstrap" not in last.filename:
+        return None
+    if any(f.filename.endswith(LAZY) for f in frames):
+        return None
+    return exc.args[0]
+
+def step(i, run):
+    for attempt in range(3):
+        try:
+            return run()
+        except KeyError as exc:
+            package = cpython_race(exc)
+            if package is None or attempt == 2:
+                raise
+            races.append(f"thread {i}: {package} was out of sys.modules")
+            importlib.import_module(package)  # wait for the thread loading it
 
 def work(i):
     try:
@@ -66,13 +100,13 @@ def work(i):
         got = {}
         for kind, what in steps:
             if kind == "line":
-                exec(what, {})
+                step(i, lambda: exec(what, {}))
                 continue
-            module = importlib.import_module(what)
+            module = step(i, lambda: importlib.import_module(what))
             names = list(module.__all__)
             rng.shuffle(names)
             for name in names:
-                got[(what, name)] = getattr(module, name)
+                got[(what, name)] = step(i, lambda: getattr(module, name))
         from stario import App, Route
         from stario.testing import TestClient
 
@@ -89,15 +123,19 @@ def work(i):
         asyncio.run(go())
         seen[i] = got
     except BaseException:
-        errors.append(traceback.format_exc())
+        errors.append(f"thread {i}:\n{traceback.format_exc()}")
 
 workers = [threading.Thread(target=work, args=(i,)) for i in range(threads)]
 for t in workers:
     t.start()
 for t in workers:
     t.join()
+for race in races:
+    print("CPython import race, step run again:", race, file=sys.stderr)
 if errors:
-    print(errors[0])
+    # Every thread's error: one thread's failed import can surface in
+    # another thread as a different error (a parent missing from sys.modules).
+    print("\n".join(errors))
     sys.exit(1)
 for other in seen[1:]:
     for key, value in seen[0].items():
@@ -123,7 +161,130 @@ def _run(seed: int, threads: int) -> subprocess.CompletedProcess[str]:
 @pytest.mark.parametrize("seed", range(int(os.environ.get("STARIO_IMPORT_RACES", 12))))
 def test_first_use_of_lazy_names_from_many_threads(seed: int) -> None:
     done = _run(seed, threads=8)
-    output = done.stdout[-3000:] + done.stderr[-3000:]
+    output = done.stdout[-20000:] + done.stderr[-3000:]
+    assert done.returncode == 0, output
+    assert done.stdout.strip() == "ok", output
+
+
+# Thread A imports `stario.telemetry`; thread B reads `stario.Context`, whose
+# module imports `stario.telemetry.core`. Trace functions hold each thread at
+# one line of `importlib._bootstrap` to force the order of CPython's race:
+# B passes `if parent not in sys.modules` while A runs the package init, then
+# reads `sys.modules[parent]` after A's `sys.modules.pop(spec.name)` and
+# before A puts the module back: `KeyError: 'stario.telemetry'` on CPython
+# 3.14 and older. `stario._lazy.import_once` then waits for A and imports
+# again, so B gets its name. Python 3.15 makes B wait for A before the lookup,
+# and each thread holds for at most `HOLD` seconds when the other never comes.
+_FORCED = r"""
+import importlib._bootstrap as bootstrap, os, sys, sysconfig, threading, time, traceback
+
+HOLD = 0.5
+INIT = os.path.join("stario", "telemetry", "__init__.py")
+import stario  # only the root: stario.telemetry is not loaded yet
+
+
+# The frozen importlib keeps the line numbers of its source file.
+SOURCE = os.path.join(sysconfig.get_path("stdlib"), "importlib", "_bootstrap.py")
+try:
+    with open(SOURCE, encoding="utf-8") as f:
+        SOURCE_LINES = f.read().splitlines()
+except OSError:
+    print("skip: no source for importlib._bootstrap")
+    sys.exit(0)
+
+
+def first_line(function, text):
+    start = function.__code__.co_firstlineno
+    for number in range(start, len(SOURCE_LINES) + 1):
+        line = SOURCE_LINES[number - 1]
+        if number > start and line.startswith("def "):
+            break
+        if text in line:
+            return number
+    print("skip: importlib changed:", function.__name__, text)
+    sys.exit(0)
+
+
+# The lookup of the parent before the submodule loads (a second one follows
+# it, after the load).
+B_LINE = first_line(bootstrap._find_and_load_unlocked, "parent_module = sys.modules[parent]")
+# The line after the pop: the module is out of sys.modules.
+A_LINE = first_line(bootstrap._load_unlocked, "sys.modules.pop(spec.name)") + 1
+
+b_at_lookup = threading.Event()
+a_in_gap = threading.Event()
+
+
+def trace_a(frame, event, arg):
+    code = frame.f_code
+    if event == "call" and code.co_filename.endswith(INIT):
+        b_at_lookup.wait(HOLD)  # B looks up the parent while A runs its init
+    if code.co_name != "_load_unlocked":
+        return None
+
+    def local(frame, event, arg):
+        if event == "line" and frame.f_lineno == A_LINE and frame.f_locals["spec"].name == "stario.telemetry":
+            a_in_gap.set()
+            time.sleep(0.2)
+        return local
+
+    return local
+
+
+def trace_b(frame, event, arg):
+    if frame.f_code.co_name != "_find_and_load_unlocked":
+        return None
+
+    def local(frame, event, arg):
+        if event == "line" and frame.f_lineno == B_LINE and frame.f_locals["name"] == "stario.telemetry.core":
+            b_at_lookup.set()
+            a_in_gap.wait(HOLD)
+        return local
+
+    return local
+
+
+errors = []
+
+
+def a():
+    sys.settrace(trace_a)
+    try:
+        import stario.telemetry
+    except BaseException:
+        errors.append("A: " + traceback.format_exc())
+
+
+def b():
+    sys.settrace(trace_b)
+    while "stario.telemetry" not in sys.modules:
+        time.sleep(0.001)
+    try:
+        stario.Context
+    except BaseException:
+        errors.append("B: " + traceback.format_exc())
+
+
+threads = [threading.Thread(target=a), threading.Thread(target=b)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+print("\n".join(errors) or "ok")
+"""
+
+
+def test_a_lazy_name_waits_for_a_package_another_thread_is_loading() -> None:
+    done = subprocess.run(
+        [sys.executable, "-c", _FORCED],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "STARIO_TRACER": "noop"},
+    )
+    output = done.stdout + done.stderr
+    if done.stdout.startswith("skip:"):
+        pytest.skip(done.stdout.strip())
     assert done.returncode == 0, output
     assert done.stdout.strip() == "ok", output
 
