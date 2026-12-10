@@ -295,7 +295,7 @@ class H1NetBody(H1Body):
 
 
 class Transport(metaclass=Shared):
-    """Connections to the network: TCP, TLS and HTTP/1.1, pooled per event loop.
+    """Connections to the network: TCP, TLS, HTTP/1.1 and HTTP/2, per event loop.
 
     - `tls`: the TLS settings. Default: the system trust store, TLS 1.2 or
       newer, host names checked, SNI sent (`tls_context()`). An
@@ -309,8 +309,10 @@ class Transport(metaclass=Shared):
       and no ALPN at all means HTTP/1.1.
     - `cleartext_http2`: `http://` origins use HTTP/2 with prior knowledge,
       with no fallback (not through an HTTP proxy, which speaks HTTP/1.1).
-    - `connect_timeout`: DNS, TCP and TLS (and a proxy's CONNECT) together.
-    - `idle_connection_timeout`: an unused connection closes after this.
+    - `connect_timeout`: DNS, TCP and TLS (and a proxy's CONNECT) together
+      (default 10 s).
+    - `idle_connection_timeout`: an unused connection closes after this
+      (default 90 s).
     - `max_connections_per_host`: none by default. When set, counted per
       event loop, and a request over it waits for a free connection.
     - `max_idle_connections_per_host`: how many finished HTTP/1.1
@@ -319,7 +321,8 @@ class Transport(metaclass=Shared):
       host, and its 100 is `MaxIdleConns`, one total across hosts). A connection
       released over it is closed, so a burst of N parallel calls does not
       leave N connections open for `idle_connection_timeout`. `None` keeps
-      all. HTTP/2 is one connection per origin and is not affected.
+      all, `0` keeps none. HTTP/2 is one connection per origin and is not
+      affected.
     - `proxy`: an `http://` proxy URL for every request; by default
       `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` (read once, here), unless
       `trust_env=False`.
@@ -327,7 +330,8 @@ class Transport(metaclass=Shared):
       as HPACK decodes it, 32 bytes per field on top).
     - `ping_after`, `ping_timeout`: an HTTP/2 connection with open streams
       that heard nothing for `ping_after` is pinged; no answer within
-      `ping_timeout` closes it and fails its streams. None turns pings off.
+      `ping_timeout` closes it and fails its streams (15 s each by default).
+      None turns pings off.
     - `shared`: as for `Client` (a client that makes its transport passes
       its own). On a free-threaded build a shared transport and its
       settings become immortal.

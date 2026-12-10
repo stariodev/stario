@@ -24,6 +24,7 @@ from stario.http.server import Server
 asyncio.run(serve(bootstrap))
 ```
 
+Outside calls live in `stario.http.client` (`Client`, `Transport`).
 Filesystem serving lives in `stario.filesystem` (`Files`).
 For tests, import `aload_app` from `stario.testing`.
 """

@@ -130,15 +130,16 @@ class Client(metaclass=Shared):
     - `headers`, `params`: merged into every request to the base origin; a
       redirect that leaves the origin does not carry them.
     - `timeout`: seconds for one whole exchange (redirects and body
-      included); `None` means none.
+      included; default 30 s); `None` means none. The connect deadline is
+      the transport's `connect_timeout` (10 s).
     - `stall_timeout`: the longest gap between bytes (default: no limit).
     - `follow_redirects`: off by default; `True`, or a function
       `(next_request, history) -> bool`. `max_redirects` (10) counts the redirects
       followed, as httpx does (Go stops after 10 requests, 9 redirects).
     - `cookies`: `True` for a jar in memory, or a `CookieJar`; none by default.
       (Any object with `cookies_for` and `store`, as `CookieJar` has, works.)
-    - `max_response_bytes`: the largest whole body, counted decoded;
-      `None` means no limit. Streams are not limited.
+    - `max_response_bytes`: the largest whole body, counted decoded (default
+      10 MiB); `None` means no limit. Streams are not limited.
     - `middleware`: `ClientMiddleware` functions; the first runs first.
     - `transport`: where requests go (`AppTransport(app)` for an app in
       memory). A transport passed in is shared, so this client does not

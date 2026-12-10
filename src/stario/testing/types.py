@@ -2,6 +2,7 @@
 
 Importing this module, and reading any name from it, warns. The aliases
 have no public replacement: annotate with `Mapping[str, str]` and the like.
+`Headers` is imported from `stario.http.headers`.
 The code is in `stario.testing._types` until 6.0.
 """
 
