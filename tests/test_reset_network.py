@@ -1,8 +1,8 @@
 """The 5.10 reset rules over real sockets and the real clock.
 
 These run on a plain event loop, not `VirtualTimeLoop`: a handler that spins
-on `write()` + `drain()` never lets a virtual clock jump, and the grace is
-wall time here. From the review of the first 5.10 reset change (r5b, r10,
+on `write()` + `drain()` never lets a virtual clock jump, and the 5 s cancel
+after a close is wall time here. From the review of the first 5.10 reset change (r5b, r10,
 r12).
 """
 
@@ -13,16 +13,16 @@ import collections
 import contextlib
 import socket
 import time
+import warnings
 
 import pytest
 
 from stario import App, Context, Route, Writer
-from stario.exceptions import ClientDisconnected
 from stario.http.client import Client, Transport
 from tests.client.net import serve_app
 from tests.cython import h2wire as h2
 
-GRACE = 5.0  # protocol.pyx GONE_WRITE_GRACE
+AFTER_CLOSE = 5.0  # protocol.pyx H2_ABANDONED_AFTER_CLOSE
 ABANDONED_MAX = 64  # protocol.pyx H2_ABANDONED_MAX
 
 
@@ -54,24 +54,26 @@ def _ping(port: int) -> tuple[float, bytes]:
 async def test_a_write_and_drain_loop_does_not_hold_the_loop_after_the_client_left(
     protocol: str,
 ) -> None:
-    """Reviewer's r5b: `write(); await drain()` with a synchronous source.
-    When the client is gone, drain() still yields once, so the server keeps
-    answering, and past the grace the write or drain raises."""
+    """Reviewer's r5b: `write(); await drain()` with a synchronous source
+    that never checks. When the client is gone, drain() still yields once,
+    so the server keeps answering; no write or drain raises or warns, and
+    `w.disconnected` turns True."""
     app = App()
-    info: dict[str, object] = {"end": None, "loops": 0}
+    info: dict[str, object] = {"end": None, "loops": 0, "disconnected": None}
     gone: list[float] = []
+    stop = asyncio.Event()
 
     async def download(_c: Context, w: Writer) -> None:
         w.write_headers(200)
-        try:
-            while True:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            while not stop.is_set():
                 w.write(b"x" * 65536)
                 await w.drain()
                 if gone:
                     info["loops"] = int(info["loops"]) + 1  # type: ignore[call-overload]
-        except ClientDisconnected:
-            info["end"] = time.monotonic() - gone[0]
-            raise
+        info["disconnected"] = w.disconnected
+        info["end"] = True
 
     async def ping(_c: Context, w: Writer) -> None:
         w.text("pong")
@@ -98,10 +100,15 @@ async def test_a_write_and_drain_loop_does_not_hold_the_loop_after_the_client_le
         took, data = await asyncio.to_thread(_ping, served.port)
         assert data.startswith(b"HTTP/1.1 200")
         assert took < 0.1, took
-        async with asyncio.timeout(GRACE + 2):
+        await asyncio.sleep(1)
+        assert info["end"] is None
+        assert int(info["loops"]) > 100  # type: ignore[call-overload]
+        stop.set()
+        async with asyncio.timeout(2):
             while info["end"] is None:
                 await asyncio.sleep(0.05)
-        assert GRACE <= float(info["end"]) < GRACE + 1  # type: ignore[arg-type]
+        assert info["disconnected"] is True
+        await app.drain_tasks()
         assert not app.tasks
         writer.close()
 
@@ -139,7 +146,7 @@ async def test_stario_client_over_one_h2_connection_loses_nothing() -> None:
 async def test_reset_handlers_do_not_outlive_their_dropped_connections() -> None:
     """Reviewer's r10: connections that flood HEADERS + RST_STREAM against
     sleeping handlers, then drop. Each holds at most 64 reset handlers, and
-    those are cancelled a grace after their connection closed."""
+    those are cancelled 5 s after their connection closed."""
     app = App()
 
     async def slow(_c: Context, _w: Writer) -> None:
@@ -162,7 +169,7 @@ async def test_reset_handlers_do_not_outlive_their_dropped_connections() -> None
         await asyncio.sleep(0.3)
         assert served.open == 0
         assert 0 < len(app.tasks) <= k * ABANDONED_MAX
-        # The per-loop tick (1 s here) cancels them a grace after the close.
-        async with asyncio.timeout(GRACE + 3):
+        # The per-loop tick (1 s here) cancels them 5 s after the close.
+        async with asyncio.timeout(AFTER_CLOSE + 3):
             while app.tasks:
                 await asyncio.sleep(0.1)

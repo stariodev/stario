@@ -96,7 +96,6 @@ include "router.pxi"
 # handler, telemetry and redirect code. `router.pxi` binds its names the
 # same way.
 cdef object _asyncio_sleep = asyncio.sleep
-cdef object _current_task = asyncio.current_task
 cdef object EMPTY_MATCH = None
 cdef object _Alive = None
 cdef object on_handler_done = None
@@ -241,9 +240,6 @@ cdef class HttpConnection:
 
     cdef void h2_handler_ended(self, RequestExchange ex):
         pass
-
-    cdef bint gone_expired(self, RequestExchange ex):
-        return False
 
 
 cdef class Ticked:
@@ -1012,8 +1008,6 @@ cdef class RequestExchange:
         self._h2_body_mark = -1
         self._stream_disc = None
         self._client_gone = False
-        self._gone_at = 0.0
-        self._gone_warned = False
         self._h2_abandoned = False
         self._h2_date_line = None
         self._h2_date_bare = None
@@ -1657,7 +1651,6 @@ cdef class RequestExchange:
         self.handler_done = False
         self.handler_started = False
         self._client_gone = False
-        self._gone_warned = False
         self._h2_abandoned = False
         # A connection is H1 or H2 for life. Skip the H2 block on H1 reuse.
         # An H2 exchange recycled onto this thread still has _http2 set.
@@ -2788,16 +2781,10 @@ cdef class RequestExchange:
         cdef const unsigned char* native_out = NULL
         cdef size_t native_len = 0
         if self._client_gone or self._t_is_closing():
+            # The client left (or the connection closes): the bytes go
+            # nowhere and nothing raises, in any task, as in Go's net/http.
+            # ``w.disconnected`` is the signal.
             self._free_compressors()
-            if (
-                self._client_gone
-                and not self._completed
-                and self._connection.gone_expired(self)
-            ):
-                # Streaming on to a client that left, past the grace: the
-                # handler does not check c.disconnected. Raised here, at the
-                # call, so the code around it can still clean up.
-                self._gone_past_grace()
             return self
         if self._completed:
             if self._head_request:
@@ -3410,46 +3397,15 @@ cdef class RequestExchange:
         self._maybe_recycle()
         return 0
 
-    cdef int _gone_past_grace(self) except -1:
-        """A write or drain more than ``GONE_WRITE_GRACE`` after the client left.
-
-        In the handler's own task it raises ``ClientDisconnected``. In any
-        other task (a broadcaster that writes to parked handlers' writers)
-        it keeps 5.9's no-op and warns once per request: 6.0 raises there
-        too. Runs only past the grace, so the write path pays nothing.
-        """
-        cdef object own = self._handler_task
-        cdef object caller
-        try:
-            caller = _current_task()
-        except RuntimeError:
-            # No running loop (a plain thread): not the handler's task.
-            caller = None
-        if own is None or caller is own:
-            raise ClientDisconnected()
-        if not self._gone_warned:
-            self._gone_warned = True
-            from stario._deprecate import warn_deprecated
-
-            warn_deprecated(
-                "A write or drain to a client that left more than 5 s ago, "
-                "from a task other than its handler's, does nothing; in 6.0 "
-                "it raises ClientDisconnected. Check c.disconnected (or use "
-                "c.alive()) and stop writing to that writer when it is True."
-            )
-        return 0
-
-    cdef void c_client_gone(self, double now):
+    cdef void c_client_gone(self):
         """The client left while this request is open: a signal, not a cancel.
 
-        ``c.disconnected`` turns True, every disconnect wait wakes (``alive()``
-        cancels its own block), writes go nowhere, and body reads fail as on
-        an HTTP/1.1 disconnect. The handler runs on until it returns. The
+        ``c.disconnected`` (``w.disconnected``) turns True, every disconnect
+        wait wakes (``alive()`` cancels its own block), writes go nowhere and
+        never raise, and body reads fail as on an HTTP/1.1 disconnect. The handler runs on until it returns. The
         exchange recycles only after that (``handler_done``).
         """
-        if not self._client_gone:
-            self._client_gone = True
-            self._gone_at = now
+        self._client_gone = True
         self._h2_pending = b""
         self._h2_pending_off = 0
         self.c_abort()
@@ -4112,6 +4068,13 @@ cdef class RequestHandle:
 
     @property
     def disconnected(self):
+        """True once this request's client is gone (``c`` and ``w`` alike).
+
+        HTTP/1.1: the connection closed. HTTP/2: the stream was reset or the
+        connection was lost. Writes to it go nowhere and never raise, so a
+        broadcaster that holds only ``w`` drops it by this. A connection the
+        server closed reads True too; ``server_closed`` tells the two apart.
+        """
         cdef RequestExchange ex = self._ex
         cdef object fut
         if ex is not None and (ex._http2 or ex._head_request):
@@ -4275,18 +4238,10 @@ cdef class RequestHandle:
         waiter = ex._connection.drain_waiter(ex)
         while waiter is not None:
             if waiter is False:
-                # The client is gone: nothing to wait for, but yield once, so
-                # a `write(); await drain()` loop cannot hold the event loop.
+                # The client is gone: nothing to wait for and nothing
+                # raises, but yield once, so a `write(); await drain()` loop
+                # cannot hold the event loop.
                 await _asyncio_sleep(0)
-                ex = self._ex
-                if (
-                    ex is not None
-                    and ex._client_gone
-                    and not ex._completed
-                    and ex._connection.gone_expired(ex)
-                ):
-                    # As write(): raises in the handler's task, warns in another.
-                    ex._gone_past_grace()
                 return
             await waiter
             ex = self._ex

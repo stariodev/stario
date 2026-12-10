@@ -176,8 +176,8 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
             if not w.completed:
                 w.abort()
         elif isinstance(exc, ClientDisconnected) and _client_left(c, w):
-            # A body read, or a write or drain past the grace, found the
-            # client gone: a quiet end, as a cancel by alive() is.
+            # A body read found the client gone: a quiet end, as a cancel
+            # by alive() is.
             if record:
                 span.attr("request.client_left", True)
             if not w.completed:

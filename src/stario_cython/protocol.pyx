@@ -271,13 +271,10 @@ cdef enum:
 
 cdef bytes H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 # A handler whose client left (HTTP/2 stream reset, or the connection lost)
-# runs on and its writes go nowhere. A ``w.write()`` or ``w.drain()`` later
-# than this after the client left raises ``ClientDisconnected`` at the call:
-# the handler streams on without checking ``c.disconnected``. It equals the
-# default graceful shutdown timeout. ``respond()`` and ``end()`` never raise
-# for it. Handlers of reset streams still running when their connection
-# closes are cancelled this long after the close.
-cdef double GONE_WRITE_GRACE = 5.0
+# runs on; its writes go nowhere and never raise. Handlers of reset streams
+# still running when their connection closes are cancelled this long after
+# the close. It equals the default graceful shutdown timeout.
+cdef double H2_ABANDONED_AFTER_CLOSE = 5.0
 cdef object _settings_lock = Lock()
 cdef object _asyncio_Task = asyncio.Task
 cdef object _task_done = asyncio.Task.done
@@ -1444,9 +1441,10 @@ cdef class CHttpProtocol(HttpConnection):
             self.h2 = NULL
         self.h2_deferred_bytes = 0
         if self.h2_abandoned_handlers:
-            # Handlers of reset streams outlive their connection by the
-            # grace, then are cancelled: a client cannot leave them behind
-            # across connections. The loop's tick holds the deadline.
+            # Handlers of reset streams outlive their connection by
+            # H2_ABANDONED_AFTER_CLOSE, then are cancelled: a client cannot
+            # leave them behind across connections. The loop's tick holds
+            # the deadline.
             tasks = [
                 (<RequestExchange>exchange)._handler_task
                 for exchange in self.h2_abandoned_handlers
@@ -1454,7 +1452,7 @@ cdef class CHttpProtocol(HttpConnection):
             for exchange in self.h2_abandoned_handlers:
                 exchange._h2_abandoned = False
             self.h2_abandoned_handlers.clear()
-            after = _AbandonedAfterClose(tasks, now + GONE_WRITE_GRACE)
+            after = _AbandonedAfterClose(tasks, now + H2_ABANDONED_AFTER_CLOSE)
             after._owner = self.connections
             self.connections.watch(after, self.loop)
         for exchange in list(self.h2_streams.values()):
@@ -1462,7 +1460,7 @@ cdef class CHttpProtocol(HttpConnection):
             # still be in flight: the exchange may recycle once its handler
             # and response are done.
             exchange._h2_outbound = False
-            exchange.c_client_gone(now)
+            exchange.c_client_gone()
             if not exchange.handler_started:
                 exchange.cancel_before_start()
         self.h2_streams.clear()
@@ -1472,7 +1470,7 @@ cdef class CHttpProtocol(HttpConnection):
             self.idle_exchange = None
         self.close_on_return = None
         if self.reading_exchange is not None:
-            self.reading_exchange.c_client_gone(now)
+            self.reading_exchange.c_client_gone()
         for exchange in self.pending_exchanges:
             exchange.cancel_before_start()
         self.pending_exchanges.clear()
@@ -1482,7 +1480,7 @@ cdef class CHttpProtocol(HttpConnection):
         ):
             self.reading_exchange.cancel_before_start()
         if self.active_exchange is not None:
-            self.active_exchange.c_client_gone(now)
+            self.active_exchange.c_client_gone()
 
         if self.disconnect is not None and not self.disconnect.done():
             self.disconnect.set_result(None)
@@ -3553,15 +3551,6 @@ cdef class CHttpProtocol(HttpConnection):
         if self.h2 != NULL:
             self._h2_arm_idle()
 
-    cdef bint gone_expired(self, RequestExchange ex):
-        """The client left more than ``GONE_WRITE_GRACE`` ago (both protocols).
-
-        One clock read, only on a write or drain to a gone client: no timer
-        per stream, and it works when no tick runs (the connection is gone
-        from ``Connections``, or ``timeout_cleanup="off"``).
-        """
-        return self.loop.time() - ex._gone_at > GONE_WRITE_GRACE
-
     cdef void _h2_abandon(self, RequestExchange ex):
         """Hold the handler of a reset stream; past the cap, cancel the oldest.
 
@@ -3896,7 +3885,7 @@ cdef class CHttpProtocol(HttpConnection):
                 # exchange is not recycled before that: _maybe_recycle waits
                 # for handler_done, set by on_handler_done. The connection
                 # holds the handler, capped (_h2_abandon).
-                ex.c_client_gone(self.loop.time())
+                ex.c_client_gone()
                 self._h2_abandon(ex)
                 self._h2_count_abandoned_stream()
             elif not ex.handler_started:
@@ -3919,7 +3908,8 @@ cdef class CHttpProtocol(HttpConnection):
 
         A connection whose only work is handlers of reset streams stays
         open until they end, so their work is not cut by the idle close (the
-        close would start their grace). There are at most H2_ABANDONED_MAX.
+        close would start their H2_ABANDONED_AFTER_CLOSE countdown). There
+        are at most H2_ABANDONED_MAX.
         """
         if (
             not self.h2_streams

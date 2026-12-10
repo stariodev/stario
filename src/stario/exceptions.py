@@ -145,16 +145,15 @@ class RedirectException(Exception):
 
 class ClientDisconnected(Exception):
     """
-    The client left: raised by a request body read that cannot finish, and
-    by `w.write()` or `w.drain()` in the handler's own task more than 5 s
-    after the client left (an HTTP/2 reset or a lost connection). In another
-    task (a broadcaster) such a write does nothing and warns; 6.0 raises
-    there too. After `end()` neither raises.
+    The client left: raised by a request body read that cannot finish (an
+    HTTP/1.1 disconnect, an HTTP/2 reset or a lost connection). Writes never
+    raise it: `w.write()`, `w.drain()`, `respond()` and `end()` to a client
+    that left do nothing, in any task. `w.disconnected` is the signal.
 
     A handler that ends with it is a quiet end: the server aborts the
-    response and marks the span `request.client_left`, with no error. For
-    long-lived responses (SSE, chunked), check `c.disconnected` or use
-    `c.alive()` instead of relying on this exception.
+    response and marks the span `request.client_left`, with no error. A
+    long-lived response (SSE, chunked) never gets it from a write: check
+    `c.disconnected` or use `c.alive()`.
     """
 
     def __init__(
