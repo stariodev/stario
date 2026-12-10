@@ -20,6 +20,11 @@ class Writer(Protocol):
 
     Set headers on ``headers``, then ``respond`` for a whole body or
     ``write_headers`` followed by ``write`` / ``end`` for streaming.
+
+    To a client that left, ``write``, ``drain``, ``respond``, ``end`` and
+    ``write_headers`` do nothing and never raise, on HTTP/1.1 and HTTP/2, in
+    any task. ``disconnected`` is the signal, as ``r.Context()`` is in Go's
+    net/http.
     """
 
     headers: Headers
@@ -41,7 +46,23 @@ class Writer(Protocol):
 
     @property
     def closing(self) -> bool:
-        """Whether the connection is closing or closed."""
+        """Whether the connection is closing or closed.
+
+        It reports the connection, not the HTTP/2 stream: use
+        ``disconnected`` to see whether this request's client left.
+        """
+        ...
+
+    @property
+    def disconnected(self) -> bool:
+        """``True`` once this request's client left; the same as ``c.disconnected``.
+
+        HTTP/1.1: the connection closed. HTTP/2: the stream was reset or the
+        connection was lost. A broadcaster that holds only ``w`` drops a gone
+        subscriber with ``if w.disconnected: subs.remove(w)``. A connection
+        the server closed reads ``True`` too (writes go nowhere either way);
+        ``w.server_closed`` tells the two apart.
+        """
         ...
 
     def respond(self, body: bytes, content_type: bytes, status: int = 200) -> None:
@@ -63,9 +84,8 @@ class Writer(Protocol):
     def write(self, data: bytes) -> Self:
         """Write one body chunk; sends default ``200`` headers if needed.
 
-        To a client that left, it does nothing. More than 5 s after the
-        client left, in the handler's own task, it raises
-        ``ClientDisconnected``; in another task it warns (6.0 raises).
+        To a client that left, it does nothing and never raises; check
+        ``disconnected`` to stop.
         """
         ...
 
@@ -76,8 +96,8 @@ class Writer(Protocol):
         client would buffer everything in memory. ``await w.drain()`` after
         each chunk keeps that bounded. Returns immediately while the
         connection keeps up, or once it is closed (check ``closing``). To a
-        client that left it yields once, and follows the rule of
-        ``write()`` past the 5 s grace.
+        client that left it yields to the event loop once and returns; it
+        never raises, so a loop that never checks cannot hold the loop.
         """
         ...
 

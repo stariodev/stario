@@ -80,7 +80,11 @@ class Context(Protocol):
 
     @property
     def disconnected(self) -> bool:
-        """``True`` when the client closed this request's connection."""
+        """``True`` once this request's client left (``w.disconnected`` too).
+
+        HTTP/1.1: the connection closed. HTTP/2: the stream was reset or the
+        connection was lost.
+        """
         ...
 
     @property
