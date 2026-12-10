@@ -3402,8 +3402,9 @@ cdef class RequestExchange:
 
         ``c.disconnected`` (``w.disconnected``) turns True, every disconnect
         wait wakes (``alive()`` cancels its own block), writes go nowhere and
-        never raise, and body reads fail as on an HTTP/1.1 disconnect. The handler runs on until it returns. The
-        exchange recycles only after that (``handler_done``).
+        never raise, and body reads fail as on an HTTP/1.1 disconnect. The
+        handler runs on until it returns. The exchange recycles only after
+        that (``handler_done``).
         """
         self._client_gone = True
         self._h2_pending = b""
