@@ -78,3 +78,10 @@ Its limits, so nobody is surprised:
 - it wraps the loop's private `_selector`, which CPython's own asyncio
   test loop relies on in the same way.
 - the wall clock is untouched.
+
+The clock starts at 2**20 s in every loop (`vtime.START`), not at
+`time.monotonic()`. A run then does the same float arithmetic every time.
+In that range a float steps by 2**-32 s, so whole and half seconds add
+exactly for 12 virtual days. A start read from `time.monotonic()` lost its
+last bit when the clock crossed a power of two, and a deadline on a tick
+boundary then fired one tick late.

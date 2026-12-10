@@ -15,6 +15,11 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
   Stario's lazy names now wait for that package and import again. A plain
   `import` statement in your own code still meets the race, as it does for
   every package; Python 3.15 fixed it.
+- **`VirtualTimeLoop` starts its clock at the same value in every loop**
+  (`stario.testing.vtime.START`, 2**20 s), not at `time.monotonic()`. Whole
+  and half seconds now add exactly, so a deadline on a tick boundary fires
+  on that tick on every run, not one tick late on some hosts. `loop.time()`
+  of a new loop is no longer near `time.monotonic()`.
 
 ## 5.11.0 - 2026-12-10
 
