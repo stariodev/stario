@@ -4,7 +4,9 @@ Status: built and in 5.10.0 (December 2026). This note states the client's
 public surface and the change to `TestClient`, and keeps the reasons. It
 describes the code as it is. Git history keeps the build stages, the old numbers
 and the first drafts. Section 11 lists what is decided. The user
-documentation is on stario.dev (how-tos/outside-apis and reference/client).
+documentation is on stario.dev:
+https://stario.dev/docs/how-tos/outside-apis and
+https://stario.dev/docs/reference/client.
 
 ## 1. The idea
 
@@ -113,9 +115,11 @@ Redirects, when on, follow these rules whatever the function says:
   the changelog as a rule an app must act on.
 - A redirect from `https` to `http` is not followed.
 - 301, 302 and 303 drop the body. 303 turns any method but HEAD into a GET.
-  301 and 302 turn any method but GET and HEAD into a GET (RFC 9110 sections
-  15.4.2 and 15.4.3, Go's rule), so a `PUT` body never follows a 302 to
-  another origin. 307 and 308 repeat the body only if it can be sent again.
+  301 and 302 turn any method but GET and HEAD into a GET (Go's rule; RFC
+  9110 sections 15.4.2 and 15.4.3 allow it only for POST), so a `PUT` body
+  never follows a 302 to another origin. `QUERY` is safe and idempotent: on
+  301 and 302 it keeps its method and a bytes body. 307 and 308 repeat the
+  body only if it can be sent again.
 - A hop's body is read up to 2 KiB (Go's maxBodySlurpSize). If it ends
   within that, it is the hop's `content` in `history`. If not, the HTTP/1.1
   connection closes or the HTTP/2 stream resets, and the hop's `content` is
@@ -141,7 +145,7 @@ section 5.3 step 5).
 | `idle_connection_timeout` | 90 s | Go's number. |
 | `ping_after`, `ping_timeout` | 15 s, 15 s | HTTP/2: a connection with open streams that hears nothing gets a ping. No answer closes it. |
 | `max_connections_per_host` | none | As in Go. Counted per loop. A request over the limit waits. |
-| `max_idle_connections_per_host` | 100 | Idle HTTP/1.1 connections kept per origin per loop; a finished one over it closes. `None` keeps all. HTTP/2 is not affected. Go differs: `MaxIdleConnsPerHost` defaults to 2 per host, and its 100 is `MaxIdleConns`, a total across hosts. |
+| `max_idle_connections_per_host` | 100 | Idle HTTP/1.1 connections kept per origin per loop; a finished one over it closes. `None` keeps all, `0` keeps none. HTTP/2 is not affected. Go differs: `MaxIdleConnsPerHost` defaults to 2 per host, and its 100 is `MaxIdleConns`, a total across hosts. |
 | `proxy` | environment | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, read once. HTTP proxies with `CONNECT`, no SOCKS. |
 | `max_header_bytes` | 64 KiB | A larger response head fails. |
 
@@ -222,22 +226,20 @@ else, with no setting.
   - **The rule for handlers.** Check `c.disconnected` or use `c.alive()`.
     Writes to a client that left do nothing and never raise: `write()`,
     `drain()`, `respond()`, `end()` and `write_headers()`, on both
-    protocols, in any task, at any time. This is Go's net/http, where
+    protocols, in any task, until the request finishes (its handler
+    returned and its response is complete; a write after that raises
+    `StarioRuntime`, as in 5.9). This is Go's net/http, where
     `Write` returns an error most code ignores and `r.Context()` is the
     signal. HTTP/1.1 in 5.9 already worked so, so no 5.9 app sees a new
     exception from a write. `w.drain()` to a client that left yields to the
     event loop once, so a `write(); await drain()` loop that never checks
     cannot hold the event loop. A broadcaster that holds only `w` reads
     `w.disconnected` (the same signal as `c.disconnected`) and drops the
-    writer. `w.closing` is not enough there: it reports the connection, not
-    the HTTP/2 stream. A handler that only works is never cut. A body read
+    writer. `w.closing` is not that signal: it is also True while the
+    connection closes or the app drains. A handler that only works is never
+    cut. A body read
     from a client that left still raises `ClientDisconnected`, and a
     handler that ends with it while its client is gone ends quietly.
-
-    5.10 was first drafted to raise `ClientDisconnected` from a write or
-    drain more than 5 s after the client left, in the handler's own task,
-    with a no-op and a `DeprecationWarning` in other tasks. That was two
-    rules where one does: it was dropped before the release.
 
 ## 5. `TestClient` on the same client
 
@@ -256,13 +258,13 @@ the client:
 
 - every cookie goes with every request and is stored by name; `cookies` is a
   plain dict that is read on every request;
-- 301, 302 and 303 turn any method into a GET, and a call may pass an
-  absolute URL;
+- 301, 302 and 303 turn any method but HEAD into a GET, and a call may
+  pass an absolute URL;
 - the query is written as 5.9 wrote it, and a `host` header is sent as given;
 - `raise_for_status()` and too many redirects keep the 5.9 messages;
 - `Set-Cookie` is read with `http.cookies`, as in 5.9;
-- the module paths under `stario.testing` that 5.9 had still import. `wire`
-  and `request` warn (section 11).
+- the module paths under `stario.testing` that 5.9 had still import.
+  `wire`, `request`, `cookies`, `encode` and `types` warn (section 11).
 
 `timeout=None` means "the default" in `TestClient` (its `request_timeout`) but
 "no limit" in `Client`. `base_url` and `max_redirects` are read on every request,
@@ -579,7 +581,9 @@ new, so it has nothing to keep.
    `AppTransport`, `Client.build_request`), and both go
    in 6.0. Their code moved to `_wire` and `_request`; the public modules
    are shims. No app in Mono imports them. `TestClient` used the normal
-   way does not warn.
+   way does not warn. `stario.testing.cookies`, `encode` and `types` are
+   deprecated the same way: each name warns with what to write instead
+   (the list is in the changelog), and the imports fail in 6.0.
 2. **The caller rules are final, with no compatibility path.** A client
    with `base_url` takes paths only: a scheme, `//`, a backslash or a dot
    segment raises. Default headers and credentials do not follow a

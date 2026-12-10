@@ -38,6 +38,9 @@ uv run python benchmarks/client/inproc.py --no-loopback
 .venv-ft/bin/python benchmarks/client/hotpath.py --all    # the standard library too
 ```
 
+`.venv-ft` is a free-threaded (3.14t) virtual environment with this
+checkout built in it.
+
 A full `bench.py` run takes under 10 minutes. It prints a Markdown table and
 writes every run to a JSON file (`--json PATH`). Close other work first.
 

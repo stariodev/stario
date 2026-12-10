@@ -70,7 +70,7 @@ socket the framework is a tenth to a fifth of a small request, so expect a
 few percent end to end. When a new kind of request path is added, add a
 case to `inproc_paths.py` so the profile covers it.
 
-Since client stage 6 the training also runs `benchmarks/client/inproc.py`:
+The training also runs `benchmarks/client/inproc.py`:
 the client on `AppTransport` over HTTP/1.1 and HTTP/2 (JSON, a 50 KiB page,
 a streamed body, gzip, Brotli and zstd bodies, server-sent events) and the
 network `Transport` over loopback, cleartext and TLS. The whole training
@@ -150,7 +150,7 @@ the allocator alone.
 | File | Holds |
 | --- | --- |
 | `protocol.pyx` | `HttpProtocol`: socket, llhttp / nghttp2 session, pause/resume, pipeline queue, timeouts. `Connections`: one loop's registry with the C timeout sweep |
-| `exchange.pyx` | `RequestExchange` (arena, upload body, response writer, HTTP/2 stream), `Request`, `RequestHeaders`, `RequestHandle` (`c` / `w`), the thread-local spare list; the process-wide immortal helpers (`freeze`, `freeze_owned`, `new_shared`, `freeze_code`, the `Shared` metaclass) |
+| `exchange.pyx` | `RequestExchange` (arena, upload body, response writer, HTTP/2 stream), `Request`, `RequestHeaders`, `RequestHandle` (`c` / `w`), the thread-local spare list; the process-wide immortal helpers (`freeze`, `freeze_owned`, `new_shared`, `freeze_code`, the `Shared` metaclass, `FREE_THREADED`) |
 | `path.pxi` | Request-target scan, percent decoding, canonical 308 path, host parsing |
 | `query.pxi` | `ParsedQuery` |
 | `cookies.pxi` | `ParsedCookies` |
@@ -158,6 +158,7 @@ the allocator alone.
 | `router.pxi` | `CRouter` trie compiled from the Python `Router` |
 | `client.pyx` | The client side (`stario.http.client` drives it): `ClientProtocol` (HTTP/1.1 request writer and llhttp response parser), `H2Connection` / `H2Stream` (nghttp2 client session), `Deadline`, and `EventReader` (server-sent events for `iter_events`) |
 | `codecs.pyx` | Brotli / zstd / gzip for Python callers (`Assets`, `Files`), and `xxh64` (asset fingerprints) |
+| `xxh64.py` | Deprecated: 5.9's `stario_cython.xxh64` path. It returns `codecs.xxh64` with a warning and goes in 6.0 |
 | `markup.pyx` | `Tag.__call__` (element builder), the render walk, `escape_text` / `escape_attribute_value`; `stario.markup` re-exports them |
 | `vendor/compression_buf.c` | Encoder pools (thread-local), one-shot Brotli, decoders |
 | `vendor/stario_immortal.h` | Immortal objects on free-threaded builds (`stario_immortalize`, `stario_immortalize_owned`, `stario_shared_str`): the one copy that `exchange`, `markup` and `client` include |
@@ -305,7 +306,8 @@ put a process-global increment on that path.
   on the loop's tick, and the idle timeout waits while any run.
 - One rule for writes to a client that left, as in Go's net/http:
   `write()`, `drain()`, `respond()`, `end()` and `write_headers()` do
-  nothing and never raise, on both protocols, in any task, at any time.
+  nothing and never raise, on both protocols, in any task, until the
+  request finishes (then the handle is finished, see above).
   The check is the `_client_gone or _t_is_closing()` test the write path
   already makes; there is no clock read and no task compare. `w.drain()` to
   a gone client yields to the event loop once, so a `write(); await
