@@ -49,10 +49,9 @@ async def test_a_deadline_resets_the_stream_on_a_real_clock(server: Served) -> N
         with pytest.raises(TimeoutError):
             await api.get("/slow", params={"s": "60"}, timeout=0.4)
         took = loop.time() - started
-        # Never early; at most one tick (1 s) late. libuv's clock counts
-        # whole milliseconds: 0.4 s on it can read 0.39999999999997726 as
-        # a difference of two large floats.
-        assert 0.4 - 1e-9 <= took < 1.6
+        from tests.client.net import TIMER_SLACK
+
+        assert 0.4 - TIMER_SLACK <= took < 1.6
         assert (await api.get("/tag", params={"id": "next"})).json()["id"] == "next"
         assert server.accepted == 1
 

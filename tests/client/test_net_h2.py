@@ -880,7 +880,9 @@ async def test_connect_timeout_covers_waiting_for_the_first_settings() -> None:
             ):
                 await api.get("/")
             took = loop.time() - started
-            assert 1.0 <= took <= 2.5  # never early, at most one tick late
+            from tests.client.net import TIMER_SLACK
+
+            assert 1.0 - TIMER_SLACK <= took <= 2.5
 
 
 async def test_connect_timeout_covers_the_first_settings_over_tls(certs: Certs) -> None:

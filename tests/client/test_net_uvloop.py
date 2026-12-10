@@ -61,13 +61,13 @@ async def _silent(raw: object, reader: asyncio.StreamReader, writer: object) -> 
 
 async def test_a_deadline_fires_on_uvloop() -> None:
     from stario.http.client import Client
-    from tests.client.net import serve_raw
+    from tests.client.net import TIMER_SLACK, serve_raw
 
     async with serve_raw(_silent) as raw, Client(base_url=raw.base) as api:
         t0 = time.monotonic()
         with pytest.raises(TimeoutError, match="No complete response"):
             await api.get("/", timeout=0.5)
-        assert 0.5 <= time.monotonic() - t0 <= 1.5 + 0.5
+        assert 0.5 - TIMER_SLACK <= time.monotonic() - t0 <= 1.5 + 0.5
 
 
 async def test_the_idle_timeout_fires_on_uvloop() -> None:
@@ -82,7 +82,9 @@ async def test_the_idle_timeout_fires_on_uvloop() -> None:
         with pytest.raises(TimeoutError, match="stall_timeout"):
             async with api.stream("GET", "/", stall_timeout=0.3):
                 pass
-        assert 0.3 <= time.monotonic() - t0 <= 1.3 + 0.5
+        from tests.client.net import TIMER_SLACK
+
+        assert 0.3 - TIMER_SLACK <= time.monotonic() - t0 <= 1.3 + 0.5
 
 
 async def test_the_finalizer_runs_on_uvloop() -> None:

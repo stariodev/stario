@@ -32,6 +32,11 @@ from stario.http.compression import CompressionConfig
 from stario.telemetry.noop import NoOpTracer
 from stario_cython.protocol import Connections, HttpProtocol, loop_connections
 
+# How early a loop timer may fire on a real clock: libuv counts whole
+# milliseconds, and a loop time is a float, so a deadline of 0.5 s can read
+# 0.4999 s. The client treats its timer's moment as the deadline.
+TIMER_SLACK = 2e-3
+
 DATE = b"date: Tue, 18 Aug 2026 00:00:00 GMT\r\n"
 
 

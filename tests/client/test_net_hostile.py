@@ -36,7 +36,9 @@ EPS = 0.05
 def assert_on_time(elapsed: float, limit: float) -> None:
     # A deadline before the next tick has a timer of its own: on time, give
     # or take the rounding of loop times.
-    assert limit - 1e-6 <= elapsed <= limit + EPS, (elapsed, limit)
+    from tests.client.net import TIMER_SLACK
+
+    assert limit - TIMER_SLACK <= elapsed <= limit + EPS, (elapsed, limit)
 
 
 async def never_answer(raw: Raw, reader: asyncio.StreamReader, writer: Any) -> None:
