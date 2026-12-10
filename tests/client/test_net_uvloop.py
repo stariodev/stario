@@ -16,6 +16,7 @@ import pytest
 
 pytest.importorskip("uvloop")
 
+from tests.client.net import TIMER_SLACK
 from tests.client.test_go_alignment import (  # noqa: F401  (keepalive on uvloop's sockets)
     test_so_keepalive_is_set_on_a_real_socket,
     test_so_keepalive_is_set_on_http2_and_tls_sockets,
@@ -61,7 +62,7 @@ async def _silent(raw: object, reader: asyncio.StreamReader, writer: object) -> 
 
 async def test_a_deadline_fires_on_uvloop() -> None:
     from stario.http.client import Client
-    from tests.client.net import TIMER_SLACK, serve_raw
+    from tests.client.net import serve_raw
 
     async with serve_raw(_silent) as raw, Client(base_url=raw.base) as api:
         t0 = time.monotonic()
@@ -82,8 +83,6 @@ async def test_the_idle_timeout_fires_on_uvloop() -> None:
         with pytest.raises(TimeoutError, match="stall_timeout"):
             async with api.stream("GET", "/", stall_timeout=0.3):
                 pass
-        from tests.client.net import TIMER_SLACK
-
         assert 0.3 - TIMER_SLACK <= time.monotonic() - t0 <= 1.3 + 0.5
 
 

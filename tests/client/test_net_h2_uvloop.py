@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("uvloop")
 
 from stario.http.client import Client, Transport
-from tests.client.net import Served
+from tests.client.net import TIMER_SLACK, Served
 from tests.client.test_net_h2 import (  # noqa: F401  (collected here again)
     h2c,
     server,
@@ -49,8 +49,6 @@ async def test_a_deadline_resets_the_stream_on_a_real_clock(server: Served) -> N
         with pytest.raises(TimeoutError):
             await api.get("/slow", params={"s": "60"}, timeout=0.4)
         took = loop.time() - started
-        from tests.client.net import TIMER_SLACK
-
         assert 0.4 - TIMER_SLACK <= took < 1.6
         assert (await api.get("/tag", params={"id": "next"})).json()["id"] == "next"
         assert server.accepted == 1

@@ -54,7 +54,7 @@ from stario_cython.client import ClientProtocol, split_plain
 from tests.client import h2peer as h2
 from tests.client.h2peer import Peer
 from tests.client.helpers import Canned
-from tests.client.net import Raw, free_port, serve_raw
+from tests.client.net import TIMER_SLACK, Raw, free_port, serve_raw
 
 FUZZ = max(1, int(os.environ.get("STARIO_FUZZ", "1")))
 
@@ -443,7 +443,7 @@ async def test_the_connect_timeout_covers_the_whole_race(
     started = loop.time()
     with pytest.raises(TimeoutError, match="connect_timeout"):
         await client.get("http://hung.test/")
-    assert 2.0 <= loop.time() - started <= 3.1  # at most one tick late
+    assert 2.0 - TIMER_SLACK <= loop.time() - started <= 3.1  # at most one tick late
     await asyncio.sleep(0)
     assert sorted(attempts.cancelled) == ["10.0.0.1", "10.0.0.2"]
     await transport.aclose()

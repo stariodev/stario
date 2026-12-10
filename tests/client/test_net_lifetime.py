@@ -21,7 +21,7 @@ import pytest
 from stario import App, Context, Route, Writer
 from stario.http.client import Client, Request, Response, Send, Transport
 from stario_cython.protocol import loop_connections
-from tests.client.net import Served, open_fds, serve_app, settle
+from tests.client.net import TIMER_SLACK, Served, open_fds, serve_app, settle
 
 pytestmark = pytest.mark.usefixtures("no_leaks")
 
@@ -277,7 +277,7 @@ async def test_a_response_held_but_never_read_frees_its_slot() -> None:
         # The only slot is held: this waits until the tick ends the unread one.
         assert (await api.get("/", timeout=None)).text == "hello"
         waited = loop.time() - t0
-        assert 5.0 <= waited <= 6.0 + 0.05, waited
+        assert 5.0 - TIMER_SLACK <= waited <= 6.0 + 0.05, waited
         with pytest.raises(TimeoutError, match="never read"):
             await kept.response.body()
         del kept, info

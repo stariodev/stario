@@ -26,7 +26,7 @@ from stario.http.client import (
     ResponseTooLarge,
     Transport,
 )
-from tests.client.net import Raw, ok, read_request, serve_raw, settle
+from tests.client.net import TIMER_SLACK, Raw, ok, read_request, serve_raw, settle
 
 pytestmark = pytest.mark.usefixtures("no_leaks")
 
@@ -36,8 +36,6 @@ EPS = 0.05
 def assert_on_time(elapsed: float, limit: float) -> None:
     # A deadline before the next tick has a timer of its own: on time, give
     # or take the rounding of loop times.
-    from tests.client.net import TIMER_SLACK
-
     assert limit - TIMER_SLACK <= elapsed <= limit + EPS, (elapsed, limit)
 
 
@@ -175,7 +173,7 @@ def test_deadlines_fire_on_a_real_clock() -> None:
             return time.monotonic() - t0
 
     elapsed = asyncio.run(job())
-    assert 1.0 <= elapsed <= 2.0 + 0.5, elapsed
+    assert 1.0 - TIMER_SLACK <= elapsed <= 2.0 + 0.5, elapsed
 
 
 # -- hostile responses ---------------------------------------------------------
