@@ -223,13 +223,11 @@ async def test_w_disconnected_is_false_before_and_true_after_the_client_left(
         _open(proto, leave, b"/sse")
         await _settle()
         (w,) = subs
-        assert w.disconnected is False
-        assert w.server_closed is False
+        assert (w.disconnected, w.server_closed) == (False, False)
         _leave(proto, transport, leave)
         await _settle()
-        assert w.disconnected is True
         # The client left; the server did not close the request.
-        assert w.server_closed is False
+        assert (w.disconnected, w.server_closed) == (True, False)
     finally:
         forever.set()
         await app.drain_tasks()
