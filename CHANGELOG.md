@@ -4,7 +4,7 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## 5.10.0 - unreleased
+## 5.10.0 - 2026-12-10
 
 Stario is now an HTTP client too. `stario.Client` calls outside APIs over
 HTTP/1.1 and HTTP/2 with no new dependency, and `TestClient` runs on it.
