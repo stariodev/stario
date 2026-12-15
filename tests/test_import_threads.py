@@ -545,15 +545,26 @@ def _check_reported(errors: list[str], output: str) -> None:
     assert len(errors) == len(WRONG) + len(WRONG_ATTRIBUTES), output
 
 
+def _source_root() -> Path:
+    """The checkout, for a test that type-checks `src/` with the repo config.
+
+    The wheel builds run the suite from a copy of the test-sources only (and
+    so does one CI job): there is no `src/` there to check."""
+    root = Path(__file__).resolve().parents[1]
+    if not (root / "src" / "stario").is_dir():
+        pytest.skip("needs the source tree (src/stario)")
+    return root
+
+
 def test_a_misspelt_lazy_name_is_a_type_error(tmp_path: Path) -> None:
     """Type checkers see the names and the submodules, not a `__getattr__`
     that accepts any name (pyrefly, the checker the repo uses)."""
     import shutil
 
+    root = _source_root()
     pyrefly = shutil.which("pyrefly", path=str(Path(sys.executable).parent))
     if pyrefly is None:
         pytest.skip("pyrefly is not installed")
-    root = Path(__file__).resolve().parents[1]
     done = subprocess.run(
         [
             pyrefly,
@@ -578,7 +589,7 @@ def test_pyright_agrees(tmp_path: Path) -> None:
     uvx = shutil.which("uvx")
     if uvx is None:
         pytest.skip("uvx is not installed")
-    src = Path(__file__).resolve().parents[1] / "src"
+    src = _source_root() / "src"
     (tmp_path / "pyrightconfig.json").write_text(json.dumps({"extraPaths": [str(src)]}))
     checked = _names_file(tmp_path)
     pyright = [uvx, "--offline", "--from", "pyright", "pyright"]

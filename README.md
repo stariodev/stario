@@ -246,17 +246,20 @@ There is no autotag, and the build does not rewrite the version.
    - set `version` in `pyproject.toml` (for example `5.0.0`)
    - move `## Unreleased` to `## 5.0.0 - YYYY-MM-DD` and leave an empty
      `## Unreleased` above it
-3. Tag that commit and push:
+3. Push that commit to `main`, then tag it and push the tag:
 
 ```bash
 git tag 5.0.0
 git push origin 5.0.0
 ```
 
-A GitHub Release with the same tag is the same event. The workflow tests
-3.12–3.14, checks that the tag, `pyproject.toml`, and changelog agree,
-then uploads `stario-5.0.0` to PyPI. If the tag does not match the
-committed version, the job fails.
+A GitHub Release with the same tag is the same event. The workflow waits
+for CI on the tagged commit (it does not run the suite a second time),
+checks that the tag, `pyproject.toml`, and changelog agree, builds and
+tests the wheels, then uploads `stario-5.0.0` to PyPI. If CI failed on
+that commit, or the tag does not match the committed version, the job
+fails. A job that GitHub cancelled before it started (no runner) needs
+only `gh run rerun <id> --failed`.
 
 ## Contributing
 
