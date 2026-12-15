@@ -108,6 +108,31 @@ uv run benchmarks/server/inproc_paths.py           # all cases
 uv run benchmarks/server/inproc_paths.py cookies   # prefix match
 ```
 
+## Large bodies and streaming (`server/body_stress.py`)
+
+A stress run against a real `serve()` in a subprocess: request bodies of
+0 B to 100 MiB (raw, JSON, multipart, urlencoded; `body()`, `stream()`,
+`read_form`), slow, chunked, aborted and oversized uploads, 50 uploads at
+once on one HTTP/2 connection and on 50 connections, 100 MiB downloads,
+100 000 SSE events, slow readers and clients that leave. Each case runs on
+HTTP/1.1, HTTP/1.1 over TLS, HTTP/2 over TLS and cleartext HTTP/2, with
+`stario.Client` and with `curl`, and checks every byte. It records wall
+time, throughput, the server's peak RSS and CPU time, and the tasks and
+file descriptors the server still holds after each case. Each `--server`
+is a Python with a Stario installed, so one run compares two builds (about
+5 minutes each):
+
+```bash
+uv venv /tmp/rel && VIRTUAL_ENV=/tmp/rel uv pip install stario==5.11.1
+uv run --with psutil python benchmarks/server/body_stress.py \
+    --server fix=.venv/bin/python --server rel=/tmp/rel/bin/python
+uv run --with psutil python benchmarks/server/body_stress.py --only senders --case h2c/
+```
+
+`--loop uvloop` runs the servers on uvloop (install it in each Python). A
+spin shows as server CPU close to the wall time of a slow case; a leak as a
+positive `tasks` or `fds` after the case.
+
 ## HTTP server (`server/`)
 
 `server/bench.py` compares the current Stario checkout with other Python
