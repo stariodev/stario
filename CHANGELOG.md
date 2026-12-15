@@ -4,6 +4,30 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- **`AppTransport(app, http2=True)` (and `TestClient(http2=True)`) no longer
+  hangs on a request body past 2 MiB.** The in-memory pair answers inside a
+  write: the WINDOW_UPDATE that `c.req.body()` sends brought the next MiB of
+  DATA before the read started to wait, and nothing woke the read. The call
+  then hung until the client's deadline (600 s by default). `c.req.stream()`
+  hung the same way when the handler awaited something before it read. Both
+  reads now take what arrived during the unpause instead of waiting. Real
+  sockets never deliver data inside a write, so `serve()` was not affected;
+  a benchmark of large uploads (`benchmarks/server/large_upload.py`) shows
+  no change on sockets.
+- **A `write(); await w.drain()` loop no longer holds the event loop after
+  a client resets a TLS connection on uvloop.** uvloop's TLS transport drops
+  the writes and keeps `is_closing()` False until its `connection_lost` runs
+  on the loop, so `drain()` had nothing to wait for and never yielded: an
+  endless stream (SSE in `c.alive()`) spun at 100% CPU and the server
+  stopped answering. `drain()` now yields at least once per 256 calls that
+  had nothing to wait for. Found by `benchmarks/server/body_stress.py`, a
+  stress run of large bodies and streams against `serve()`; the asyncio
+  loop was not affected.
+
 ## 5.11.1 - 2026-12-10
 
 ### Fixed

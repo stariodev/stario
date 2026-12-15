@@ -279,6 +279,9 @@ cdef int OUTPUT_BUFFER_RETAIN_MAX = 64 * 1024
 # head so the response leaves in one write; larger ones go as a second iovec.
 cdef Py_ssize_t RESPOND_COPY_MAX = 16 * 1024
 cdef int DEFAULT_STREAM_CHUNK = 64 * 1024
+# w.drain() yields to the loop at least once per this many calls that had
+# nothing to wait for (see RequestHandle.drain).
+cdef int DRAIN_YIELD_EVERY = 256
 # zlib memLevel for streamed gzip responses; a stream holds far less input
 # history than a one-shot body, so the default 8 wastes ~50 KiB per stream.
 cdef int STREAM_GZIP_MEM_LEVEL = 4
@@ -3477,6 +3480,7 @@ cdef class RequestExchange:
         cdef object out
         cdef Py_ssize_t chunk_size
         cdef Py_ssize_t limit
+        cdef Py_ssize_t before
         cdef unsigned long generation = self._generation
         if self._discard_body:
             raise StarioRuntime(
@@ -3534,7 +3538,12 @@ cdef class RequestExchange:
             if self._body_complete:
                 return
             # Reading must be on before we wait, or nothing arrives.
+            before = self._total_read
             self._connection.set_body_paused(self, False)
+            if self._total_read != before and self._abort_reason == ABORT_NONE:
+                # Bytes came in during the unpause (see ``read``): take them.
+                # An abort still goes to the wait, which raises it.
+                continue
             await self._wait_for_body_data()
 
     cdef object c_read_now(self, object max_size):
@@ -3591,6 +3600,7 @@ cdef class RequestExchange:
 
     async def read(self, max_size=None):
         cdef Py_ssize_t limit
+        cdef Py_ssize_t before
         cdef object data = self.c_read_now(max_size)
         if data is not None:
             return data
@@ -3606,10 +3616,17 @@ cdef class RequestExchange:
                 and self._total_read > self._read_max_size
             ):
                 raise RequestBodyError(413, "Request body too large")
+            before = self._total_read
             if self._connection is not None:
                 self._connection.set_body_paused(self, False)
             if self._body_complete:
                 break
+            if self._total_read != before:
+                # A transport that answers inside the write (``AppTransport``)
+                # delivers the next DATA during the unpause, before this read
+                # waits; ``c_feed`` may have paused again with nobody waiting
+                # to wake. Loop: unpause again instead of waiting forever.
+                continue
             await self._wait_for_body_data()
 
         return self._finish_read(limit)
@@ -4033,6 +4050,7 @@ cdef class RequestHandle:
         self._state = None
         self._req = None
         self._final_status = -1
+        self._drain_streak = 0
 
     @property
     def req(self):
@@ -4241,6 +4259,18 @@ cdef class RequestHandle:
         if ex is None:
             return
         waiter = ex._connection.drain_waiter(ex)
+        if waiter is None:
+            # Nothing to wait for, yet a transport may drop writes without
+            # saying so: uvloop's TLS transport, after the client resets,
+            # keeps is_closing() False until its connection_lost runs on the
+            # loop. Yield now and then, so a `write(); await drain()` loop
+            # lets that run instead of holding the loop for good.
+            self._drain_streak += 1
+            if self._drain_streak >= DRAIN_YIELD_EVERY:
+                self._drain_streak = 0
+                await _asyncio_sleep(0)
+            return
+        self._drain_streak = 0
         while waiter is not None:
             if waiter is False:
                 # The client is gone: nothing to wait for and nothing

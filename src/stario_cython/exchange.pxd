@@ -589,6 +589,8 @@ cdef class RequestHandle:
     cdef object _state
     cdef Request _req
     cdef int _final_status
+    # w.drain() calls in a row that had nothing to wait for.
+    cdef int _drain_streak
 
     cpdef void respond(self, object body, object content_type, int status=*)
 
