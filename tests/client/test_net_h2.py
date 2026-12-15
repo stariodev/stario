@@ -954,3 +954,31 @@ async def test_leaving_a_stream_early_resets_it_and_the_handler_finishes() -> No
         # Same connection: the reset ended the stream only.
         assert (await api.get("/ok")).text == "ok"
         assert served.accepted == 1
+
+
+@pytest.mark.parametrize("read", ["body", "stream", "late"])
+async def test_a_3_mib_upload_over_a_socket_is_read_whole(read: str) -> None:
+    """The socket twin of the in-memory tests in test_testing_h2.py: past the
+    server's 1 MiB stream window, by `body()` and `stream()`, also when the
+    handler awaits before it reads."""
+    size = 3 * 1024 * 1024
+    app = App()
+
+    async def up(c: Context, w: Writer) -> None:
+        if read == "late":
+            await asyncio.sleep(0.01)
+        if read == "stream":
+            n = 0
+            async for piece in c.req.stream(max_chunk=300_000):
+                n += len(piece)
+        else:
+            n = len(await c.req.body())
+        w.text(str(n))
+
+    app.add(Route("POST /up"), up)
+    async with serve_app(app) as served, h2c(served.base, timeout=5) as api:
+        r = await api.post("/up", content=b"n" * size)
+        assert r.http_version == "HTTP/2"
+        assert r.text == str(size)
+        r = await api.post("/up", json={"x": "j" * size})
+        assert r.text == str(size + len('{"x":""}'))

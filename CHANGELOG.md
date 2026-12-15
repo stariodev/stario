@@ -4,6 +4,21 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- **`AppTransport(app, http2=True)` (and `TestClient(http2=True)`) no longer
+  hangs on a request body past 2 MiB.** The in-memory pair answers inside a
+  write: the WINDOW_UPDATE that `c.req.body()` sends brought the next MiB of
+  DATA before the read started to wait, and nothing woke the read. The call
+  then hung until the client's deadline (600 s by default). `c.req.stream()`
+  hung the same way when the handler awaited something before it read. Both
+  reads now take what arrived during the unpause instead of waiting. Real
+  sockets never deliver data inside a write, so `serve()` was not affected;
+  a benchmark of large uploads (`benchmarks/server/large_upload.py`) shows
+  no change on sockets.
+
 ## 5.11.1 - 2026-12-10
 
 ### Fixed

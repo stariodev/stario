@@ -16,6 +16,7 @@ import pytest
 
 from stario import App, Context, Route, Writer
 from stario.cookies import set_cookie
+from stario.forms import read_form
 from stario.http.client import AppTransport, Client
 from stario.testing import TestClient
 
@@ -177,3 +178,113 @@ async def test_leaving_a_stream_early_lets_the_handler_finish() -> None:
             while not events:
                 await asyncio.sleep(0.01)
     assert events == ["after loop"]
+
+
+# -- request bodies past the windows ----------------------------------------
+#
+# The in-memory pair answers inside a write: the WINDOW_UPDATE a reading
+# handler sends brings the next MiB of DATA before its read starts to wait.
+# A read that waited anyway never woke, so a body past the server's 1 MiB
+# stream window plus one more MiB hung until the client's deadline.
+
+_BIG = 3 * 1024 * 1024
+
+
+def _size_app() -> App:
+    a = App()
+
+    async def body(c: Context, w: Writer) -> None:
+        w.text(str(len(await c.req.body())))
+
+    async def stream(c: Context, w: Writer) -> None:
+        chunk = c.req.query.get("chunk")
+        n = 0
+        async for piece in c.req.stream(max_chunk=int(chunk) if chunk else None):
+            n += len(piece)
+        w.text(str(n))
+
+    async def form(c: Context, w: Writer) -> None:
+        with await read_form(c.req) as data:
+            photo = data.file("f")
+            assert photo is not None
+            w.text(str(photo.size))
+
+    async def late(c: Context, w: Writer) -> None:
+        # Awaits first (auth, a lookup), so the body has stopped at its
+        # window and the connection is paused when the read starts.
+        await asyncio.sleep(0.01)
+        if c.req.query.get("chunk"):
+            await stream(c, w)
+        else:
+            await body(c, w)
+
+    a.add(Route("POST /body"), body)
+    a.add(Route("POST /stream"), stream)
+    a.add(Route("POST /form"), form)
+    a.add(Route("POST /late"), late)
+    return a
+
+
+async def _pieces(n: int, size: int = 50_000) -> AsyncIterator[bytes]:
+    while n > 0:
+        yield b"s" * min(size, n)
+        n -= size
+
+
+@pytest.mark.parametrize("http2", [False, True], ids=["h1", "h2"])
+@pytest.mark.parametrize("path", ["/body", "/stream"])
+async def test_a_3_mib_json_body_is_read_whole(http2: bool, path: str) -> None:
+    transport = AppTransport(_size_app(), http2=http2)
+    async with Client(base_url="http://app", transport=transport, timeout=5) as api:
+        r = await api.post(path, json={"x": "j" * _BIG})
+        assert r.text == str(_BIG + len('{"x":""}'))
+        assert r.http_version == ("HTTP/2" if http2 else "HTTP/1.1")
+
+
+@pytest.mark.parametrize("http2", [False, True], ids=["h1", "h2"])
+@pytest.mark.parametrize("path", ["/body", "/stream", "/form"])
+async def test_a_3_mib_multipart_upload_is_read_whole(http2: bool, path: str) -> None:
+    transport = AppTransport(_size_app(), http2=http2)
+    async with Client(base_url="http://app", transport=transport, timeout=5) as api:
+        r = await api.post(
+            path, files={"f": ("photo.jpg", b"\xff" * _BIG, "image/jpeg")}
+        )
+        assert r.status_code == 200
+        if path == "/form":
+            assert r.text == str(_BIG)
+        else:
+            assert int(r.text) > _BIG  # the file plus the multipart framing
+
+
+@pytest.mark.parametrize("chunk", [None, "1024", "65536", "1048575"])
+async def test_a_large_body_streams_in_any_chunk_size_http2(chunk: str | None) -> None:
+    transport = AppTransport(_size_app(), http2=True)
+    async with Client(base_url="http://app", transport=transport, timeout=5) as api:
+        params = {"chunk": chunk} if chunk else None
+        r = await api.post("/stream", content=b"c" * _BIG, params=params)
+        assert r.text == str(_BIG)
+
+
+@pytest.mark.parametrize("path", ["/body", "/stream"])
+async def test_a_large_async_upload_is_read_whole_http2(path: str) -> None:
+    transport = AppTransport(_size_app(), http2=True)
+    async with Client(base_url="http://app", transport=transport, timeout=5) as api:
+        r = await api.post(path, content=_pieces(_BIG))
+        assert r.text == str(_BIG)
+
+
+@pytest.mark.parametrize("chunk", [None, "300000", "600000"])
+async def test_a_read_that_starts_late_still_gets_the_whole_body_http2(
+    chunk: str | None,
+) -> None:
+    transport = AppTransport(_size_app(), http2=True)
+    async with Client(base_url="http://app", transport=transport, timeout=5) as api:
+        params = {"chunk": chunk} if chunk else None
+        r = await api.post("/late", content=b"l" * _BIG, params=params)
+        assert r.text == str(_BIG)
+
+
+async def test_a_large_body_through_testclient_http2() -> None:
+    async with TestClient(_size_app(), http2=True) as client:
+        r = await client.post("/body", content=b"t" * _BIG)
+        assert r.text == str(_BIG)

@@ -3477,6 +3477,7 @@ cdef class RequestExchange:
         cdef object out
         cdef Py_ssize_t chunk_size
         cdef Py_ssize_t limit
+        cdef Py_ssize_t before
         cdef unsigned long generation = self._generation
         if self._discard_body:
             raise StarioRuntime(
@@ -3534,7 +3535,12 @@ cdef class RequestExchange:
             if self._body_complete:
                 return
             # Reading must be on before we wait, or nothing arrives.
+            before = self._total_read
             self._connection.set_body_paused(self, False)
+            if self._total_read != before and self._abort_reason == ABORT_NONE:
+                # Bytes came in during the unpause (see ``read``): take them.
+                # An abort still goes to the wait, which raises it.
+                continue
             await self._wait_for_body_data()
 
     cdef object c_read_now(self, object max_size):
@@ -3591,6 +3597,7 @@ cdef class RequestExchange:
 
     async def read(self, max_size=None):
         cdef Py_ssize_t limit
+        cdef Py_ssize_t before
         cdef object data = self.c_read_now(max_size)
         if data is not None:
             return data
@@ -3606,10 +3613,17 @@ cdef class RequestExchange:
                 and self._total_read > self._read_max_size
             ):
                 raise RequestBodyError(413, "Request body too large")
+            before = self._total_read
             if self._connection is not None:
                 self._connection.set_body_paused(self, False)
             if self._body_complete:
                 break
+            if self._total_read != before:
+                # A transport that answers inside the write (``AppTransport``)
+                # delivers the next DATA during the unpause, before this read
+                # waits; ``c_feed`` may have paused again with nobody waiting
+                # to wake. Loop: unpause again instead of waiting forever.
+                continue
             await self._wait_for_body_data()
 
         return self._finish_read(limit)
