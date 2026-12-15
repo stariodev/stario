@@ -102,8 +102,9 @@ class Writer(Protocol):
 
         ``write()`` never blocks, so a loop writing large chunks to a slow
         client would buffer everything in memory. ``await w.drain()`` after
-        each chunk keeps that bounded. Returns immediately while the
-        connection keeps up, or once it is closed (check ``closing``). To a
+        each chunk keeps that bounded. Returns at once while the connection
+        keeps up (yielding to the loop once per 256 such calls), or once it is
+        closed (check ``closing``). To a
         client that left it yields to the event loop once and returns; it
         never raises, so a loop that never checks cannot hold the loop.
         """

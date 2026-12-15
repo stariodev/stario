@@ -187,3 +187,64 @@ async def test_drain_after_the_handler_finished_is_a_no_op() -> None:
         await reader.readuntil(b"ok")
         writer.close()
     await kept[0].drain()
+
+
+class _DroppingTransport(RecordingTransport):
+    """uvloop's TLS transport once the peer reset the connection.
+
+    Writes go nowhere, nothing pushes back, and ``is_closing()`` stays False
+    until the loop runs the ``connection_lost`` the reset scheduled.
+    """
+
+    __slots__ = ("reset",)
+
+    def __init__(self, protocol: asyncio.Protocol) -> None:
+        super().__init__(protocol)
+        self.reset = False
+
+    def write(self, data) -> None:
+        if not self.reset:
+            super().write(data)
+
+    def peer_reset(self) -> None:
+        loop = asyncio.get_running_loop()
+        self.reset = True
+
+        def lost() -> None:
+            self._closing = True
+            loop.call_soon(self._protocol.connection_lost, ConnectionResetError())
+
+        loop.call_soon(lost)
+
+
+@pytest.mark.asyncio
+async def test_a_write_and_drain_loop_yields_to_a_transport_that_drops_writes() -> None:
+    """A `write(); await drain()` loop must let the loop run now and then,
+    even with no backpressure: else a reset that only the loop can report
+    (uvloop over TLS) never arrives, and the loop is held for good."""
+    loop = asyncio.get_running_loop()
+    app = App()
+    seen: list[tuple[bool, int]] = []
+
+    async def stream(c, w) -> None:
+        w.write_headers(200)
+        after = 0
+        for i in range(100_000):
+            if i == 10:
+                transport.peer_reset()
+            w.write(b"x" * 1024)
+            await w.drain()
+            after += transport.reset
+            if c.disconnected:
+                break
+        seen.append((c.disconnected, after))
+
+    app.add(Route("GET /"), stream)
+    proto = make_protocol(loop, app)
+    transport = _DroppingTransport(proto)
+    proto.connection_made(transport)
+    proto.data_received(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    await app.drain_tasks()
+    [(disconnected, after)] = seen
+    assert disconnected is True
+    assert after < 1000, after

@@ -279,6 +279,9 @@ cdef int OUTPUT_BUFFER_RETAIN_MAX = 64 * 1024
 # head so the response leaves in one write; larger ones go as a second iovec.
 cdef Py_ssize_t RESPOND_COPY_MAX = 16 * 1024
 cdef int DEFAULT_STREAM_CHUNK = 64 * 1024
+# w.drain() yields to the loop at least once per this many calls that had
+# nothing to wait for (see RequestHandle.drain).
+cdef int DRAIN_YIELD_EVERY = 256
 # zlib memLevel for streamed gzip responses; a stream holds far less input
 # history than a one-shot body, so the default 8 wastes ~50 KiB per stream.
 cdef int STREAM_GZIP_MEM_LEVEL = 4
@@ -4047,6 +4050,7 @@ cdef class RequestHandle:
         self._state = None
         self._req = None
         self._final_status = -1
+        self._drain_streak = 0
 
     @property
     def req(self):
@@ -4255,6 +4259,18 @@ cdef class RequestHandle:
         if ex is None:
             return
         waiter = ex._connection.drain_waiter(ex)
+        if waiter is None:
+            # Nothing to wait for, yet a transport may drop writes without
+            # saying so: uvloop's TLS transport, after the client resets,
+            # keeps is_closing() False until its connection_lost runs on the
+            # loop. Yield now and then, so a `write(); await drain()` loop
+            # lets that run instead of holding the loop for good.
+            self._drain_streak += 1
+            if self._drain_streak >= DRAIN_YIELD_EVERY:
+                self._drain_streak = 0
+                await _asyncio_sleep(0)
+            return
+        self._drain_streak = 0
         while waiter is not None:
             if waiter is False:
                 # The client is gone: nothing to wait for and nothing
