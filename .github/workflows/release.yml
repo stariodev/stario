@@ -14,11 +14,53 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    uses: ./.github/workflows/ci.yml
+  # A tag goes on a commit already on main, and CI already ran (or runs) on
+  # that push. Wait for that CI run instead of running the suite again: each
+  # extra run is one more chance for a flaky test to fail the release, and a
+  # tag on a red commit fails here at once. The wheel builds below still run
+  # the suite against each wheel. A dry run (workflow_dispatch) skips this.
+  ci:
+    runs-on: ubuntu-26.04
+    if: github.event_name == 'push'
+    timeout-minutes: 60
+    permissions:
+      actions: read
+    steps:
+      - name: CI passed on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for minute in $(seq 1 55); do
+            run="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 1 \
+              --json databaseId,status,conclusion,url \
+              --jq '.[0] // empty | "\(.databaseId) \(.status) \(.conclusion) \(.url)"')"
+            if [[ -z "$run" ]]; then
+              if (( minute >= 10 )); then
+                echo "No CI run on ${GITHUB_SHA}. Push the commit to main first, then tag it."
+                exit 1
+              fi
+            else
+              read -r id status conclusion url <<< "$run"
+              if [[ "$status" == "completed" ]]; then
+                if [[ "$conclusion" == "success" ]]; then
+                  echo "CI passed on ${GITHUB_SHA}: ${url}"
+                  exit 0
+                fi
+                echo "CI ended with '${conclusion}' on ${GITHUB_SHA}: ${url}"
+                echo "Fix it on main and tag again, or rerun its failed jobs"
+                echo "(gh run rerun ${id} --failed) and then the failed jobs of this run."
+                exit 1
+              fi
+              echo "CI is ${status} on ${GITHUB_SHA}: ${url}"
+            fi
+            sleep 60
+          done
+          echo "CI did not finish in time on ${GITHUB_SHA}."
+          exit 1
 
   version:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     if: github.event_name == 'push'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -45,7 +87,7 @@ jobs:
           fi
 
   sdist:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -64,7 +106,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
           - os: ubuntu-24.04-arm
           - os: macos-15
           - os: windows-latest
@@ -84,9 +126,9 @@ jobs:
           path: wheelhouse/*.whl
 
   pypi:
-    needs: [test, version, sdist, wheels]
+    needs: [ci, version, sdist, wheels]
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     environment:
       name: pypi
       url: https://pypi.org/p/stario
@@ -111,7 +153,7 @@ jobs:
   github:
     needs: pypi
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
