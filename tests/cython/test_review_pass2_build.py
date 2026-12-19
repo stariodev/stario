@@ -29,14 +29,15 @@ from tests.cython.http import RecordingTransport, make_protocol, response_status
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_vendored_llhttp_is_9_4_3_or_newer() -> None:
+def test_vendored_llhttp_is_9_5_0_or_newer() -> None:
     # 9.4.3 rejects an empty Transfer-Encoding (smuggling); 9.4.2 fixes a tab
-    # after `connection: close`. Do not vendor an older release.
+    # after `connection: close`; 9.5.0 keeps `close` after whitespace and needs
+    # CR before LF on an HTTP/0.9 request line. Do not vendor an older release.
     header = (ROOT / "vendor/llhttp/include/llhttp.h").read_text()
     found = re.findall(r"#define LLHTTP_VERSION_(?:MAJOR|MINOR|PATCH) (\d+)", header)
     version = tuple(int(digits) for digits in found)
     assert len(version) == 3
-    assert version >= (9, 4, 3)
+    assert version >= (9, 5, 0)
 
 
 @pytest.mark.parametrize(

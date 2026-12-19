@@ -19,7 +19,7 @@ and pkgconf with vcpkg pinned to one commit, as static libraries on the
 dynamic CRT, and prints the `$env:PKG_CONFIG` and `$env:PKG_CONFIG_PATH`
 assignments `setup.py` reads; the extension build then needs MSVC (Visual
 Studio Build Tools). Windows wheels bundle nghttp2 1.71.0 from that pin;
-Linux and macOS wheels bundle 1.70.0 from `build-native-deps.sh`.
+Linux and macOS wheels bundle 1.71.0 from `build-native-deps.sh`.
 `PKG_CONFIG` names the pkg-config binary on every platform.
 `scripts/build-native-deps.sh` always builds Brotli 1.2.1 (pass `brotli`
 to build only that library). Gzip links system zlib (`-lz`; on Windows,

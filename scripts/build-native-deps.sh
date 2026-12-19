@@ -5,20 +5,20 @@
 # runner's macOS rather than MACOSX_DEPLOYMENT_TARGET.
 #
 # Usage: build-native-deps.sh [PREFIX] [all|nghttp2,brotli,zstd]
-# Brotli is 1.2.1 (CVE-2026-111497). CI builds only brotli so the distro
-# nghttp2 stays the one under test.
+# Brotli is 1.2.1 (CVE-2026-111497), zstd 1.6.0 (CVE-2026-124851). CI builds
+# only brotli so the distro nghttp2 stays the one under test.
 set -euo pipefail
 
 PREFIX="${1:-/usr/local}"
 COMPONENTS="${2:-all}"
-NGHTTP2_VERSION="1.70.0"
+NGHTTP2_VERSION="1.71.0"
 BROTLI_VERSION="1.2.1"
-ZSTD_VERSION="1.5.7"
+ZSTD_VERSION="1.6.0"
 # nghttp2: GitHub release asset digest. zstd: published .sha256 next to the
 # tarball. brotli publishes no hash for tag archives — pinned for v1.2.1.
-NGHTTP2_SHA256="e05cb1388eaca3830aded4ccf20044b6e1ac1a61411dcca11b0437c4285c8bc2"
+NGHTTP2_SHA256="c0f55121d88650e4b9227aec28cebaf664d2417ca60fe70be0f8d38829f52116"
 BROTLI_SHA256="98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f"
-ZSTD_SHA256="eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3"
+ZSTD_SHA256="2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8"
 JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
 
 # The wheels bundle these libraries, and nghttp2 parses every HTTP/2 byte a

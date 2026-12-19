@@ -213,6 +213,36 @@ class TestReadForm:
             "photo:dog.png:image/png:3:b'png'",
         ]
 
+    @pytest.mark.parametrize(
+        ("sent", "kept"),
+        [
+            ("C:\\Users\\me\\dog.png", "dog.png"),
+            ("C:dog.png", "dog.png"),
+            ("c:D:dog.png", "dog.png"),
+            ("../../etc/passwd", "passwd"),
+            ("dir/..", ""),
+            ("..", ""),
+            (".", ""),
+            ("C:..", ""),
+            ("a:b.txt", "b.txt"),
+            ("1:30.txt", "1:30.txt"),
+            ("dog\x00.png", "dog.png"),
+            ("notes v2.txt", "notes v2.txt"),
+        ],
+    )
+    def test_filename_cannot_leave_a_folder(self, sent: str, kept: str):
+        # A Windows drive prefix (`C:name` is relative to drive C), `.`, `..`
+        # and NUL are dropped: `folder / filename` stays inside `folder`.
+        assert forms_read._filename(sent) == kept
+
+    async def test_dot_dot_filename_with_bytes_is_a_nameless_file(self):
+        body = multipart_body((file_part("photo", ".."), b"png"))
+        async with TestClient(form_app()) as client:
+            r = await client.post(
+                "/form", content=body, headers={"content-type": MULTIPART}
+            )
+        assert r.text == "photo::text/plain:3:b'png'"
+
     async def test_empty_file_input_adds_no_file(self):
         body = multipart_body(
             (field("title"), b"t"),
