@@ -145,9 +145,18 @@ def _fields_form(items: list[tuple[str, str]], max_fields: int) -> Form:
     return Form(items)
 
 
+_DRIVE_LETTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+
+
 def _filename(raw: str) -> str:
     # Some clients send a full path (C:\Users\...\photo.jpg): keep the last part.
-    return raw.replace("\\", "/").rsplit("/", 1)[-1]
+    name = raw.replace("\\", "/").rsplit("/", 1)[-1].replace("\x00", "")
+    # `C:photo.jpg` is relative to the current folder of drive C on Windows,
+    # so `folder / name` would leave `folder` (python-multipart
+    # GHSA-v2qr-c7qm-5hwr). `.` and `..` name a folder, not a file.
+    while len(name) >= 2 and name[1] == ":" and name[0] in _DRIVE_LETTERS:
+        name = name[2:]
+    return "" if name in (".", "..") else name
 
 
 async def _read_multipart(

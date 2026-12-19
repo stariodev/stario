@@ -167,6 +167,7 @@ from stario_cython.nghttp2 cimport (
     NGHTTP2_PROTOCOL_ERROR,
     NGHTTP2_CANCEL,
     NGHTTP2_ENHANCE_YOUR_CALM,
+    NGHTTP2_REFUSED_STREAM,
     NGHTTP2_NO_ERROR,
     NGHTTP2_NV_FLAG_NONE,
     NGHTTP2_SETTINGS_ENABLE_PUSH,
@@ -268,6 +269,14 @@ cdef enum:
     # of navigation (handlers that use c.alive() or check c.disconnected end
     # at once and do not stay), and few enough that a flood holds little.
     H2_ABANDONED_MAX = 64
+    # Decoded request-header bytes that the open streams of one connection
+    # may hold together (at least twice ``max_header_bytes``). HPACK lets one
+    # byte name a 4 KiB table entry, so 256 streams at the header limit cost
+    # a client ~10 KiB on the wire and held 16 MiB here, all of it kept while
+    # a zero window stalls the responses ("HTTP/2 Bomb", Apache httpd
+    # CVE-2026-49975). Past it a new stream is refused (REFUSED_STREAM, safe
+    # to retry). 2 MiB is 256 streams of 8 KiB of headers each.
+    H2_HEAD_BUDGET_MIN = 2 * 1024 * 1024
 
 cdef bytes H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 # A handler whose client left (HTTP/2 stream reset, or the connection lost)
@@ -1167,6 +1176,8 @@ cdef class CHttpProtocol(HttpConnection):
     cdef dict h2_abandoned_handlers
     # Body bytes held by streams whose handler has not been dispatched yet.
     cdef Py_ssize_t h2_deferred_bytes
+    # Sum of ``_h2_head_bytes`` over ``h2_streams`` (H2_HEAD_BUDGET_MIN).
+    cdef Py_ssize_t h2_head_live
     cdef double h2_cancel_ts
     # Streams holding their WINDOW_UPDATE (body backpressure).
     cdef int h2_paused_streams
@@ -1242,6 +1253,7 @@ cdef class CHttpProtocol(HttpConnection):
         self.h2_cancel_ts = 0.0
         self.h2_abandoned_handlers = {}
         self.h2_deferred_bytes = 0
+        self.h2_head_live = 0
         self.h2_goaway_sent = False
         self.h2_goaway_pending = False
         self.h2_goaway_deadline = 0.0
@@ -1440,6 +1452,7 @@ cdef class CHttpProtocol(HttpConnection):
             nghttp2_session_del(self.h2)
             self.h2 = NULL
         self.h2_deferred_bytes = 0
+        self.h2_head_live = 0
         if self.h2_abandoned_handlers:
             # Handlers of reset streams outlive their connection by
             # H2_ABANDONED_AFTER_CLOSE, then are cancelled: a client cannot
@@ -1508,7 +1521,8 @@ cdef class CHttpProtocol(HttpConnection):
             stream_id = exchange._h2_stream_id
             if stream_id != 0:
                 nghttp2_session_set_stream_user_data(self.h2, stream_id, NULL)
-                self.h2_streams.pop(stream_id, None)
+                if self.h2_streams.pop(stream_id, None) is not None:
+                    self._h2_head_release(exchange)
         if exchange._handler_task is self.last_task:
             # Do not keep a finished Task alive on an idle keep-alive connection.
             self.last_task = None
@@ -3605,7 +3619,34 @@ cdef class CHttpProtocol(HttpConnection):
         if ex._h2_head_bytes > limit - add:
             return True
         ex._h2_head_bytes += add
+        self.h2_head_live += add
         return False
+
+    cdef bint _h2_head_budget_spent(
+        self,
+        RequestExchange ex,
+        size_t namelen,
+        size_t valuelen,
+    ) noexcept:
+        """True when this field would take the connection past its header budget.
+
+        A stream that is the only one holding header bytes always fits: its
+        own fields stop at ``max_header_bytes``.
+        """
+        cdef Py_ssize_t budget = 2 * <Py_ssize_t>self.max_header_bytes
+        cdef Py_ssize_t add = (
+            <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
+        )
+        if budget < H2_HEAD_BUDGET_MIN:
+            budget = H2_HEAD_BUDGET_MIN
+        if self.h2_head_live == ex._h2_head_bytes:
+            return False
+        return add < 0 or self.h2_head_live > budget - add
+
+    cdef inline void _h2_head_release(self, RequestExchange ex) noexcept:
+        self.h2_head_live -= ex._h2_head_bytes
+        if self.h2_head_live < 0:
+            self.h2_head_live = 0
 
     cdef bint _h2_ignored_header(
         self,
@@ -3622,6 +3663,7 @@ cdef class CHttpProtocol(HttpConnection):
             return False
         if ex._h2_head_bytes <= 2 * limit - add:
             ex._h2_head_bytes += add
+            self.h2_head_live += add
             return False
         self._h2_reject_stream(ex._h2_stream_id, NGHTTP2_ENHANCE_YOUR_CALM)
         return True
@@ -3671,8 +3713,12 @@ cdef class CHttpProtocol(HttpConnection):
             # can name a 4 KiB value in one byte. Past twice the header
             # limit, stop the block instead of reading it out.
             return self._h2_ignored_header(ex, namelen, valuelen)
+        if self._h2_head_budget_spent(ex, namelen, valuelen):
+            self._h2_reject_stream(stream_id, NGHTTP2_REFUSED_STREAM)
+            return True
         if self._h2_header_oversize(ex, namelen, valuelen):
             ex._h2_headers_too_large = True
+            self.h2_head_live += <Py_ssize_t>self.max_header_bytes - ex._h2_head_bytes
             ex._h2_head_bytes = <Py_ssize_t>self.max_header_bytes
             return False
 
@@ -3867,6 +3913,7 @@ cdef class CHttpProtocol(HttpConnection):
         if ex is None:
             self._h2_arm_idle()
             return
+        self._h2_head_release(ex)
 
         self._h2_settle(ex)
         ex._h2_outbound = False

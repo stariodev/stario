@@ -4,6 +4,50 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 5.11.3 - 2026-12-19
+
+A pass over the security advisories of 2026 in the libraries Stario bundles
+and in other HTTP servers.
+
+### Security
+
+- **HTTP/2: the request headers of one connection's open streams share a
+  budget** ("HTTP/2 Bomb", Apache httpd CVE-2026-49975). One HPACK byte can
+  name a 4 KiB table entry, so a client put 256 streams at the 64 KiB
+  header limit on the wire in ~18 KiB, and with a zero window the server
+  held them until `write_timeout`. `benchmarks/server/h2_header_bomb.py`
+  (20 connections of 256 such streams to a path the app does not have)
+  measured 17 MiB of server RSS per connection in 5.11.2 and 0.41 MiB now.
+  Past 2 MiB (or twice `max_header_bytes`, if more) of decoded headers on
+  open streams, a new stream gets `REFUSED_STREAM`, which a client may
+  retry, and it draws from the reset budget. 256 open streams with 7 KiB of
+  headers each still fit. No measurable cost per request
+  (`benchmarks/server/inproc.py h2_`).
+- **Wheels bundle zstd 1.6.0** (CVE-2026-124851: streaming decompression of
+  malformed data could expose uninitialized memory). Stario's HTTP client
+  decodes zstd responses with that API; the server does not decode request
+  bodies. 1.6.0 also fixes out-of-bounds reads and writes that have no CVE.
+- **Windows wheels bundle zlib 1.4** (CVE-2026-85091 in `gzwrite()`, which
+  Stario does not call, and other overruns fixed in 1.4).
+- **Upload filenames cannot name a folder or a drive.** `UploadFile.filename`
+  already dropped the path; it now also drops a Windows drive prefix
+  (`C:photo.jpg` is relative to drive C, so `folder / filename` left
+  `folder`), NUL bytes, and a name of `.` or `..` (python-multipart
+  GHSA-v2qr-c7qm-5hwr). A file part with such a name and bytes is a file
+  with an empty filename. The filename is still the client's: do not use it
+  as a path.
+
+### Changed
+
+- **llhttp 9.4.3 → 9.5.0** (vendored, unmodified; the optional SSE 4.2
+  second parser of 9.5.0 is not built). It accepts tabs around
+  `Transfer-Encoding` values, keeps a `close` after whitespace in
+  `Connection`, and needs CR before LF on an HTTP/0.9 request line.
+- **Linux and macOS wheels bundle nghttp2 1.71.0**, as Windows wheels did.
+- **Release builds use cibuildwheel 4.4.0** (CPython 3.14.11 and refreshed
+  manylinux images; 4.3.2 to 4.3.4 distrust the compromised eMudhra
+  intermediates).
+
 ## 5.11.2 - 2026-12-15
 
 ### Fixed

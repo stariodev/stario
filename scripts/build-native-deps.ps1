@@ -3,7 +3,8 @@
 # build-native-deps.sh.
 #
 # vcpkg is checked out at one commit, so every port version is fixed:
-# nghttp2 1.71.0, Brotli 1.2.1 (CVE-2026-111497), zstd 1.5.7, zlib 1.3.2.
+# nghttp2 1.71.0, Brotli 1.2.1 (CVE-2026-111497), zstd 1.6.0 (CVE-2026-124851),
+# zlib 1.4 (CVE-2026-85091).
 # vcpkg verifies each source archive against the SHA-512 in its portfile.
 # Bump VcpkgCommit to move them, and check the versions setup.py enforces.
 #
@@ -22,7 +23,7 @@ param(
     [string]$Triplet = ""
 )
 $ErrorActionPreference = "Stop"
-$VcpkgCommit = "ec48c11eae9448c8c6e7739d93e06fa2433aa95f"
+$VcpkgCommit = "27c5bb0a5135fc82649f2634cf0488342fd3b058"
 
 if (-not $Triplet) {
     if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
