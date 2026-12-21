@@ -61,9 +61,7 @@ _MIN_NGHTTP2 = (1, 68, 1)
 _PKG_CONFIG = os.environ.get("PKG_CONFIG") or "pkg-config"
 
 
-def _pkg_config(
-    option: str, packages: tuple[str, ...] = _NATIVE_PACKAGES
-) -> list[str]:
+def _pkg_config(option: str, packages: tuple[str, ...] = _NATIVE_PACKAGES) -> list[str]:
     try:
         result = subprocess.run(
             [_PKG_CONFIG, option, *packages],
@@ -180,14 +178,10 @@ class native_build_ext(build_ext):
                 if f.startswith("-I")
             ]
             lib_dirs = [
-                f[2:]
-                for f in _pkg_config("--libs-only-L", group)
-                if f.startswith("-L")
+                f[2:] for f in _pkg_config("--libs-only-L", group) if f.startswith("-L")
             ]
             libs = [
-                f[2:]
-                for f in _pkg_config("--libs-only-l", group)
-                if f.startswith("-l")
+                f[2:] for f in _pkg_config("--libs-only-l", group) if f.startswith("-l")
             ]
             if group is _CODEC_PACKAGES and not WINDOWS and "z" not in libs:
                 libs.append("z")
@@ -246,7 +240,7 @@ class native_build_ext(build_ext):
                 capture_output=True,
                 text=True,
             ).stdout
-        except (OSError, subprocess.CalledProcessError, IndexError, AttributeError):
+        except OSError, subprocess.CalledProcessError, IndexError, AttributeError:
             return False
         return "Free Software Foundation" in banner
 
