@@ -41,6 +41,7 @@ from libc.string cimport memcmp, memcpy, memset
 from stario.exceptions import StarioError
 
 cdef extern from "Python.h":
+    Py_ssize_t PY_SSIZE_T_MAX
     ctypedef unsigned short Py_UCS2
     int PyUnicode_KIND(object o)
     void* PyUnicode_DATA(object o)
@@ -298,8 +299,9 @@ cdef object _AttrSlot = None
 cdef object _RawSlot = None
 cdef object _slot_name = None
 cdef object _validate_attribute_key = None
+cdef object _styles_checked_fn = None
 cdef object _Mapping = None
-cdef bint _bound = False
+cdef int _bound = 0
 
 # Validated attribute names: str -> str, so the hot path is one dict lookup.
 # Bounded by refusing new entries past the cap, never by clearing: a clear
@@ -309,6 +311,8 @@ cdef bint _bound = False
 # cache dicts are immortal too: Cython increfs a module-level object each
 # time it reads one, and every thread reads these on every call.
 cdef dict _VALID_KEYS = <dict>stario_shared_dict()
+_VALID_KEYS[stario_shared_str("data")] = stario_shared_str("data")
+_VALID_KEYS[stario_shared_str("aria")] = stario_shared_str("aria")
 cdef int _VALID_KEYS_MAX = 4096
 # Cache entries live as long as the process (and are immortal on
 # free-threaded builds), so a cap on their number alone does not bound the
@@ -343,11 +347,11 @@ cdef void _bind():
     written last, so a repeated call can only rewrite the same values.
     """
     global _BakeSlot, _AttrSlot, _RawSlot, _slot_name
-    global _validate_attribute_key, _Mapping, _bound
+    global _validate_attribute_key, _styles_checked_fn, _Mapping, _bound
     if _bound:
         return
     from collections.abc import Mapping
-    from stario.markup.escape import validate_attribute_key
+    from stario.markup.escape import _validate_attribute_key as validate_attribute_key
     from stario.markup.slots import AttrSlot, BakeSlot, RawSlot, slot_name
     _BakeSlot = BakeSlot
     _AttrSlot = AttrSlot
@@ -355,7 +359,7 @@ cdef void _bind():
     _slot_name = slot_name
     _validate_attribute_key = validate_attribute_key
     _Mapping = Mapping
-    _bound = True
+    _bound = 1
 
 
 # ---------------------------------------------------------------------------
@@ -571,6 +575,7 @@ cdef inline bint _is_html_space(Py_UCS4 c):
 # are CPython's signature block: they give inspect.signature(SafeString),
 # which a cdef class with only __cinit__ has no other way to show.
 @cython.final
+@cython.no_gc
 @cython.freelist(256)
 cdef class SafeString:
     """SafeString(rendered)
@@ -605,6 +610,7 @@ cdef class SafeString:
 
 
 @cython.final
+@cython.no_gc
 @cython.freelist(256)
 cdef class Attrs:
     """Attrs(rendered)
@@ -783,6 +789,12 @@ cdef object _unfilled_attr_slot_error(object part):
 def _valid_key_cache_size():
     """Entries in the attribute-name cache (tests check it stops at the cap)."""
     return len(_VALID_KEYS)
+
+
+def validate_attribute_key_fast(object raw_key):
+    """Lock-free cached attribute key validation for Python callers."""
+    _bind()
+    return _valid_key(raw_key)
 
 
 cdef inline object _valid_key(object raw_key):
@@ -1904,6 +1916,7 @@ cdef tuple _keep_leading_newline(tuple children, Py_ssize_t first):
     return children
 
 
+@cython.final
 cdef class VoidTag(Tag):
     """VoidTag(name, *, prefix='')
 --
@@ -2269,8 +2282,12 @@ def styles(declarations):
 
 
 cdef object _styles_checked(object declarations):
-    from stario.markup.attributes import _styles_checked as checked
-    return checked(declarations)
+    global _styles_checked_fn
+    if _styles_checked_fn is None:
+        from stario.markup.attributes import _styles_checked as checked
+
+        _styles_checked_fn = checked
+    return _styles_checked_fn(declarations)
 
 
 # ---------------------------------------------------------------------------
@@ -2285,9 +2302,17 @@ cdef struct Buf:
 
 
 cdef int _grow(Buf* b, Py_ssize_t need) except -1:
-    cdef Py_ssize_t cap = b.cap * 2
+    cdef Py_ssize_t target
+    cdef Py_ssize_t cap
     cdef char* p
-    while cap < b.len + need:
+    if need < 0 or need > PY_SSIZE_T_MAX - b.len:
+        raise MemoryError()
+    target = b.len + need
+    cap = b.cap
+    while cap < target:
+        if cap > PY_SSIZE_T_MAX // 2:
+            cap = target
+            break
         cap *= 2
     if b.heap:
         p = <char*>PyMem_Realloc(b.data, cap)
@@ -2543,6 +2568,29 @@ cdef object _render_error(BaseException e, object root_count):
     )
 
 
+cdef bint _has_surrogate(object s) noexcept:
+    cdef int kind = PyUnicode_KIND(s)
+    cdef Py_ssize_t n = PyUnicode_GET_LENGTH(s)
+    cdef Py_ssize_t i
+    cdef const Py_UCS2* p2
+    cdef const Py_UCS4* p4
+    cdef Py_UCS4 ch
+    if kind == PyUnicode_1BYTE_KIND:
+        return False
+    if kind == PyUnicode_2BYTE_KIND:
+        p2 = <const Py_UCS2*>PyUnicode_DATA(s)
+        for i in range(n):
+            if 0xD800 <= p2[i] <= 0xDFFF:
+                return True
+        return False
+    p4 = <const Py_UCS4*>PyUnicode_DATA(s)
+    for i in range(n):
+        ch = p4[i]
+        if 0xD800 <= ch <= 0xDFFF:
+            return True
+    return False
+
+
 cdef object _render(object nodes, object root_count, bint as_bytes):
     cdef char stack[_STACK_BUF]
     cdef Buf b
@@ -2570,6 +2618,10 @@ cdef object _render(object nodes, object root_count, bint as_bytes):
                 return PyUnicode_AsUTF8String(out)
             if PyUnicode_IS_ASCII(out):
                 return out
+            if PyUnicode_KIND(out) == PyUnicode_1BYTE_KIND or not _has_surrogate(out):
+                return out
+            # Lone surrogate: encode so Python raises UnicodeEncodeError -> StarioError.
+            PyUnicode_AsUTF8String(out)
         _render_into(nodes, &b)
         if as_bytes:
             return PyBytes_FromStringAndSize(b.data, b.len)

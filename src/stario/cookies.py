@@ -6,29 +6,31 @@ Write outbound cookies with `set_cookie` / `delete_cookie` on a `Writer`.
 `morsels_from_lines` reads `Set-Cookie` lines into `(name, Morsel)` pairs.
 """
 
+from __future__ import annotations
+
 import base64
 import hashlib
 import hmac
-import http.cookies
 import re
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from email.utils import format_datetime
-from typing import Any, Literal
+from http.cookies import CookieError
+from typing import TYPE_CHECKING, Any, Literal
 
+from stario._cookie_wire import _has_control
 from stario._cookie_wire import cookie_pair as _cookie_pair
 from stario._cookie_wire import morsels_from_lines as morsels_from_lines
 from stario.exceptions import StarioError
-from stario.http.request import Request
-from stario.http.writer import Writer
 from stario.json import dumps_bytes, loads
 from stario_cython.exchange import ParsedCookies
 
-_SAMESITE = frozenset(("lax", "strict", "none"))
+if TYPE_CHECKING:
+    from stario.http.request import Request
+    from stario.http.writer import Writer
 
-_has_control = re.compile(r"[\x00-\x1F\x7F]").search
+_SAMESITE = frozenset(("lax", "strict", "none"))
 
 
 def _cookie_line(
@@ -61,8 +63,8 @@ def _cookie_line(
     if secure:
         parts.append("Secure")
     line = "; ".join(parts)
-    if _has_control(line) or _has_control(text):
-        raise http.cookies.CookieError("Control characters are not allowed in cookies")
+    if _has_control(line):
+        raise CookieError("Control characters are not allowed in cookies")
     return line.strip()
 
 
@@ -170,8 +172,12 @@ def set_cookie(
 
     try:
         if isinstance(expires, datetime):
+            from email.utils import format_datetime
+
             expires_text: str | None = format_datetime(expires, usegmt=True)
         elif isinstance(expires, int):
+            from email.utils import format_datetime
+
             expires_text = format_datetime(
                 datetime.fromtimestamp(expires, tz=UTC), usegmt=True
             )
@@ -189,7 +195,7 @@ def set_cookie(
             secure or (samesite is not None and samesite.lower() == "none"),
         )
         w.headers.add("set-cookie", line)
-    except (http.cookies.CookieError, ValueError) as exc:
+    except (CookieError, ValueError) as exc:
         raise StarioError(
             "Invalid cookie name, value, or attribute",
             context={"name": name},

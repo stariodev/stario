@@ -45,7 +45,6 @@ INJECT = "x onfocus=alert(1) autofocus"
 @pytest.mark.parametrize(
     "build",
     [
-        lambda: data.on("click", "go()", target=INJECT),  # type: ignore[arg-type]
         lambda: data.on("click", "go()", case=INJECT),  # type: ignore[arg-type]
         lambda: data.on_intersect("go()", threshold=INJECT),
         lambda: data.scroll_into_view(behavior=INJECT),  # type: ignore[arg-type]
@@ -161,17 +160,14 @@ def test_long_class_lists_are_not_cached_forever():
 
 
 def test_long_attribute_names_are_not_cached_forever():
-    from stario.markup.escape import _validate_attribute_key_cached
     from stario_cython.markup import _valid_key_cache_size
 
     key = "data-" + "k" * 5000
     mdata({"warm": "v"})  # caches the short prefix name itself
     size = _valid_key_cache_size()
-    hits = _validate_attribute_key_cached.cache_info().currsize
     assert render(h.Div({key: "v"})) == f'<div {key}="v"></div>'
     assert render(h.Div(mdata({"k" * 5000: "v"}))) == f'<div {key}="v"></div>'
     assert _valid_key_cache_size() == size
-    assert _validate_attribute_key_cached.cache_info().currsize == hits
     with pytest.raises(StarioError, match="Invalid attribute name"):
         h.Div({key + " x": "v"})
 

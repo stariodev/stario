@@ -43,6 +43,7 @@ def _telemetry_from_recording(span: RecordingSpan) -> TelemetrySpan:
         attributes=dict(span.attributes or {}),
         events=events,
         links=links,
+        trace_id=span.trace_id,
     )
 
 
@@ -100,11 +101,20 @@ class TestTracer:
             raise RuntimeError("TestTracer must be entered before ending spans.")
         span = cast(RecordingSpan, span)
         finished = _telemetry_from_recording(span)
-        bisect.insort_right(
-            self._finished,
-            finished,
-            key=lambda s: (s.start_ns, s.end_ns),
-        )
+        if not self._finished or (
+            self._finished[-1].start_ns,
+            self._finished[-1].end_ns,
+        ) <= (
+            finished.start_ns,
+            finished.end_ns,
+        ):
+            self._finished.append(finished)
+        else:
+            bisect.insort_right(
+                self._finished,
+                finished,
+                key=lambda s: (s.start_ns, s.end_ns),
+            )
         self._finished_by_id[finished.id] = finished
         self._open.discard(finished.id)
 
@@ -181,7 +191,7 @@ class TestTracer:
     ) -> TelemetryEvent | None:
         """The `index`-th `TelemetryEvent` named `event_name`, or `None`."""
 
-        matches = [e for e in self.get_events(span_id, name=event_name)]
+        matches = self.get_events(span_id, name=event_name)
         if index < 0 or index >= len(matches):
             return None
         return matches[index]

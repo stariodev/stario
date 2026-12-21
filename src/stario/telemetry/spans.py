@@ -5,22 +5,30 @@ from __future__ import annotations
 import os
 import threading
 import time
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
 from .core import Attributes, EventBody, Span, Tracer
 from .formatters import format_exception_for_telemetry, serialize_event_body
+from .noop import NoOpSpan
+
+__all__ = [
+    "NoOpSpan",
+    "ProxySpan",
+    "RecordedEvent",
+    "RecordedLink",
+    "RecordingSpan",
+]
 
 # CPython 3.14 `uuid.uuid7` (RFC 9562 Method 1). stdlib uuid7 is 3.14-only.
 _RFC_4122_VERSION_7_FLAGS = 0x70008000000000000000
 # One `os.urandom` syscall feeds this many bytes of ids (10 per fresh id).
 _RANDOM_POOL_BYTES = 640
-# Spans outside a live-rendering tracer mutate under this no-op context.
-_NO_LOCK: AbstractContextManager[Any] = nullcontext()
-# Events kept per span; later ones are counted, see `RecordingSpan`.
+# Events and links kept per span; later events are counted on `RecordingSpan`.
 _MAX_EVENTS = 1000
+_MAX_LINKS = 1000
 
 
 class _Uuid7State(threading.local):
@@ -87,83 +95,6 @@ def _span_id() -> UUID:
         | (rand & 0xFFFF_FFFF)
         | _RFC_4122_VERSION_7_FLAGS
     )
-
-
-@dataclass(slots=True, eq=False)
-class NoOpSpan:
-    """Discards all span data; returned by every `NoOpTracer.create()`."""
-
-    id: UUID
-    trace_id: UUID
-    parent_id: UUID | None
-
-    @property
-    def tracer(self) -> Tracer:
-        from .noop import NOOP_TRACER
-
-        return NOOP_TRACER
-
-    def start(self) -> None:
-        pass
-
-    def __enter__(self) -> Span:
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        pass
-
-    def event(
-        self,
-        name: str,
-        attributes: Attributes | None = None,
-        /,
-        *,
-        body: EventBody = None,
-    ) -> None:
-        pass
-
-    def exception(
-        self,
-        exc: BaseException,
-        attributes: Attributes | None = None,
-        /,
-        *,
-        body: EventBody = None,
-    ) -> None:
-        pass
-
-    def attr(self, name: str, value: Any) -> None:
-        pass
-
-    def attrs(self, attributes: Attributes) -> None:
-        pass
-
-    def __setitem__(self, name: str, value: Any) -> None:
-        pass
-
-    def step(self, name: str, attributes: Attributes | None = None, /) -> Span:
-        return self
-
-    def new_trace(self, name: str, attributes: Attributes | None = None, /) -> Span:
-        return self
-
-    def link(
-        self,
-        name: str,
-        span_id: UUID,
-        attributes: Attributes | None = None,
-        /,
-    ) -> None:
-        pass
-
-    def fail(self, message: str) -> None:
-        pass
-
-    def rename(self, name: str) -> None:
-        pass
-
-    def end(self) -> None:
-        pass
 
 
 class ProxySpan:
@@ -290,9 +221,9 @@ class RecordingSpan:
     `in_progress`, `finished`, `failed`) mirror the lifecycle described on
     `Span` in `core.py`.
 
-    Every mutation runs under `mutex`: a no-op context by default, or the
-    lock a tracer that renders open spans assigns (`TTYTracer`). A span keeps
-    at most 1000 events; later ones are dropped and counted, and `end()`
+    Mutations run under `mutex` when a live-rendering tracer (`TTYTracer`)
+    assigns one; otherwise `mutex` is `None` for zero lock overhead. A span
+    keeps at most 1000 events; later ones are dropped and counted, and `end()`
     records the count as the attribute `span.dropped_events`.
     """
 
@@ -307,8 +238,8 @@ class RecordingSpan:
     attributes: dict[str, Any] | None = None
     events: list[RecordedEvent] | None = None
     links: list[RecordedLink] | None = field(default=None, repr=False)
-    mutex: AbstractContextManager[Any] = field(
-        default=_NO_LOCK, repr=False, compare=False
+    mutex: AbstractContextManager[Any] | None = field(
+        default=None, repr=False, compare=False
     )
     dropped_events: int = field(default=0, repr=False)
 
@@ -353,7 +284,12 @@ class RecordingSpan:
         return self.error is not None
 
     def start(self) -> None:
-        with self.mutex:
+        mutex = self.mutex
+        if mutex is None:
+            if self.start_ns is None:
+                self.start_ns = time.time_ns()
+            return
+        with mutex:
             if self.start_ns is None:
                 self.start_ns = time.time_ns()
 
@@ -362,10 +298,17 @@ class RecordingSpan:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if exc_val is not None:
-            self.exception(exc_val)
-            self.fail(str(exc_val) or type(exc_val).__name__)
-        self.end()
+        try:
+            if exc_val is not None:
+                with suppress(Exception):
+                    self.exception(exc_val)
+                try:
+                    msg = str(exc_val) or type(exc_val).__name__
+                except Exception:
+                    msg = type(exc_val).__name__
+                self.fail(msg)
+        finally:
+            self.end()
 
     def event(
         self,
@@ -375,7 +318,27 @@ class RecordingSpan:
         *,
         body: EventBody = None,
     ) -> None:
-        with self.mutex:
+        if self.start_ns is None or self.end_ns is not None:
+            return
+        serialized_body = serialize_event_body(body)
+        mutex = self.mutex
+        if mutex is None:
+            events = self.events
+            if events is not None and len(events) >= _MAX_EVENTS:
+                self.dropped_events += 1
+                return
+            event = RecordedEvent(
+                time.time_ns(),
+                name,
+                attributes=dict(attributes) if attributes else None,
+                body=serialized_body,
+            )
+            if events is None:
+                self.events = [event]
+            else:
+                events.append(event)
+            return
+        with mutex:
             if self.start_ns is None or self.end_ns is not None:
                 return
             events = self.events
@@ -386,7 +349,7 @@ class RecordingSpan:
                 time.time_ns(),
                 name,
                 attributes=dict(attributes) if attributes else None,
-                body=serialize_event_body(body),
+                body=serialized_body,
             )
             if events is None:
                 self.events = [event]
@@ -405,13 +368,25 @@ class RecordingSpan:
             return
         attrs = dict(attributes) if attributes else {}
         attrs["exc.type"] = type(exc).__name__
-        attrs["exc.message"] = str(exc)
+        try:
+            attrs["exc.message"] = str(exc)
+        except Exception:
+            attrs["exc.message"] = type(exc).__name__
         if body is None:
             body = format_exception_for_telemetry(exc)
         self.event("exception", attrs, body=body)
 
     def attr(self, name: str, value: Any) -> None:
-        with self.mutex:
+        mutex = self.mutex
+        if mutex is None:
+            if self.end_ns is not None:
+                return
+            if self.attributes is None:
+                self.attributes = {name: value}
+            else:
+                self.attributes[name] = value
+            return
+        with mutex:
             if self.end_ns is not None:
                 return
             if self.attributes is None:
@@ -420,10 +395,19 @@ class RecordingSpan:
                 self.attributes[name] = value
 
     def attrs(self, attributes: Attributes) -> None:
-        with self.mutex:
+        if not attributes:
+            return
+        mutex = self.mutex
+        if mutex is None:
             if self.end_ns is not None:
                 return
-            if not attributes:
+            if self.attributes is None:
+                self.attributes = dict(attributes)
+            else:
+                self.attributes.update(attributes)
+            return
+        with mutex:
+            if self.end_ns is not None:
                 return
             if self.attributes is None:
                 self.attributes = dict(attributes)
@@ -450,33 +434,66 @@ class RecordingSpan:
         attributes: Attributes | None = None,
         /,
     ) -> None:
-        with self.mutex:
+        mutex = self.mutex
+        if mutex is None:
             if self.start_ns is None or self.end_ns is not None:
+                return
+            links = self.links
+            if links is not None and len(links) >= _MAX_LINKS:
                 return
             link = RecordedLink(
                 name,
                 span_id,
                 attributes=dict(attributes) if attributes else None,
             )
-            if self.links is None:
+            if links is None:
                 self.links = [link]
             else:
-                self.links.append(link)
+                links.append(link)
+            return
+        with mutex:
+            if self.start_ns is None or self.end_ns is not None:
+                return
+            links = self.links
+            if links is not None and len(links) >= _MAX_LINKS:
+                return
+            link = RecordedLink(
+                name,
+                span_id,
+                attributes=dict(attributes) if attributes else None,
+            )
+            if links is None:
+                self.links = [link]
+            else:
+                links.append(link)
 
     def fail(self, message: str) -> None:
-        with self.mutex:
+        mutex = self.mutex
+        if mutex is None:
+            if self.start_ns is None or self.end_ns is not None:
+                return
+            self.error = message
+            return
+        with mutex:
             if self.start_ns is None or self.end_ns is not None:
                 return
             self.error = message
 
     def rename(self, name: str) -> None:
-        with self.mutex:
+        mutex = self.mutex
+        if mutex is None:
+            if self.end_ns is not None:
+                return
+            self.name = name
+            return
+        with mutex:
             if self.end_ns is not None:
                 return
             self.name = name
 
     def end(self) -> None:
-        with self.mutex:
+        mutex = self.mutex
+        if mutex is None:
             if self.end_ns is not None:
                 return
             if self.start_ns is None:
@@ -489,4 +506,18 @@ class RecordingSpan:
                     self.attributes = {}
                 self.attributes["span.dropped_events"] = self.dropped_events
             self.end_ns = time.time_ns()
-            self.tracer.on_end(self)
+        else:
+            with mutex:
+                if self.end_ns is not None:
+                    return
+                if self.start_ns is None:
+                    raise RuntimeError(
+                        "Cannot end a span that was never started. "
+                        "Call span.start() or use the span as a context manager."
+                    )
+                if self.dropped_events:
+                    if self.attributes is None:
+                        self.attributes = {}
+                    self.attributes["span.dropped_events"] = self.dropped_events
+                self.end_ns = time.time_ns()
+        self.tracer.on_end(self)

@@ -16,7 +16,7 @@ from collections.abc import Coroutine
 from typing import Any
 
 from stario.exceptions import StarioError
-from stario_cython.exchange import AppState
+from stario_cython.exchange import AppState, CRouter
 
 from .dispatch import Router
 
@@ -78,13 +78,24 @@ class App(Router):
                 ) from exc
         return self._future_for(loop)
 
+    def _on_compiled(self, compiled: CRouter | None) -> None:
+        self._app_state.host_routing = self._host_routing
+        self._app_state.router = compiled
+
     def _future_for(self, loop: asyncio.AbstractEventLoop) -> asyncio.Future[None]:
-        with self._shutdown_lock:
-            fut = self._loop_shutdown.get(loop)
-            if fut is None:
-                fut = loop.create_future()
-                self._loop_shutdown[loop] = fut
-        if self._shutdown_event.is_set():
+        cached: tuple[asyncio.AbstractEventLoop, asyncio.Future[None]] | None = getattr(
+            self._task_local, "shutdown_fut", None
+        )
+        if cached is not None and cached[0] is loop:
+            fut = cached[1]
+        else:
+            with self._shutdown_lock:
+                fut = self._loop_shutdown.get(loop)
+                if fut is None:
+                    fut = loop.create_future()
+                    self._loop_shutdown[loop] = fut
+            self._task_local.shutdown_fut = (loop, fut)
+        if self._shutdown_event.is_set() and not fut.done():
             self._wake(loop, fut)
         return fut
 

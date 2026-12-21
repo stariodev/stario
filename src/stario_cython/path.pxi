@@ -416,6 +416,8 @@ cdef object _host_without_port_n(const char* s, Py_ssize_t n):
 
 cdef bytes _quote_path(object path):
     """Wire form of a decoded path (for ``Request(path=...)`` built by hand)."""
+    from urllib.parse import quote as _url_quote
+
     return _url_quote(path or "/", safe="/!$&'()*+,;=:@~").encode("ascii")
 
 

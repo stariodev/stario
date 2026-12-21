@@ -34,6 +34,8 @@ cdef enum:
     # The largest body a read can accept (the limits are C ints).
     # ``RequestPolicy.max_body_bytes`` is only the default for one read.
     BODY_LIMIT_MAX = 2147483647
+    CLEANUP_OFF = 0
+    CLEANUP_SWEEP = 1
 
 # ``scan_request_path`` result bits (a negative result means 400).
 cdef enum:
@@ -69,6 +71,13 @@ cdef class Headers:
     cdef object c_get(self, object name)
     cdef void c_set(self, object name, object value)
     cdef void c_add(self, object name, object value)
+    cdef void c_add_raw(
+        self,
+        const char* name,
+        Py_ssize_t nlen,
+        const char* value,
+        Py_ssize_t vlen,
+    )
     cdef void c_remove(self, object name)
     cdef void c_clear(self)
     cdef bint c_empty(self)
@@ -149,11 +158,14 @@ cdef class AppState
 cdef class HttpConnection:
     """``cdef`` hooks implemented by ``CHttpProtocol``. Per-request flags live on RequestExchange."""
     cdef public int timeout_cleanup
+    cdef public object loop
+    cdef Py_ssize_t _live_index
     # The app's shared flags (None for an app without one).
     cdef AppState _app_state
     # ``&_app_state._shutting_down``, or a constant 0 without an AppState:
     # an HTTP/1 head reads it with one atomic load, no refcount, no call.
     cdef int* shutdown_flag
+    cdef void _check_timeouts(self, double now)
     cdef void release_exchange(self, RequestExchange exchange)
     cdef void response_completed(self, RequestExchange exchange)
     cdef void close_lingering(self)
@@ -196,6 +208,32 @@ cdef class Ticked:
     cdef void due(self, double next_tick)
     cdef void unwatched(self)
 
+cdef class Connections:
+    cdef list _live
+    cdef list _ticked
+    cdef Py_ssize_t _timed
+    cdef object _tick_handle
+    cdef object _loop
+    cdef double _interval
+    cdef double _next_at
+    cdef public double now
+    cdef long long _date_second
+    cdef object _date_line
+    cdef bint _date_fixed
+    cdef public Py_ssize_t max_connections
+    cdef public Py_ssize_t rejected
+    cdef object _task_loop
+    cdef dict _task_kw_eager
+    cdef dict _task_kw_lazy
+
+    cdef object c_date(self)
+    cdef void _refresh_date(self, long long second)
+    cpdef void sweep(self, double now)
+    cdef void _schedule(self)
+    cdef void _bind_task_kwargs(self, object loop)
+    cdef void _connection_opened(self, HttpConnection proto)
+    cdef void _connection_closed(self, HttpConnection proto)
+
 cdef class AppState:
     cdef public bint host_routing
     # Set by the thread that shuts the app down, read by every worker loop:
@@ -211,12 +249,15 @@ cdef class CEdge:
     cdef Py_ssize_t key_n
     cdef CNode child
 
+ctypedef struct EdgeIndex:
+    int start[256]
+    int count[256]
+
 cdef class CNode:
     cdef list edges
     cdef Py_ssize_t n_edges
     cdef CEdge one_edge
-    cdef int edge_start[256]
-    cdef int edge_count[256]
+    cdef EdgeIndex* edge_index
     cdef object wildcard_name
     cdef CNode wildcard
     cdef object catchall_name

@@ -73,6 +73,11 @@ class Writer(Protocol):
         """
         ...
 
+    @property
+    def server_closed(self) -> bool:
+        """``True`` when the server closed the connection on a protocol error."""
+        ...
+
     def respond(self, body: bytes, content_type: bytes, status: int = 200) -> None:
         """Send a full response in one shot."""
         ...

@@ -6,9 +6,9 @@ is startup, code after is shutdown. The framework advances it with `anext()` so
 server failures never enter the generator.
 """
 
-import inspect
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from types import AsyncGeneratorType, CoroutineType
 from typing import Literal, cast
 
 from stario.exceptions import StarioError
@@ -124,13 +124,13 @@ async def bootstrap_run(
     failures in the scoped body never enter bootstrap teardown via `.athrow()`.
     """
     result = bootstrap(app, span)
-    if inspect.iscoroutine(result):
+    if isinstance(result, CoroutineType):
         result.close()
         raise StarioError(
             "Bootstrap must yield exactly once",
             help_text="Define `async def bootstrap(app, span): ...; yield` (one yield).",
         )
-    if not inspect.isasyncgen(result):
+    if not isinstance(result, AsyncGeneratorType):
         raise StarioError(
             "Bootstrap must be an async generator",
             context={"type": type(result).__name__},

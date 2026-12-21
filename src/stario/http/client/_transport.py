@@ -151,7 +151,47 @@ def _on_its_loop(state: LoopState) -> None:
         raise foreign_loop_error()
 
 
-class H2NetBody(H2Body):
+class _NetBody:
+    """Shared per-loop deadline and finalizer bookkeeping for H1/H2 network bodies."""
+
+    __slots__ = ()
+
+    state: LoopState
+    deadline: Deadline
+    ended: bool
+
+    def check_loop(self) -> None:
+        """Raise `ForeignLoopError` unless the running loop made this response."""
+        _on_its_loop(self.state)
+
+    def _begin_chunk(self) -> None:
+        _on_its_loop(self.state)
+        if self.deadline.fired:
+            raise timeout_error(self.deadline, ended=True)
+        self.deadline.unread_after = 0.0  # someone reads: the caller's to finish
+
+    def _end_deadline(self) -> None:
+        self.ended = True
+        self.deadline.unread_after = 0.0
+        self.state.unwatch(self.deadline)
+
+    def _finalize_leak(
+        self, message: str, expire: Callable[..., Any], handle: Any
+    ) -> None:
+        if self.ended:
+            return
+        self.ended = True
+        warnings.warn(message, ResourceWarning, stacklevel=2)
+        state, deadline = self.state, self.deadline
+        loop = state.loop
+        if asyncio._get_running_loop() is loop:
+            expire(handle, deadline)
+        elif not loop.is_closed():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(expire, handle, deadline)
+
+
+class H2NetBody(_NetBody, H2Body):
     """The response side of one HTTP/2 exchange on the network.
 
     Ending it early resets the stream; the connection stays. A body
@@ -173,40 +213,21 @@ class H2NetBody(H2Body):
     async def next_chunk(
         self, deadline: float | None, idle: float | None
     ) -> bytes | None:
-        _on_its_loop(self.state)
-        if self.deadline.fired:
-            raise timeout_error(self.deadline, ended=True)
-        self.deadline.unread_after = 0.0  # someone reads: the caller's to finish
+        self._begin_chunk()
         return await super().next_chunk(deadline, idle)
 
-    def check_loop(self) -> None:
-        """Raise `ForeignLoopError` unless the running loop made this response."""
-        _on_its_loop(self.state)
-
     def _done(self) -> None:
-        self.ended = True
-        self.deadline.unread_after = 0.0
-        self.state.unwatch(self.deadline)
+        self._end_deadline()
         self.stream.deadline = None
 
     def __del__(self) -> None:
-        if self.ended:
-            return
-        self.ended = True
-        warnings.warn(
+        self._finalize_leak(
             "A response was collected before it was read to the end or closed; "
             "its HTTP/2 stream was reset. Read it (`await response.body()`), use "
             "`async with client.stream(...)`, or call `await response.aclose()`.",
-            ResourceWarning,
-            stacklevel=1,
+            self.state.expire_stream,
+            self.stream,
         )
-        state, stream, deadline = self.state, self.stream, self.deadline
-        loop = state.loop
-        if asyncio._get_running_loop() is loop:
-            state.expire_stream(stream, deadline)
-        elif not loop.is_closed():
-            with suppress(RuntimeError):
-                loop.call_soon_threadsafe(state.expire_stream, stream, deadline)
 
     async def finish(self, deadline: float | None) -> None:
         _on_its_loop(self.state)
@@ -219,7 +240,7 @@ class H2NetBody(H2Body):
         self._end()
 
 
-class H1NetBody(H1Body):
+class H1NetBody(_NetBody, H1Body):
     """The response side of one network exchange; the connection goes back to the pool.
 
     A body collected before it was finished or closed closes its connection
@@ -242,42 +263,21 @@ class H1NetBody(H1Body):
     async def next_chunk(
         self, deadline: float | None, idle: float | None
     ) -> bytes | None:
-        _on_its_loop(self.state)
-        if self.deadline.fired:
-            # The tick ended this response (its deadline passed while nobody
-            # read): say so, not "the connection closed".
-            raise timeout_error(self.deadline, ended=True)
-        self.deadline.unread_after = 0.0  # someone reads: the caller's to finish
+        self._begin_chunk()
         return await super().next_chunk(deadline, idle)
 
-    def check_loop(self) -> None:
-        """Raise `ForeignLoopError` unless the running loop made this response."""
-        _on_its_loop(self.state)
-
     def _done(self) -> None:
-        self.ended = True
-        self.deadline.unread_after = 0.0
-        self.state.unwatch(self.deadline)
+        self._end_deadline()
         self.protocol.deadline = None
 
     def __del__(self) -> None:
-        if self.ended:
-            return
-        self.ended = True
-        warnings.warn(
+        self._finalize_leak(
             "A response was collected before it was read to the end or closed; "
             "its connection was closed. Read it (`await response.body()`), use "
             "`async with client.stream(...)`, or call `await response.aclose()`.",
-            ResourceWarning,
-            stacklevel=1,
+            self.state.expire,
+            self.protocol,
         )
-        state, protocol, deadline = self.state, self.protocol, self.deadline
-        loop = state.loop
-        if asyncio._get_running_loop() is loop:
-            state.expire(protocol, deadline)
-        elif not loop.is_closed():
-            with suppress(RuntimeError):
-                loop.call_soon_threadsafe(state.expire, protocol, deadline)
 
     async def finish(self, deadline: float | None) -> None:
         _on_its_loop(self.state)
@@ -534,7 +534,14 @@ class Transport(metaclass=Shared):
         state.watch(deadline)
         try:
             return await self._exchange(
-                state, key, destination, request, deadline, span
+                state,
+                key,
+                destination,
+                request,
+                deadline,
+                span,
+                target=plain[4] if plain is not None else None,
+                authority=plain[3] if plain is not None else None,
             )
         except BaseException:
             state.unwatch(deadline)
@@ -580,6 +587,9 @@ class Transport(metaclass=Shared):
         request: Request,
         deadline: Deadline,
         span: Any,
+        *,
+        target: bytes | None = None,
+        authority: bytes | None = None,
     ) -> Response:
         replayable = request.content is None or isinstance(request.content, bytes)
         retry_allowed = replayable and (
@@ -601,7 +611,13 @@ class Transport(metaclass=Shared):
             if isinstance(protocol, H2Connection):
                 try:
                     return await self._exchange_h2(
-                        state, protocol, request, deadline, span
+                        state,
+                        protocol,
+                        request,
+                        deadline,
+                        span,
+                        target=target,
+                        authority=authority,
                     )
                 except _StreamFailed as exc:
                     if (
@@ -626,6 +642,8 @@ class Transport(metaclass=Shared):
                         proxy_authorization=proxy_authorization,
                         absolute=destination.absolute_form,
                         pieces=True,
+                        target=target,
+                        authority=authority,
                     )
                 except RuntimeError as exc:  # closed under us: nothing was sent
                     unwritten = True
@@ -690,12 +708,17 @@ class Transport(metaclass=Shared):
         request: Request,
         deadline: Deadline,
         span: Any,
+        *,
+        target: bytes | None = None,
+        authority: bytes | None = None,
     ) -> Response:
         stream: H2Stream | None = None
         body: H2NetBody | None = None
         try:
             try:
-                stream, upload = start_h2_request(conn, request)
+                stream, upload = start_h2_request(
+                    conn, request, target=target, authority=authority
+                )
             except RuntimeError as exc:  # closed under us: nothing was sent
                 raise _StreamFailed(str(exc), unprocessed=True) from None
             stream.deadline = deadline

@@ -29,35 +29,8 @@ Register endpoints on `App` with `app.add(Route("GET /"), home)`. Scope middlewa
 with `app.use("/api", mw)` on a path prefix.
 """
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from stario.exceptions import RedirectException
-    from stario.filesystem import Assets, Files
-    from stario.http.app import App
-    from stario.http.client import Client, Transport
-    from stario.http.config import ServerConfig
-    from stario.http.context import Context, Handler, Match, Middleware
-    from stario.http.route import Route
-    from stario.http.server import serve
-    from stario.http.writer import Writer
-    from stario.json import JsonValue
-    from stario.markup import HtmlElement, SafeString, baked, classes, render
-    from stario.markup import html as h
-    from stario.relay import Relay
-    from stario.telemetry import Span
-
-    from . import (  # noqa: F401  (submodules, as attributes)
-        _env,
-        exceptions,
-        filesystem,
-        http,
-        json,
-        markup,
-        relay,
-        telemetry,
-    )
-
+# Type-checker declarations live in `__init__.pyi` so `import stario` does not
+# import `typing` (~0.46 MB traced on Python 3.14).
 
 # -- the version --------------------------------------------------------------
 # Read from the installed metadata when stario is imported, as before, but
@@ -162,19 +135,17 @@ for _sub in (
 del _sub
 
 
-if not TYPE_CHECKING:  # type checkers read the names above, not this
+def __getattr__(name: str):
+    try:
+        module, attribute = _LAZY[name]
+    except KeyError:
+        raise AttributeError(f"module 'stario' has no attribute {name!r}") from None
+    # Imported here, at the first name, not when stario loads.
+    from stario._lazy import load
 
-    def __getattr__(name: str):
-        try:
-            module, attribute = _LAZY[name]
-        except KeyError:
-            raise AttributeError(f"module 'stario' has no attribute {name!r}") from None
-        # Imported here, at the first name, not when stario loads.
-        from stario._lazy import load
-
-        value = load("stario", name, module, attribute)
-        globals()[name] = value
-        return value
+    value = load("stario", name, module, attribute)
+    globals()[name] = value
+    return value
 
 
 def __dir__() -> list[str]:

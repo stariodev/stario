@@ -24,6 +24,7 @@ from stario_cython.client import (
     DEFAULT_MAX_EVENT_BYTES,
     EventReader,
     EventTooLarge,
+    split_plain,
 )
 from stario_cython.codecs import BrotliDecoder, ZstdDecoder
 from stario_cython.exchange import freeze, freeze_code
@@ -111,6 +112,11 @@ class Request:
 
     @property
     def path(self) -> str:
+        plain = split_plain(self.url)
+        if plain is not None:
+            raw = plain[4]
+            q = raw.find(b"?")
+            return (raw[:q] if q >= 0 else raw).decode("ascii") or "/"
         return urlsplit(self.url).path or "/"
 
     @property
@@ -155,6 +161,9 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 def origin_of(url: str) -> tuple[str, str, int | None]:
     """The origin of a URL: scheme, host (lowercase) and port."""
+    plain = split_plain(url)
+    if plain is not None:
+        return (plain[0], plain[1], plain[2])
     parts = urlsplit(url)
     return (
         parts.scheme,
@@ -477,9 +486,9 @@ class Response:
         # Read but not yet handed out: a reader that stops and starts again
         # loses nothing (input the decoder holds, a partial event or line).
         self._events: EventReader | None = None
-        self._lines: list[str] = []  # the pieces of the line not yet ended
+        self._lines: list[str] | None = None  # the pieces of the line not yet ended
         self._line_length = 0  # their characters
-        self._line_queue: deque[str] = deque()  # whole lines not yet handed out
+        self._line_queue: deque[str] | None = None  # whole lines not yet handed out
         self._lines_decoder: codecs.IncrementalDecoder | None = None
 
     # -- the body -------------------------------------------------------------
@@ -602,6 +611,10 @@ class Response:
                 yield line.removesuffix("\r")
             return
         queue = self._line_queue
+        if queue is None:
+            queue = self._line_queue = deque()
+        if self._lines is None:
+            self._lines = []
         while True:
             self._check_loop()  # before the buffered lines are touched
             if self._lines_decoder is None:

@@ -4,6 +4,66 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased (6.0)
+
+Stario 6.0 removes all deprecated 5.x compatibility shims, hardens Cython and
+Python runtime invariants, cuts import memory and native binary linking, and
+speeds up server, SSE, and HTTP client hot paths.
+
+### Breaking changes
+
+- **Removed `SqliteTracer`** (`stario.telemetry.sqlite`, `STARIO_TRACER=sqlite`).
+  Use `JsonTracer` (`STARIO_TRACER=json`, `STARIO_TRACERS_JSON=<path>`).
+- **Removed legacy `stario.json` codec API**: `JsonCodec`, `StdlibJsonCodec`,
+  `JsonDefault`, single-argument `set_codec(codec)`, and the `default=` keyword
+  on `dumps`/`dumps_bytes`. Use `set_codec(encode, decode)`.
+- **Removed deprecated Datastar 5.8 shims**: `data.signal()`, `expression=`,
+  `target=`, positional `queries=` on `at.*`, `retry_interval_ms` /
+  `retry_max_wait_ms`, numeric/tuple durations, `stario.debug`, and
+  `stario.datastar._legacy`. `payload=` dicts always encode values as data
+  literals; passing `include=`/`exclude=` with `payload=` raises `StarioError`.
+- **Plain `str` HTML is rejected**: `w.html(str)` and `SSE.patch_elements(str)`
+  raise `StarioError` instead of warning. Pass an element, `SafeString`, or
+  `bytes`.
+- **Removed 5.9 `stario.testing` shim modules** (`cookies`, `encode`, `request`,
+  `types`, `wire`, `_events59`) and `stario_cython.xxh64` (use
+  `stario_cython.codecs.xxh64`). `TestClient` uses WHATWG `iter_events()`,
+  RFC 6265 `Set-Cookie` parsing, and the same framing header rules as `Client`
+  (raising `ValueError` on conflicting `content-length` / `transfer-encoding`).
+
+### Security
+
+- **Datastar attribute & modifier validation**: `signal_attr_key()` now runs
+  `validate_attribute_key()` and rejects `"__"`; Datastar modifier helpers
+  reject `"__"` in modifier values.
+- **Native buffer overflow checks**: added overflow guards in Cython
+  `Headers._add_ba` and `markup.Buf._grow`.
+- **Safe JSON & TTY formatting**: `dumps_json` handles cyclic structures and
+  non-string dict keys without crashing; `TTYRenderer` escapes `\u2028`/`\u2029`
+  line separators and accounts for zero-width `Cf`/`Mn`/`Me` code points.
+- **Form cancellation safety**: `forms.in_thread()` loops until the worker
+  thread completes even under repeated cancellation so spool files are never
+  closed while a write is in flight.
+
+### Performance & footprint
+
+- **Per-extension native linking & single codec compilation**: `exchange.so`
+  and `markup.so` link zero external native libraries; `protocol.so` and
+  `client.so` link only `libnghttp2`; `codecs.so` owns `compression_buf.c` and
+  exposes a C API capsule (`_C_API`).
+- **Thread-exit cleanup for TLS pools**: native codec TLS pools and scratch
+  buffers (`StarioCodecTLS`) and per-thread `RequestExchange` pools now release
+  memory on thread exit; decoder scratch buffers trim after oversized spikes.
+- **Faster, leaner imports**: `import stario` drops from +0.75 MB RSS /
+  +0.47 MB traced (5.0 ms) to +0.03 MB RSS / +0.01 MB traced (1.2 ms); server
+  startup drops from +3.13 MB to +2.68 MB traced; `Client` no longer loads
+  `stario_cython.protocol`.
+- **Hot-path speedups**: SSE `patch_elements`/`patch_signals` 22–40% faster;
+  traced JSON 22% faster; HTML page responses 9–18% faster; HTTP/1.1 & HTTP/2
+  client exchanges 5–27% faster; `Headers.copy()`/`merge()` in C; lock-free
+  `Relay.publish()` bucket snapshots and direct waiter handoff; `@baked`
+  recursion depth guard; no `exec()` in `Route.href()`.
+
 ## 5.11.3 - 2026-12-19
 
 A pass over the security advisories of 2026 in the libraries Stario bundles

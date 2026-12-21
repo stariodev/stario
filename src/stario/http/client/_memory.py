@@ -33,7 +33,8 @@ from stario.http.compression import CompressionConfig
 from stario.http.config import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, RequestPolicy
 from stario.telemetry.noop import NoOpTracer
 from stario_cython.client import ClientProtocol, H2Connection
-from stario_cython.protocol import Connections, HttpProtocol
+from stario_cython.exchange import Connections
+from stario_cython.protocol import HttpProtocol
 
 
 class _Pipe:

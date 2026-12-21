@@ -34,7 +34,6 @@ from stario.http.client._encode import (
 )
 from stario.http.client._errors import ClientError, ProtocolError
 from stario.http.client._models import Request, Response, origin_of
-from stario.http.client._transport import ClientMiddleware, Send, Transport, _keep
 from stario.http.client._url import (
     absolute_url,
     build_url,
@@ -44,6 +43,7 @@ from stario.http.client._url import (
 )
 from stario.http.headers import Headers
 from stario.http.sharing import bootstrap_loops
+from stario_cython.client import split_plain
 from stario_cython.exchange import (
     FREE_THREADED,
     Shared,
@@ -52,6 +52,14 @@ from stario_cython.exchange import (
     freeze_owned,
     new_shared,
 )
+
+if TYPE_CHECKING:
+    from stario.http.client._transport import ClientMiddleware, Send
+
+
+def _keep[T](value: T) -> T:
+    return value
+
 
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_REDIRECTS = 10
@@ -208,9 +216,12 @@ class Client(metaclass=Shared):
         self.max_response_bytes = keep(max_response_bytes)
         self.middleware: tuple[ClientMiddleware, ...] = keep(tuple(middleware))
         self._owns_transport = transport is None
-        self.transport: Send = (
-            transport if transport is not None else Transport(shared=self._shared)
-        )
+        if transport is not None:
+            self.transport: Send = transport
+        else:
+            from stario.http.client._transport import Transport
+
+            self.transport = Transport(shared=self._shared)
         # The in-memory pair never leaves the process: a secure channel. Its
         # module is not imported here (it loads the server), and a transport
         # cannot be an `AppTransport` while that module was never loaded.
@@ -281,14 +292,16 @@ class Client(metaclass=Shared):
     async def aclose(self) -> None:
         """Refuse new requests; close the transport if this client made it."""
         self._closed = True
-        if self._owns_transport and isinstance(self.transport, Transport):
-            await self.transport.aclose()
+        if self._owns_transport:
+            aclose = getattr(self.transport, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
     def __repr__(self) -> str:
         where = self.base_url or "(no base_url)"
-        transport = self.transport
-        if isinstance(transport, Transport):
-            loops, n_open, n_idle = transport.stats()
+        stats = getattr(self.transport, "stats", None)
+        if stats is not None:
+            loops, n_open, n_idle = stats()
             return f"<Client {where} loops={loops} connections={n_open} idle={n_idle}>"
         return f"<Client {where}>"
 
@@ -379,12 +392,20 @@ class Client(metaclass=Shared):
             if caller_cookie:
                 request.headers.set("cookie", caller_cookie)
             return await self.send(request)
-        parts = urlsplit(request.url)
-        host = parts.hostname or ""
+        plain = split_plain(request.url)
+        if plain is not None:
+            host = plain[1]
+            raw_target = plain[4]
+            q = raw_target.find(b"?")
+            path = (raw_target[:q] if q >= 0 else raw_target).decode("ascii") or "/"
+        else:
+            parts = urlsplit(request.url)
+            host = parts.hostname or ""
+            path = parts.path or "/"
         secure = self._secure(request.url)
         merged: dict[str, str] = {}
         if self.cookies is not None:
-            merged.update(self.cookies.cookies_for(host, parts.path or "/", secure))
+            merged.update(self.cookies.cookies_for(host, path, secure))
         merged.update(cookies)
         value = serialize_cookie_header(merged) if merged else ""
         if caller_cookie and (self._keep_caller_cookie or not value):
@@ -394,7 +415,7 @@ class Client(metaclass=Shared):
         response = await self.send(request)
         if self.cookies is not None:
             self.cookies.store(
-                host, parts.path or "/", secure, response.headers.getlist("set-cookie")
+                host, path, secure, response.headers.getlist("set-cookie")
             )
         return response
 
@@ -414,7 +435,7 @@ class Client(metaclass=Shared):
         return origin_of(url) != origin_of(target)
 
     def _next_request(
-        self, request: Request, response: Response, call_headers: Headers
+        self, request: Request, response: Response, call_headers: Headers | None
     ) -> Request | None:
         """The request a redirect asks for, or None when the rules say stop.
 
@@ -449,8 +470,8 @@ class Client(metaclass=Shared):
                 content = None
         if content is not None and not isinstance(content, bytes):
             return None  # a streamed body cannot be sent again
-        headers = Headers()
         if self._leaves_origin(request.url, target):
+            headers = Headers()
             first = request.first_url or request.url
             if origin_of(target) == origin_of(first):
                 # Back at the origin the call started at: the client's
@@ -458,15 +479,15 @@ class Client(metaclass=Shared):
                 # first request (and as `bearer` adds its token again).
                 for name, value in self._headers:
                     headers.unsafe_add(name, value)
-                for name, _ in call_headers.unsafe_items():
-                    # The call's value replaces a default.
-                    headers.remove(name.decode("latin-1"))
-                for name, value in call_headers.unsafe_items():
-                    headers.unsafe_add(name, value)
+                if call_headers is not None:
+                    for name, _ in call_headers.unsafe_items():
+                        # The call's value replaces a default.
+                        headers.remove(name.decode("latin-1"))
+                    headers.merge(call_headers)
                 headers.remove("cookie")  # the call's cookies stayed behind
             else:
-                for name, value in call_headers.unsafe_items():
-                    headers.unsafe_add(name, value)
+                if call_headers is not None:
+                    headers.merge(call_headers)
                 for name in _CREDENTIAL_HEADERS:
                     headers.remove(name)
             content_type = request.headers.get("content-type")
@@ -474,8 +495,7 @@ class Client(metaclass=Shared):
                 headers.setdefault("content-type", content_type)
             headers.setdefault("user-agent", USER_AGENT)
         else:
-            for name, value in request.headers.unsafe_items():
-                headers.unsafe_add(name, value)
+            headers = request.headers.copy()
             headers.remove("cookie")  # set again for the new URL
         if content is None:
             headers.remove("content-type")
@@ -499,7 +519,7 @@ class Client(metaclass=Shared):
         request: Request,
         follow: RedirectRule,
         cookies: CookieMap | None,
-        call_headers: Headers,
+        call_headers: Headers | None,
         *,
         whole: bool,
     ) -> Response:
@@ -510,7 +530,7 @@ class Client(metaclass=Shared):
         # Cookies given for this call: sent with every hop on the same host,
         # updated by the responses' Set-Cookie, never stored.
         call_cookies = dict(cookies) if cookies else {}
-        caller_cookie = call_headers.get("cookie")
+        caller_cookie = call_headers.get("cookie") if call_headers is not None else None
         history: list[Response] = []
         response: Response | None = None
         try:
@@ -939,8 +959,10 @@ class _StreamBlock:
         return await self._block.__aexit__(exc_type, exc, tb)
 
 
-def _headers_of(headers: HeaderMap | None) -> Headers:
-    """The headers the caller passed on one call, as `Headers`."""
+def _headers_of(headers: HeaderMap | None) -> Headers | None:
+    """The headers the caller passed on one call, as `Headers` (or None)."""
+    if headers is None:
+        return None
     out = Headers()
     _merge_headers(out, headers)
     return out

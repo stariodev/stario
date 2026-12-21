@@ -15,24 +15,18 @@ def _raw(name: str) -> str | None:
 
 
 def env_str(name: str, default: str) -> str:
-    return _raw(name) or default
+    raw = env_optional_str(name)
+    return default if raw is None else raw
 
 
 def env_optional_str(name: str, default: str | None = None) -> str | None:
     raw = _raw(name)
-    if raw is None:
-        return default
-    return raw
+    return default if raw is None else raw
 
 
 def env_int(name: str, default: int) -> int:
-    raw = _raw(name)
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be an integer (got {raw!r}).") from exc
+    value = env_optional_int(name)
+    return default if value is None else value
 
 
 def env_optional_int(name: str, default: int | None = None) -> int | None:
@@ -86,8 +80,7 @@ def env_octal_mode(name: str, default: int) -> int:
 
 def env_path(name: str, default: str) -> "Path":
     """Unset → default; set but empty/whitespace → error (unlike other helpers)."""
-    # Imported here: pathlib costs every process 0.4 MB, and only the
-    # SQLite tracer reads a path from the environment.
+    # Imported here: pathlib costs every process ~0.3 MB.
     from pathlib import Path
 
     if name not in os.environ:

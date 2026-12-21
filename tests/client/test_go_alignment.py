@@ -525,13 +525,10 @@ async def test_check_request_and_the_testclient_follow_the_same_rule() -> None:
 
     app = upload_app({})
     async with TestClient(app) as client:
-        # A bytes body: the client writes the length (5.9 overwrote a test's
-        # own); the test's header goes, with a warning.
-        with pytest.warns(DeprecationWarning, match="content-length"):
-            response = await client.put(
-                "/up", content=b"abcde", headers={"content-length": "5"}
-            )
-        assert response.text == "5"
+        # In 6.0 TestClient follows the same framing rule as Client: setting
+        # content-length on a bytes body raises ValueError.
+        with pytest.raises(ValueError, match="content-length"):
+            await client.put("/up", content=b"abcde", headers={"content-length": "5"})
         assert (
             await client.put(
                 "/up", content=pieces(b"abc", b"de"), headers={"content-length": "5"}

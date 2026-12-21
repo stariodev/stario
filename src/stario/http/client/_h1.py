@@ -96,6 +96,8 @@ def start_request(
     proxy_authorization: bytes | None = None,
     absolute: bool = False,
     pieces: bool = False,
+    target: bytes | None = None,
+    authority: bytes | None = None,
 ) -> AsyncIterable[bytes] | None:
     """Write the head and a bytes body; return an async body still to send.
 
@@ -107,7 +109,8 @@ def start_request(
     returned to be sent by `send_chunks` in pieces, with its length in the
     head.
     """
-    target, authority = wire_target(request.url)
+    if target is None or authority is None:
+        target, authority = wire_target(request.url)
     if absolute:
         # The fragment is the caller's (RFC 9110 4.2.4): never on the wire.
         target = request.url.partition("#")[0].encode("ascii")
@@ -128,21 +131,16 @@ def start_request(
         raise TypeError("Request.headers must be a stario Headers object.")
     if host is not None:
         authority = host.strip().encode("latin-1")
-        headers = Headers()
-        for name, value in request.headers.unsafe_items():
-            if name != b"host":
-                headers.unsafe_add(name, value)
+        headers = headers.copy()
+        headers.remove("host")
     if proxy_authorization is not None:
-        headers = Headers()
-        for name, value in request.headers.unsafe_items():
-            if name != b"proxy-authorization":
-                headers.unsafe_add(name, value)
+        if headers is request.headers:
+            headers = headers.copy()
+        headers.remove("proxy-authorization")
         headers.unsafe_add(b"proxy-authorization", proxy_authorization)
     if sized is not None:
         if headers is request.headers:
-            headers = Headers()
-            for name, value in request.headers.unsafe_items():
-                headers.unsafe_add(name, value)
+            headers = headers.copy()
         headers.unsafe_add(b"content-length", b"%d" % len(sized))
         stream = Declared(_whole(sized), len(sized))
         length = len(sized)

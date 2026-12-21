@@ -5,9 +5,14 @@ read the query string; other methods read the body by its `Content-Type`
 (`application/x-www-form-urlencoded` or `multipart/form-data`).
 """
 
+from __future__ import annotations
+
 import re
 from functools import lru_cache, partial
-from tempfile import SpooledTemporaryFile
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tempfile import SpooledTemporaryFile
 
 from stario.exceptions import RequestBodyError
 from stario.http.request import Request
@@ -177,6 +182,7 @@ async def _read_multipart(
     file_parts = 0
     empty_parts = 0
     part: PartStart | None = None
+    part_filename = ""
     text = bytearray()
     spool: SpooledTemporaryFile[bytes] | None = None
     pending = bytearray()  # bytes past spool_size not yet written to disk
@@ -190,6 +196,8 @@ async def _read_multipart(
         file_parts += 1
         if file_parts > max_files:
             raise RequestBodyError(413, "Too many files")
+        from tempfile import SpooledTemporaryFile
+
         # Owned by the UploadFile (or closed by _discard), not a block.
         return SpooledTemporaryFile(max_size=spool_size, mode="w+b")
 
@@ -200,18 +208,21 @@ async def _read_multipart(
                     part = event
                     size = 0
                     if event.filename is None:
+                        part_filename = ""
                         if len(fields) >= max_fields:
                             raise RequestBodyError(413, "Too many form fields")
                         text.clear()
-                    elif not _filename(event.filename):
-                        # A file input left empty (`filename=""`): no spool
-                        # unless bytes arrive, and bounded like a field, so
-                        # a form with many optional file inputs still posts.
-                        empty_parts += 1
-                        if len(fields) + empty_parts > max_fields:
-                            raise RequestBodyError(413, "Too many form fields")
                     else:
-                        spool = open_spool()
+                        part_filename = _filename(event.filename)
+                        if not part_filename:
+                            # A file input left empty (`filename=""`): no spool
+                            # unless bytes arrive, and bounded like a field, so
+                            # a form with many optional file inputs still posts.
+                            empty_parts += 1
+                            if len(fields) + empty_parts > max_fields:
+                                raise RequestBodyError(413, "Too many form fields")
+                        else:
+                            spool = open_spool()
                 elif isinstance(event, PartEnd):
                     assert part is not None
                     if part.filename is None:
@@ -222,7 +233,7 @@ async def _read_multipart(
                             pending.clear()
                         spool.seek(0)
                         upload = UploadFile(
-                            _filename(part.filename), part.content_type, spool, size
+                            part_filename, part.content_type, spool, size
                         )
                         files.append((part.name, upload))
                         spool = None

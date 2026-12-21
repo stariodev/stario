@@ -13,9 +13,6 @@ Public surface: `TestClient`, `TestResponse`, `TestStreamResponse`,
 `check_pages` / `check_page` (every HTML page checked for 5xx, broken links
 and duplicate ids).
 Tests need an async runner (for example pytest-asyncio).
-
-The 5.9 modules `cookies`, `encode`, `request`, `types` and `wire` still
-import, warn, and are removed in 6.0.
 """
 
 from typing import TYPE_CHECKING
@@ -32,17 +29,12 @@ if TYPE_CHECKING:
 
     from . import (  # noqa: F401  (submodules, as attributes)
         client,
-        cookies,
-        encode,
         load,
         models,
         pages,
-        request,
         response,
         tracer,
-        types,
         vtime,
-        wire,
     )
 
 # Every name loads on first use, and the package imports none of its
@@ -62,22 +54,14 @@ install(
         "TestTracer": "stario.testing.tracer",
         "VirtualTimeLoop": "stario.testing.vtime",
     },
-    # The submodules that read as attributes, as they did in 5.9 (its init
-    # imported them all through `client`). `cookies`, `encode`, `request`,
-    # `types` and `wire` warn when they load: they are deprecated.
     (
         "client",
-        "cookies",
-        "encode",
         "load",
         "models",
         "pages",
-        "request",
         "response",
         "tracer",
-        "types",
         "vtime",
-        "wire",
     ),
 )
 

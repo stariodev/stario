@@ -5,13 +5,13 @@ same object back when nothing needs escaping. The names stay public here.
 """
 
 import re
-from functools import lru_cache
 
 from stario.exceptions import StarioError
 from stario_cython.markup import (
     escape_attribute_value,
     escape_sq_attribute_value,
     escape_text,
+    validate_attribute_key_fast,
 )
 
 __all__ = [
@@ -32,18 +32,11 @@ _INVALID_KEY_CHARS = re.compile(r"[\x00-\x1f\x7f\s\"'<>/=&`\\]")
 def validate_attribute_key(k: str) -> str:
     """Validate an attribute `name` for the wire format (dynamic keys, `data-*` suffixes, …).
 
-    Returns the name unchanged or raises. Short names are cached, so tag
-    rendering and helper functions share one memoization path for each
-    distinct key; a long one (user data, say) is checked without being kept.
+    Returns the name unchanged or raises. Short names hit Cython's lock-free
+    immortal cache so tag rendering and helper functions share one path without
+    lock contention on free-threaded builds.
     """
-    if type(k) is str and len(k) <= _CACHED_KEY_MAX_LEN:
-        return _validate_attribute_key_cached(k)
-    return _validate_attribute_key(k)
-
-
-# The cache holds its keys until they are evicted: 256 one-megabyte names
-# would pin 256 MB. Names longer than this are not cached.
-_CACHED_KEY_MAX_LEN = 256
+    return validate_attribute_key_fast(k)
 
 
 def _validate_attribute_key(k: str) -> str:
@@ -78,6 +71,3 @@ def _validate_attribute_key(k: str) -> str:
         ),
         example='h.Div({"data-user-id": "123"})',
     )
-
-
-_validate_attribute_key_cached = lru_cache(maxsize=256)(_validate_attribute_key)

@@ -1,10 +1,10 @@
 """Tracer backend from `STARIO_TRACER` (and `STARIO_TRACERS_*` settings)."""
 
-import importlib
+from __future__ import annotations
+
+import os
 import sys
-import warnings
 from collections.abc import Callable
-from pathlib import Path
 from typing import cast
 
 from stario._env import env_bool, env_optional_str, env_str
@@ -22,6 +22,8 @@ def _load_symbol(spec: str, *, label: str) -> object:
     Inserts the current working directory at the front of `sys.path` when it
     is not already present (console-script entry points often omit it).
     """
+    import importlib
+
     module_name, separator, attr_path = spec.partition(":")
     if not separator or not module_name or not attr_path:
         raise StarioError(
@@ -33,11 +35,10 @@ def _load_symbol(spec: str, *, label: str) -> object:
             f"Invalid {label} '{spec}'. Dotted attribute paths cannot contain empty segments."
         )
 
-    cwd = Path.cwd().resolve()
-    if not any(
-        entry == str(cwd) or (entry == "" and Path.cwd() == cwd) for entry in sys.path
-    ):
-        sys.path.insert(0, str(cwd))
+    raw_cwd = os.getcwd()
+    cwd = os.path.realpath(raw_cwd)
+    if not any(entry == cwd or (entry == "" and raw_cwd == cwd) for entry in sys.path):
+        sys.path.insert(0, cwd)
 
     try:
         current: object = importlib.import_module(module_name)
@@ -63,7 +64,7 @@ def tracer_from_env() -> Tracer:
     """Read `STARIO_TRACER` and optional `STARIO_TRACERS_*` settings.
 
     Built-in values: `auto` (TTY when stdout is a TTY, else JSON), `tty`,
-    `json`, `noop`, `sqlite`, a module that exports `make_tracer()`, or
+    `json`, `noop`, a module that exports `make_tracer()`, or
     `module:callable` for a custom factory that returns a `Tracer`. Custom
     factories must implement `create()` and return spans whose finished
     records work with the bundled `on_end()` export path.
@@ -85,17 +86,6 @@ def tracer_from_env() -> Tracer:
             return json_tracer_from_env()
         if builtin == "noop":
             return NoOpTracer()
-        if builtin == "sqlite":
-            from .sqlite import sqlite_tracer_from_env
-
-            sys.stderr.write(
-                "[stario] STARIO_TRACER=sqlite is deprecated: set "
-                "STARIO_TRACER=json and STARIO_TRACERS_JSON=<path>. "
-                "Removed in 6.0.\n"
-            )
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", DeprecationWarning)
-                return sqlite_tracer_from_env()
     except ValueError as exc:
         raise StarioError(str(exc)) from exc
     return _custom_tracer_from_spec(effective)

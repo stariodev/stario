@@ -20,12 +20,12 @@ from stario.datastar.attributes import DatastarAttributes
 from stario.datastar.format import (
     check_signal_name,
     debounce_to_string,
+    duration,
     expand_signal_paths,
     signal_attr_key,
     signal_object,
     string_literal,
     throttle_to_string,
-    time_to_string,
 )
 from stario.exceptions import StarioError, StarioRuntime
 from stario.markup import html as h
@@ -33,12 +33,6 @@ from stario.markup import render
 from stario.markup.escape import escape_attribute_value, escape_sq_attribute_value
 from stario.markup.types import Attrs, SafeString
 from tests.helpers import TestWriter
-
-
-def _old_signal(name: str, expression: str, *, if_missing: bool = False) -> Attrs:
-    """`data.signal` (deprecated) for the wire-format tables."""
-    with pytest.warns(DeprecationWarning, match="data.signal"):
-        return data.signal(name, expression, if_missing=if_missing)
 
 
 class _ClosedLoop:
@@ -444,13 +438,11 @@ class TestSseEventMeta:
         finally:
             loop.close()
 
-    def test_retry_int_is_milliseconds_and_warns(self):
-        # 5.8 took retry= as an int of milliseconds; it still works until 6.0.
+    def test_retry_int_raises_in_6_0(self):
         w, _sink, loop = _make_writer()
         try:
-            with pytest.warns(DeprecationWarning, match="retry='3000ms'"):
+            with pytest.raises(StarioError, match="has no unit"):
                 SSE(w).patch_elements(b"<p>x</p>", retry=cast(Any, 3000))
-            assert b"retry: 3000" in _sse_body(w)
         finally:
             loop.close()
 
@@ -575,21 +567,15 @@ class TestDatastarAttributeValidation:
             "٣s",
         ],
     )
-    def test_time_to_string_rejects_everything_but_whole_ms_or_s(self, time):
+    def test_duration_rejects_everything_but_whole_ms_or_s(self, time):
         with pytest.raises(StarioError, match=r"no unit|has a dot|Invalid duration"):
-            time_to_string(time)
+            duration(time, "duration")
 
-    def test_timing_modifier_helpers_reject_unknown_modifiers(self):
-        with (
-            pytest.warns(DeprecationWarning, match="Debounce"),
-            pytest.raises(StarioError, match="Invalid debounce modifier"),
-        ):
+    def test_timing_modifier_helpers_reject_tuples_in_6_0(self):
+        with pytest.raises(StarioError, match="Invalid duration"):
             debounce_to_string(cast(Any, ("150ms", "trailing")))
 
-        with (
-            pytest.warns(DeprecationWarning, match="Throttle"),
-            pytest.raises(StarioError, match="Invalid throttle modifier"),
-        ):
+        with pytest.raises(StarioError, match="Invalid duration"):
             throttle_to_string(cast(Any, ("150ms", "leading")))
 
 
@@ -635,27 +621,6 @@ class TestSignalNames:
             (data.indicator("_saving"), Attrs(' data-indicator="_saving"')),
             (data.ref("searchInput"), Attrs(' data-ref="searchInput"')),
             (data.ref("ui.el"), Attrs(' data-ref="ui.el"')),
-            # signal: value-form object; dotted names nest
-            (
-                _old_signal("myCount", "0"),
-                Attrs(" data-signals=\"{'myCount': (0)}\""),
-            ),
-            (
-                _old_signal("_local", "0"),
-                Attrs(" data-signals=\"{'_local': (0)}\""),
-            ),
-            (
-                _old_signal("ui.open", "0"),
-                Attrs(" data-signals=\"{'ui': {'open': (0)}}\""),
-            ),
-            (
-                _old_signal("myCount", "$a, $b"),
-                Attrs(" data-signals=\"{'myCount': ($a, $b)}\""),
-            ),
-            (
-                _old_signal("myCount", "0", if_missing=True),
-                Attrs(" data-signals__ifmissing=\"{'myCount': (0)}\""),
-            ),
             # signals(): JSON form, keys verbatim
             (
                 data.signals({"_menu_open": False}),
@@ -928,21 +893,6 @@ class TestSignalsConversion:
 class TestDatastarActions:
     """Test Datastar action helpers."""
 
-    def test_get_with_query(self):
-        with pytest.warns(DeprecationWarning, match="queries"):
-            action = at.get("/search", {"q": "test"})
-        assert action == "@get('/search?q=test')"
-
-    def test_get_merges_existing_query(self):
-        with pytest.warns(DeprecationWarning, match="queries"):
-            action = at.get("/search?sort=recent", {"q": "test"})
-        assert action == "@get('/search?sort=recent&q=test')"
-
-    def test_get_query_uses_doseq(self):
-        with pytest.warns(DeprecationWarning, match="queries"):
-            action = at.get("/search", {"tag": ["a", "b"]})
-        assert action == "@get('/search?tag=a&tag=b')"
-
     def test_post_with_options(self):
         action = at.post("/api/submit", retry="error", payload={"extra": 123})
         assert (
@@ -963,21 +913,17 @@ class TestDatastarActions:
         action = at.post("/todo", payload={"n": [1, None], "ok": True})
         assert action == "@post('/todo', {payload: {'n':[1,null],'ok':true}})"
 
-    def test_payload_dict_str_keeps_the_5_8_meaning_and_warns(self):
-        # 5.8: a str value is a JavaScript expression. It stays one until 6.0.
-        for _ in range(2):  # not cached: each call warns
-            with pytest.warns(DeprecationWarning, match=r"payload=literal\("):
-                action = at.post("/todo", payload={"status": "'saved'", "id": "$id"})
-            assert action == "@post('/todo', {payload: {'status':'saved','id':$id}})"
+    def test_payload_dict_str_is_encoded_as_literal_in_6_0(self):
+        action = at.post("/todo", payload={"status": "saved", "id": "$id"})
+        assert action == "@post('/todo', {payload: {'status':'saved','id':'$id'}})"
 
     def test_payload_str_is_one_expression(self):
         action = at.post("/todo", payload="{id: $id, title: el.value}")
         assert action == "@post('/todo', {payload: {id: $id, title: el.value}})"
 
     @pytest.mark.parametrize("option", ["include", "exclude"])
-    def test_payload_with_signal_filters_warns(self, option: str):
-        # The payload replaces the signals, so the filter does nothing.
-        with pytest.warns(DeprecationWarning, match="filter does nothing"):
+    def test_payload_with_signal_filters_raises_in_6_0(self, option: str):
+        with pytest.raises(StarioError, match="include= or exclude= with payload="):
             at.post("/x", payload={"a": 1}, **{option: ["a"]})  # type: ignore[arg-type]
 
     def test_payload_refuses_other_types(self):
@@ -1109,14 +1055,12 @@ class TestDurations:
         ],
     )
     @pytest.mark.parametrize("number", [300, 2, 0])
-    def test_a_5_8_number_is_seconds_and_warns(self, make, number):
-        for _ in range(2):  # not cached: each call warns
-            with pytest.warns(DeprecationWarning, match="string with a unit") as caught:
-                out = make(number)
-            message = str(caught[0].message)
-            assert f"='{number}s'" in message
-            assert f"='{number}ms' if you meant milliseconds" in message
-            assert f".{number}s" in out.rendered
+    def test_numeric_durations_raise_in_6_0(self, make, number):
+        with pytest.raises(StarioError, match="has no unit") as info:
+            make(number)
+        help_text = info.value.help_text or ""
+        assert f"'{number}ms'" in help_text
+        assert f"'{number}s'" in help_text
 
     @pytest.mark.parametrize(
         "make",
@@ -1135,30 +1079,10 @@ class TestDurations:
         assert f"'{number}ms'" in help_text
         assert f"'{number}s'" in help_text
 
-    def test_float_seconds_go_out_in_milliseconds(self):
-        with pytest.warns(DeprecationWarning, match="debounce='300ms'"):
-            out = data.on("input", "go()", debounce=cast(Any, 0.3))
-        assert out == Attrs(' data-on:input__debounce.300ms="go()"')
-
-    def test_on_interval_500_warns_that_it_waits_500_seconds(self):
-        with pytest.warns(DeprecationWarning, match="waits 500s"):
-            data.on_interval("poll()", duration=cast(Any, 500))
-
-    @pytest.mark.parametrize("value", [True, -1, float("nan"), "300"])
+    @pytest.mark.parametrize("value", [True, -1, 0.3, float("nan"), "300"])
     def test_other_values_raise(self, value):
         with pytest.raises(StarioError):
             data.on("input", "go()", debounce=cast(Any, value))
-
-    def test_the_warning_points_at_the_caller(self):
-        with pytest.warns(DeprecationWarning, match="waits 250s") as caught:
-            data.on("input", "go()", debounce=cast(Any, 250))
-        assert caught[0].filename == __file__
-
-    def test_1_and_true_do_not_share_a_cache_entry(self):
-        with pytest.warns(DeprecationWarning, match="waits 1s"):
-            data.on("input", "go()", debounce=cast(Any, 1))
-        with pytest.raises(StarioError):
-            data.on("input", "go()", debounce=cast(Any, True))
 
     def test_fractional_seconds_name_the_dot_rule(self):
         with pytest.raises(StarioError, match="has a dot") as info:
@@ -1177,51 +1101,10 @@ class TestDurations:
             "@get('/live', {retryInterval: 2000, retryMaxWait: 500})"
         )
 
-    def test_old_retry_ms_names_warn_and_still_work(self):
-        with pytest.warns(DeprecationWarning, match="retry_interval='1500ms'"):
-            action = at.get("/old-retry", retry_interval_ms=1500)
-        assert action == "@get('/old-retry', {retryInterval: 1500})"
-        with pytest.raises(StarioError, match="not both"):
-            at.get("/both", retry_interval="1s", retry_interval_ms=1000)
-
     def test_branch_threshold_is_gone(self):
         from stario.datastar import format as fmt
 
         assert not hasattr(fmt, "BARE_SECONDS_LIMIT")
-
-
-class TestExpressionKeyword:
-    """`expression=` is the 5.8 keyword for one statement: it works and warns."""
-
-    @pytest.mark.parametrize(
-        ("make", "rendered"),
-        [
-            (lambda: data.on("click", expression="go()"), ' data-on:click="go()"'),
-            (lambda: data.init(expression="go()"), ' data-init="go()"'),
-            (lambda: data.effect(expression="go()"), ' data-effect="go()"'),
-            (
-                lambda: data.on_interval(expression="go()"),
-                ' data-on-interval="go()"',
-            ),
-            (
-                lambda: data.on_intersect(expression="go()"),
-                ' data-on-intersect="go()"',
-            ),
-            (
-                lambda: data.on_signal_patch(expression="go()"),
-                ' data-on-signal-patch="go()"',
-            ),
-        ],
-    )
-    def test_expression_keyword_warns_and_works(self, make, rendered):
-        with pytest.warns(DeprecationWarning, match="without the keyword"):
-            assert make() == Attrs(rendered)
-
-    def test_statements_and_expression_raise(self):
-        with pytest.raises(StarioError, match="not both"):
-            data.on("click", "a()", expression="b()")
-        with pytest.raises(StarioError, match="not both"):
-            data.init("a()", "c()", expression="b()")
 
 
 class TestDebounceThrottle:
@@ -1261,14 +1144,11 @@ class TestDebounceThrottle:
         with pytest.raises(AttributeError):
             Debounce("300ms").wait = "1s"  # type: ignore[misc]
 
-    def test_tuples_warn_and_still_render(self):
-        with pytest.warns(DeprecationWarning, match="Debounce"):
-            attrs = data.on(
+    def test_tuples_raise_in_6_0(self):
+        with pytest.raises(StarioError, match="Invalid duration"):
+            data.on(
                 "input", "tuple_debounce()", debounce=cast(Any, ("150ms", "leading"))
             )
-        assert attrs == Attrs(
-            ' data-on:input__debounce.150ms.leading="tuple_debounce()"'
-        )
 
 
 class TestStatements:
@@ -1432,20 +1312,7 @@ class TestNewSseCommands:
             loop.close()
 
 
-class TestDeprecations:
-    def test_queries_warn(self):
-        with pytest.warns(DeprecationWarning, match=r"ROUTE\.href\(query="):
-            assert at.get("/warn-items", {"q": "x"}) == "@get('/warn-items?q=x')"
-
-    def test_data_signal_warns(self):
-        with pytest.warns(DeprecationWarning, match=r"data\.signals"):
-            data.signal("count", "0")
-
-    def test_target_warns_and_maps_to_the_flag(self):
-        with pytest.warns(DeprecationWarning, match="outside=True"):
-            attrs = data.on("click", "close_target()", target="outside")
-        assert attrs == data.on("click", "close_target()", outside=True)
-
+class TestListenerPlaces:
     def test_listener_places_are_exclusive(self):
         with pytest.raises(StarioError, match="one of window, document and outside"):
             data.on("click", "go()", window=True, outside=True)

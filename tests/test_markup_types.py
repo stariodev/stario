@@ -675,7 +675,7 @@ class TestMappingsChangedDuringACall:
 
     @pytest.mark.parametrize("build", [h.Div, lambda d: h.Div(data(d))])
     def test_more_pairs_raise_cleanly(self, target, build):
-        target["id"] = "x"
+        target[f"a{uuid.uuid4().hex}"] = "x"
         target[f"k{uuid.uuid4().hex}"] = "".join(["value-", "x" * 40])
         with pytest.raises(RuntimeError, match="changed size during iteration"):
             build(target)

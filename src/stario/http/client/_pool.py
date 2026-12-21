@@ -46,8 +46,7 @@ from stario_cython.client import (
     H2Connection,
     H2Stream,
 )
-from stario_cython.exchange import freeze_code
-from stario_cython.protocol import Connections, loop_connections
+from stario_cython.exchange import Connections, freeze_code, loop_connections
 
 type Key = tuple[str, str, int]
 type Connection = ClientProtocol | H2Connection
@@ -462,6 +461,8 @@ class LoopState:
         self.idle.clear()
         self.h2.clear()
         self.open.clear()
+        self.destinations.clear()
+        self.kinds.clear()
         for future in self.dialing.values():
             if not future.done() and loop_alive:
                 future.set_result(None)

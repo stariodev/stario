@@ -3,22 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable, Sequence
+import http.cookies
+import time
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from email.utils import format_datetime
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Self, TypedDict, Unpack
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 from uuid import UUID
 
-from stario._cookie_wire import morsels_from_lines
-from stario._deprecate import warn_deprecated
 from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
 from stario.http.client._client import Client, _merge_headers
+from stario.http.client._cookies import parse_set_cookie
 from stario.http.client._encode import (
     CookieMap,
     FileData,
@@ -28,10 +27,9 @@ from stario.http.client._encode import (
     expand_pairs,
 )
 from stario.http.client._errors import ClientError
-from stario.http.client._h1 import start_request
 from stario.http.client._memory import AppBody, AppTransport
 from stario.http.client._models import Request, Response
-from stario.http.client._url import absolute_url
+from stario.http.client._url import _PATH_SAFE, absolute_url
 from stario.http.compression import CompressionConfig
 from stario.http.config import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, RequestPolicy
 from stario.http.drain import record_cancelled, task_name
@@ -41,8 +39,46 @@ from stario.testing.load import aload_run
 from stario.testing.models import ClientRequest
 from stario.testing.response import TestResponse, TestStreamResponse
 from stario.testing.tracer import TestTracer
-from stario_cython.client import ClientProtocol
-from stario_cython.protocol import Connections
+from stario_cython.exchange import Connections
+
+_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = (
+    "",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
+
+def _http_date_now() -> bytes:
+    tm = time.gmtime()
+    return (
+        f"{_DAYS[tm.tm_wday]}, {tm.tm_mday:02d} {_MONTHS[tm.tm_mon]} "
+        f"{tm.tm_year:04d} {tm.tm_hour:02d}:{tm.tm_min:02d}:{tm.tm_sec:02d} GMT"
+    ).encode("ascii")
+
+
+class TestRequestKeywords(TypedDict, total=False):
+    """Keyword arguments shared by `TestClient.get`, `post`, etc."""
+
+    params: QueryParamInput | None
+    headers: HeaderMap | None
+    cookies: CookieMap | None
+    json: Any | None
+    data: FormData | bytes | str | None
+    files: FileData | None
+    content: bytes | str | None
+    follow_redirects: bool | None
+    timeout: float | None
 
 
 @dataclass(slots=True, frozen=True)
@@ -104,60 +140,25 @@ class _TestTransport(AppTransport):
         # the span once the response head arrives.
         body.span_id = self._test_tracer.last_created
 
-    def _start_h1(
-        self, client: ClientProtocol, request: Request
-    ) -> AsyncIterable[bytes] | None:
-        """A test's own `transfer-encoding` goes on the wire, as in 5.9.
 
-        `stario.Client` refuses that header. 5.9's `TestClient` sent it next
-        to the `content-length` it wrote, so the app answered 400; this keeps
-        that outcome (and warns, in `TestClient._prepare`). The head is
-        written by the client without the header, then the header is put in.
-        """
-        values = request.headers.getlist("transfer-encoding")
-        if not values:
-            return super()._start_h1(client, request)
-        own = request.headers
-        clean = Headers()
-        for name, value in own.unsafe_items():
-            if name != b"transfer-encoding":
-                clean.unsafe_add(name, value)
-        wire = client.transport
-        capture = _Capture()
-        request.headers = clean
-        client.connection_made(capture)
-        try:
-            stream = start_request(client, request, host=self._host(request))
-        finally:
-            client.connection_made(wire)
-            request.headers = own
-        head, _, rest = bytes(capture.data).partition(b"\r\n\r\n")
-        for value in values:
-            head += b"\r\ntransfer-encoding: " + value.encode("latin-1")
-        wire.write(head + b"\r\n\r\n" + rest)
-        return stream
-
-
-class _Capture(asyncio.Transport):
-    """Collects what the client writes (the head with a test's own framing)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.data = bytearray()
-
-    def write(self, data: Any) -> None:
-        self.data += data
-
-    def is_closing(self) -> bool:
-        return False
+def _apply_set_cookies(jar: dict[str, str], lines: Iterable[str]) -> None:
+    for line in lines:
+        parsed = parse_set_cookie(line)
+        if parsed is None:
+            continue
+        name, wire, attrs = parsed
+        value = http.cookies._unquote(wire)  # type: ignore[attr-defined]
+        if attrs.get("max-age") == "0" or value == "":
+            jar.pop(name, None)
+        else:
+            jar[name] = value
 
 
 class _TestCookies:
-    """The 5.x flat jar: every cookie on every request, `Set-Cookie` stored by name.
+    """Flat test jar: every cookie on every request, `Set-Cookie` stored by name.
 
     It reads `TestClient.cookies` on every hop, so a test that replaces that
-    dict (`client.cookies = {...}`) changes what the next request sends, as
-    in 5.9.
+    dict (`client.cookies = {...}`) changes what the next request sends.
     """
 
     __slots__ = ("_owner",)
@@ -169,23 +170,13 @@ class _TestCookies:
         return list(self._owner.cookies.items())
 
     def store(self, host: str, path: str, secure: bool, lines: Iterable[str]) -> None:
-        jar = self._owner.cookies
-        for name, morsel in morsels_from_lines(lines):
-            if morsel["max-age"] == "0" or morsel.value == "":
-                jar.pop(name, None)
-            else:
-                jar[name] = morsel.value
+        _apply_set_cookies(self._owner.cookies, lines)
 
 
 def _test_url(base_url: str, url: str, params: Sequence[QueryParamInput | None]) -> str:
-    """The URL as 5.x wrote it: joined to `base_url`, the query re-encoded.
-
-    A path is joined to `base_url` (a leading "/" is dropped). The query is
-    parsed and written again with `urlencode`, so `?q=a b` goes as `q=a+b`
-    and `?flag` as `flag=`, as `TestClient` sent them in 5.9.
-    """
+    """Join `url` to `base_url` and re-encode query parameters."""
     parts = urlsplit(urljoin(base_url.rstrip("/") + "/", url.lstrip("/")))
-    path = quote(parts.path or "/", safe="/%!$&'()*+,;=:@~")
+    path = quote(parts.path or "/", safe=_PATH_SAFE)
     items = parse_qsl(parts.query, keep_blank_values=True)
     for extra in params:
         if extra is not None:
@@ -221,15 +212,10 @@ class _TestClientCore(Client):
             hops.append(response)
 
     def _update_call_cookies(self, cookies: dict[str, str], response: Response) -> None:
-        # The 5.9 reading of `Set-Cookie`, as `_TestCookies.store` keeps it.
-        for name, morsel in morsels_from_lines(response.headers.getlist("set-cookie")):
-            if morsel["max-age"] == "0" or morsel.value == "":
-                cookies.pop(name, None)
-            else:
-                cookies[name] = morsel.value
+        _apply_set_cookies(cookies, response.headers.getlist("set-cookie"))
 
     def _next_request(
-        self, request: Request, response: Response, call_headers: Headers
+        self, request: Request, response: Response, call_headers: Headers | None
     ) -> Request | None:
         try:
             target = _test_url(
@@ -339,8 +325,8 @@ class TestClient:
     up, cancels that handler, and raises `TimeoutError`. `timeout=None` on a
     call means "the default" here (`request_timeout`); on `stario.Client` it
     means "no limit". `base_url` and `max_redirects` are read on every
-    request. `TestResponse.iter_events()` reads WHATWG only;
-    `TestStreamResponse.iter_events()` defaults to the 5.9 rules.
+    request. Both `TestResponse.iter_events()` and
+    `TestStreamResponse.iter_events()` follow WHATWG SSE rules.
 
     Exit — open connections close, the `server.shutdown` span opens, the
     app's shutdown is signaled (so `app.shutting_down` work loops wake), and
@@ -441,8 +427,7 @@ class TestClient:
                 )
                 self._run = await self._async_app_cm.__aenter__()
                 self._app = self._run.app
-            now = format_datetime(datetime.now(UTC), usegmt=True).encode("ascii")
-            self._connections.pin_date(b"date: " + now + b"\r\n")
+            self._connections.pin_date(b"date: " + _http_date_now() + b"\r\n")
             assert self._app is not None
             self._client = _TestClientCore(
                 base_url=self.base_url,
@@ -641,7 +626,7 @@ class TestClient:
     # --- requests ------------------------------------------------------
 
     def _prepare(
-        self, url: str, headers: HeaderMap | None, content: Any = None
+        self, url: str, headers: HeaderMap | None
     ) -> tuple[Client, str, Headers]:
         """The client, the URL, and the defaults merged with this call's headers."""
         client = self._client
@@ -650,32 +635,12 @@ class TestClient:
                 "TestClient must be used as an async context manager. "
                 "Use `async with TestClient(...) as client:` before calling request helpers."
             )
-        # 5.9 read these on every request, so an assignment between calls
-        # counts. The client is frozen once open: set them under its guard.
+        # Keep dynamic base_url / max_redirects assignment working between calls.
         object.__setattr__(client, "base_url", self.base_url)
         object.__setattr__(client, "max_redirects", self.max_redirects)
         merged = Headers()
         _merge_headers(merged, self.default_headers)
         _merge_headers(merged, headers)
-        streamed = content is not None and not isinstance(content, (bytes, str))
-        if "content-length" in merged and not streamed:
-            # 5.9 replaced it with the body's length (or removed it). A
-            # streamed body may declare its length, as on stario.Client.
-            merged.remove("content-length")
-            warn_deprecated(
-                "A 'content-length' header on a TestClient request",
-                "leave it out, the client writes it from the body (in 6.0 it "
-                "raises ValueError, as on stario.Client)",
-            )
-        if "transfer-encoding" in merged and not self.http2:
-            # Sent as given, as in 5.9 (`_TestTransport._start_h1`). Over
-            # HTTP/2, which 5.9 did not speak, it raises as on stario.Client.
-            warn_deprecated(
-                "A 'transfer-encoding' header on a TestClient request",
-                "leave it out, the client frames the body itself (5.9 sent it "
-                "and the app answered 400; in 6.0 it raises ValueError, as on "
-                "stario.Client)",
-            )
         return client, url, merged
 
     @asynccontextmanager
@@ -701,7 +666,7 @@ class TestClient:
         `timeout` caps the whole exchange, including body iteration after
         headers. Known `Content-Encoding`s are decoded as the body arrives.
         """
-        client, url, merged = self._prepare(url, headers, content)
+        client, url, merged = self._prepare(url, headers)
         async with client.stream(
             method,
             url,
@@ -740,7 +705,7 @@ class TestClient:
         in the handler is done (`app.create_task` work is not; see
         `drain_tasks`).
         """
-        client, url, merged = self._prepare(url, headers, content)
+        client, url, merged = self._prepare(url, headers)
         hops: list[Response] = []
         token = _HOPS.set(hops)
         try:
@@ -792,26 +757,42 @@ class TestClient:
 
     # --- Shortcuts: same `**kwargs` as `request` ---
 
-    async def get(self, url: str, **kwargs: Any) -> TestResponse:
+    async def get(
+        self, url: str, **kwargs: Unpack[TestRequestKeywords]
+    ) -> TestResponse:
         return await self.request("GET", url, **kwargs)
 
-    async def query(self, url: str, **kwargs: Any) -> TestResponse:
+    async def query(
+        self, url: str, **kwargs: Unpack[TestRequestKeywords]
+    ) -> TestResponse:
         return await self.request("QUERY", url, **kwargs)
 
-    async def head(self, url: str, **kwargs: Any) -> TestResponse:
+    async def head(
+        self, url: str, **kwargs: Unpack[TestRequestKeywords]
+    ) -> TestResponse:
         return await self.request("HEAD", url, **kwargs)
 
-    async def post(self, url: str, **kwargs: Any) -> TestResponse:
+    async def post(
+        self, url: str, **kwargs: Unpack[TestRequestKeywords]
+    ) -> TestResponse:
         return await self.request("POST", url, **kwargs)
 
-    async def put(self, url: str, **kwargs: Any) -> TestResponse:
+    async def put(
+        self, url: str, **kwargs: Unpack[TestRequestKeywords]
+    ) -> TestResponse:
         return await self.request("PUT", url, **kwargs)
 
-    async def patch(self, url: str, **kwargs: Any) -> TestResponse:
+    async def patch(
+        self, url: str, **kwargs: Unpack[TestRequestKeywords]
+    ) -> TestResponse:
         return await self.request("PATCH", url, **kwargs)
 
-    async def delete(self, url: str, **kwargs: Any) -> TestResponse:
+    async def delete(
+        self, url: str, **kwargs: Unpack[TestRequestKeywords]
+    ) -> TestResponse:
         return await self.request("DELETE", url, **kwargs)
 
-    async def options(self, url: str, **kwargs: Any) -> TestResponse:
+    async def options(
+        self, url: str, **kwargs: Unpack[TestRequestKeywords]
+    ) -> TestResponse:
         return await self.request("OPTIONS", url, **kwargs)

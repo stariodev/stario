@@ -188,7 +188,7 @@ def test_response_cookies_read_one_cookie_per_line() -> None:
     assert set_cookie_values(lines) == {"lang": "en", "a": "b, c=d", "q": "x y"}
 
 
-async def test_testclient_responses_keep_the_5_9_reading() -> None:
+async def test_testclient_responses_use_rfc6265_one_cookie_per_line_in_6_0() -> None:
     async def handler(c: Context, w: Writer) -> None:
         w.headers.add("set-cookie", "lang=en; session=stolen; Path=/")
         w.text("ok")
@@ -197,10 +197,10 @@ async def test_testclient_responses_keep_the_5_9_reading() -> None:
     app.add(Route("GET /"), handler)
     async with TestClient(app) as client:
         r = await client.get("/")
-        assert r.cookies == {"lang": "en", "session": "stolen"}
+        assert r.cookies == {"lang": "en"}
         async with client.stream("GET", "/") as s:
-            assert s.cookies == {"lang": "en", "session": "stolen"}
-        assert client.cookies == {"lang": "en", "session": "stolen"}
+            assert s.cookies == {"lang": "en"}
+        assert client.cookies == {"lang": "en"}
 
 
 # -- storing is linear -----------------------------------------------------------

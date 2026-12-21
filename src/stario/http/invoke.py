@@ -29,7 +29,7 @@ from stario.exceptions import (
 from stario.http.context import Context
 from stario.http.writer import Writer
 from stario.telemetry.core import Span
-from stario.telemetry.spans import NoOpSpan
+from stario.telemetry.noop import NoOpSpan
 
 _log = logging.getLogger("stario.http")
 
@@ -123,6 +123,18 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
     span = c.span
     record = type(span) is not NoOpSpan
 
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is None and w.completed:
+            if record:
+                status = w.status_code
+                if status is not None:
+                    span.attr("response.status_code", status)
+                span.end()
+            return
+    else:
+        exc = None
+
     if task.cancelled():
         if not w.completed:
             if record and _client_left(c, w):
@@ -130,7 +142,6 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
                 span.attr("request.client_left", True)
             w.abort()
     else:
-        exc = task.exception()
         if exc is None:
             if w.started and not w.completed:
                 # Streamed body, clean return: finish the frame the handler left open.

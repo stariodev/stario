@@ -16,6 +16,7 @@ from typing import (
 from stario.exceptions import RequestBodyError
 from stario.http.request import Request
 from stario.json import loads as json_loads
+from stario_cython.markup import fragment_cache
 
 
 class FileSignal(TypedDict):
@@ -125,7 +126,8 @@ async def read_signals(
 _SCALARS = (str, int, float, bool, NoneType)
 # The required keys of a schema, and the JSON types each scalar key accepts.
 type _Rules = tuple[frozenset[str], tuple[tuple[str, tuple[type, ...]], ...]]
-_RULES: dict[type, _Rules] = {}
+_RULES: dict[type, _Rules] = fragment_cache()
+_RULES_CACHE_MAX = 512
 
 
 def _rules(schema: type) -> _Rules:
@@ -143,24 +145,24 @@ def _rules(schema: type) -> _Rules:
             allowed.add(int)  # JSON `5` is a valid float
         typed.append((key, tuple(allowed)))
     rules = (cast(frozenset[str], schema.__required_keys__), tuple(typed))
-    _RULES[schema] = rules
+    if len(_RULES) < _RULES_CACHE_MAX:
+        _RULES.setdefault(schema, rules)
     return rules
 
 
 def _check(signals: dict[str, Any], schema: type) -> None:
     required, typed = _rules(schema)
-    if missing := required - signals.keys():
+    if not (required <= signals.keys()):
+        missing = required - signals.keys()
         raise RequestBodyError(
             400, f"Missing Datastar signals: {', '.join(sorted(missing))}"
         )
     for key, allowed in typed:
         if key not in signals:
             continue
-        value = signals[key]
-        # `bool` is an `int` subclass: `true` must not pass for an `int` key.
-        if type(value) is bool and bool not in allowed:
-            raise RequestBodyError(400, f"Invalid Datastar signal: {key}")
-        if not isinstance(value, allowed):
+        # JSON decoders yield exact scalar types; checking `type(value) not in
+        # allowed` also rejects `bool` for an `int` key in one check.
+        if type(signals[key]) not in allowed:
             raise RequestBodyError(400, f"Invalid Datastar signal: {key}")
 
 

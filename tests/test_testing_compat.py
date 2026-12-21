@@ -17,91 +17,34 @@ from stario.cookies import set_cookie
 from stario.http.client import ClientError
 from stario.testing import TestClient
 
-# Every module path under stario.testing that 5.9.0 had, with its names.
-FIVE_NINE = {
-    "stario.testing.cookies": [
-        "merge_cookie_jar",
-        "parse_set_cookie_headers",
-        "serialize_cookie_header",
-    ],
-    "stario.testing.encode": [
-        "decode_content_encoding",
-        "encode_request_body",
-        "expand_pairs",
-        "parse_response_cookies",
-    ],
-    "stario.testing.types": [
-        "CookieMap",
-        "FileData",
-        "FileValue",
-        "FormData",
-        "FormValue",
-        "HeaderMap",
-        "QueryParamInput",
-        "QueryScalar",
-        "QueryValue",
-    ],
-    "stario.testing.models": [
-        "ClientRequest",
-        "TelemetryEvent",
-        "TelemetryLink",
-        "TelemetrySpan",
-    ],
-    "stario.testing.request": ["merge_headers", "prepare_request"],
-    "stario.testing.wire": [
-        "Exchange",
-        "MemoryTransport",
-        "ResponseReader",
-        "open_exchange",
-        "request_bytes",
-    ],
-}
 
-
-# Deprecated in 5.10, removed in 6.0: they import and work, and warn.
-DEPRECATED = {
-    "stario.testing.cookies",
-    "stario.testing.encode",
-    "stario.testing.request",
-    "stario.testing.types",
-    "stario.testing.wire",
-}
-
-
-@pytest.mark.parametrize(("module", "names"), sorted(FIVE_NINE.items()))
-def test_every_5_9_module_path_still_imports(module: str, names: list[str]) -> None:
-    if module in DEPRECATED:
-        sys.modules.pop(module, None)  # its import warns each time it runs
-        with pytest.deprecated_call():
-            loaded = importlib.import_module(module)
-        for name in names:
-            with pytest.deprecated_call(match=module.replace(".", r"\.")):
-                assert hasattr(loaded, name), f"{module}.{name}"
-        return
+def test_testing_models_module_imports_cleanly() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
-        loaded = importlib.import_module(module)
-        for name in names:
-            assert hasattr(loaded, name), f"{module}.{name}"
+        loaded = importlib.import_module("stario.testing.models")
+        for name in (
+            "ClientRequest",
+            "TelemetryEvent",
+            "TelemetryLink",
+            "TelemetrySpan",
+        ):
+            assert hasattr(loaded, name), f"stario.testing.models.{name}"
 
 
-def test_cookie_helpers_behave_as_in_5_9() -> None:
-    """honorata and kran-fundament import these in their tests."""
-    from stario.http.headers import Headers
-
-    sys.modules.pop("stario.testing.cookies", None)
-    with pytest.deprecated_call():
-        from stario.testing.cookies import merge_cookie_jar, parse_set_cookie_headers
-
-    assert parse_set_cookie_headers(["sid=abc; Path=/", "gone=; Max-Age=0"]) == {
-        "sid": "abc"
-    }
-    jar = {"gone": "1", "old": "1"}
-    headers = Headers()
-    headers.add("set-cookie", "gone=; Max-Age=0")
-    headers.add("set-cookie", "new=2")
-    merge_cookie_jar(jar, headers)
-    assert jar == {"old": "1", "new": "2"}
+@pytest.mark.parametrize(
+    "module",
+    [
+        "stario.testing.cookies",
+        "stario.testing.encode",
+        "stario.testing.request",
+        "stario.testing.types",
+        "stario.testing.wire",
+    ],
+)
+def test_removed_5_9_shim_modules_are_gone(module: str) -> None:
+    sys.modules.pop(module, None)
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module(module)
 
 
 def cookie_app() -> App:

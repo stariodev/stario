@@ -32,7 +32,7 @@ first to check those pages.
 
 from __future__ import annotations
 
-import unittest
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING
@@ -266,19 +266,23 @@ async def check_pages(
     if limit < 1:
         raise ValueError("check_pages(limit=) must be at least 1")
     checker = _Checker(client, skip_errors, checks, timeout)
-    queue: list[tuple[str, str | None]] = [(url, "") for url in start or ("/",)]
+    queue: deque[tuple[str, str | None]] = deque((url, "") for url in start or ("/",))
     # Routes come after the pages that links reach, so a route that a page
     # links to is checked as a link: its 4xx is a broken link.
-    tail = [(url, None) for url in _route_urls(client)] if routes else []
+    tail = deque((url, None) for url in _route_urls(client)) if routes else deque()
     seen: set[str] = set()
     while queue or tail:
         if not queue:
-            queue.append(tail.pop(0))
-        url, linked_from = queue.pop(0)
+            queue.append(tail.popleft())
+        url, linked_from = queue.popleft()
         if url in seen:
             continue
         if len(seen) == limit:
-            left = {u for u, _ in queue + tail if u not in seen} | {url}
+            left = (
+                {u for u, _ in queue if u not in seen}
+                | {u for u, _ in tail if u not in seen}
+                | {url}
+            )
             checker.result.append(
                 f"checked {limit} URLs and stopped; {len(left)} more are not "
                 f"checked, such as {min(left)}. Pass limit= to check them all."
@@ -287,9 +291,12 @@ async def check_pages(
         seen.add(url)
         found = await checker.check(url, linked_from)
         if found is None and not seen - {url}:
+            import unittest
+
             first = checker.result.skipped[-1]
             raise unittest.SkipTest(first)
-        queue += [(u, url) for u in found or ()]
+        if found:
+            queue.extend((u, url) for u in found)
     return checker.result
 
 

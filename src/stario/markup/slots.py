@@ -15,8 +15,6 @@ always true at bake time.
 Cross-file coupling: tag.py, baked.py, and render.py import via identity checks.
 """
 
-from dataclasses import dataclass
-
 from stario.exceptions import StarioError
 
 # Attribute name deliberately obscure: any plausible-looking attribute access on a
@@ -114,15 +112,36 @@ def bake_slot_if_present(value: object) -> BakeSlot | None:
     return None
 
 
-@dataclass(frozen=True, slots=True)
 class AttrSlot:
     """A whole attribute value bound to one parameter (`{"href": url}`)."""
+
+    __slots__ = ("key", "name")
 
     key: str  # validated attribute name, ready for the wire
     name: str  # parameter name
 
+    def __init__(self, key: str, name: str) -> None:
+        object.__setattr__(self, "key", key)
+        object.__setattr__(self, "name", name)
 
-@dataclass(frozen=True, slots=True)
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"cannot delete field {name!r}")
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not AttrSlot:
+            return NotImplemented
+        return self.key == other.key and self.name == other.name
+
+    def __hash__(self) -> int:
+        return hash((AttrSlot, self.key, self.name))
+
+    def __repr__(self) -> str:
+        return f"AttrSlot(key={self.key!r}, name={self.name!r})"
+
+
 class RawSlot:
     """A run of raw-text content with parameters in it (`h.Script(code)`).
 
@@ -133,5 +152,28 @@ class RawSlot:
     around it.
     """
 
+    __slots__ = ("parts", "tag")
+
     tag: str  # element name, for the breakout check
     parts: tuple[str | BakeSlot, ...]
+
+    def __init__(self, tag: str, parts: tuple[str | BakeSlot, ...]) -> None:
+        object.__setattr__(self, "tag", tag)
+        object.__setattr__(self, "parts", parts)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"cannot delete field {name!r}")
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not RawSlot:
+            return NotImplemented
+        return self.tag == other.tag and self.parts == other.parts
+
+    def __hash__(self) -> int:
+        return hash((RawSlot, self.tag, self.parts))
+
+    def __repr__(self) -> str:
+        return f"RawSlot(tag={self.tag!r}, parts={self.parts!r})"

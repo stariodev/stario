@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 from functools import lru_cache, partial
 
 from stario.exceptions import StarioError
@@ -16,6 +14,26 @@ from stario_cython.exchange import CRouter, compile_router
 
 type MethodNotAllowedHandler = Callable[[frozenset[str]], Handler]
 type RouteMatch = tuple[Handler, Route, Match]
+
+_CO_COROUTINE = 0x80
+_CO_ASYNC_GENERATOR = 0x200
+
+
+def _code_flags(obj: object) -> int:
+    code = getattr(obj, "__code__", None)
+    return code.co_flags if code is not None else 0
+
+
+def _is_asyncgen_fn(obj: object) -> bool:
+    return bool(_code_flags(obj) & _CO_ASYNC_GENERATOR)
+
+
+def _is_coro_fn(obj: object) -> bool:
+    return bool(
+        (_code_flags(obj) & _CO_COROUTINE)
+        or hasattr(obj, "_is_coroutine_marker")
+        or getattr(obj, "_is_coroutine", None) is not None
+    )
 
 
 def require_async_handler(handler: object, *, what: str = "Handler") -> None:
@@ -31,22 +49,22 @@ def require_async_handler(handler: object, *, what: str = "Handler") -> None:
     while isinstance(fn, partial):
         fn = fn.func
 
-    if inspect.isasyncgenfunction(fn):
+    if _is_asyncgen_fn(fn):
         raise StarioError(
             f"{what} cannot be an async generator",
             help_text="Use `async def handler(c, w):` and write to the Writer, not `yield`.",
         )
-    if inspect.iscoroutinefunction(fn):
+    if _is_coro_fn(fn):
         return
 
     call = fn.__call__ if callable(fn) else None
     if call is not None and call is not fn:
-        if inspect.isasyncgenfunction(call):
+        if _is_asyncgen_fn(call):
             raise StarioError(
                 f"{what} cannot be an async generator",
                 help_text="Use `async def __call__(self, c, w):` and write to the Writer, not `yield`.",
             )
-        if inspect.iscoroutinefunction(call):
+        if _is_coro_fn(call):
             return
 
     raise StarioError(
@@ -54,10 +72,6 @@ def require_async_handler(handler: object, *, what: str = "Handler") -> None:
         context={"got": type(handler).__name__},
         help_text="Register `async def handler(c, w):`. Sync handlers are not supported.",
     )
-
-
-def _exact_nodes() -> dict[str, Node]:
-    return {}
 
 
 async def default_not_found(_c: Context, w: Writer) -> None:
@@ -75,70 +89,67 @@ def method_not_allowed_handler(allowed: frozenset[str]) -> Handler:
     return respond
 
 
-@dataclass(slots=True)
 class Endpoint:
-    handler: Handler
-    route: Route
-    middleware: tuple[Middleware, ...] = ()
+    __slots__ = ("handler", "middleware", "route")
+
+    def __init__(
+        self,
+        handler: Handler,
+        route: Route,
+        middleware: tuple[Middleware, ...] = (),
+    ) -> None:
+        self.handler = handler
+        self.route = route
+        self.middleware = middleware
 
 
-@dataclass(slots=True)
 class Node:
-    not_found_handler: Handler | None = None
-    not_found_custom: bool = False
-    method_not_allowed_handler: MethodNotAllowedHandler | None = None
-    middleware: tuple[Middleware, ...] = ()
-    exact: dict[str, Node] = field(default_factory=_exact_nodes)
-    wildcard_name: str | None = None
-    wildcard: Node | None = None
-    catchall_name: str | None = None
-    catchall: Node | None = None
-    endpoints: dict[str, Endpoint] | None = None
+    __slots__ = (
+        "catchall",
+        "catchall_name",
+        "endpoints",
+        "exact",
+        "method_not_allowed_handler",
+        "middleware",
+        "not_found_custom",
+        "not_found_handler",
+        "wildcard",
+        "wildcard_name",
+    )
+
+    def __init__(self, *, not_found_custom: bool = False) -> None:
+        self.not_found_handler: Handler | None = None
+        self.not_found_custom = not_found_custom
+        self.method_not_allowed_handler: MethodNotAllowedHandler | None = None
+        self.middleware: tuple[Middleware, ...] = ()
+        self.exact: dict[str, Node] = {}
+        self.wildcard_name: str | None = None
+        self.wildcard: Node | None = None
+        self.catchall_name: str | None = None
+        self.catchall: Node | None = None
+        self.endpoints: dict[str, Endpoint] | None = None
 
 
-def _param_child(current: Node, segment: Segment) -> Node | None:
-    if segment.kind == "catchall":
-        if current.catchall is None or current.catchall_name != segment.name:
-            return None
-        return current.catchall
-    if current.wildcard is None or current.wildcard_name != segment.name:
-        return None
-    return current.wildcard
+def _step_node(node: Node, kind: str, name: str) -> Node | None:
+    if kind == "exact":
+        return node.exact.get(name)
+    if kind == "catchall":
+        return node.catchall if node.catchall_name == name else None
+    return node.wildcard if node.wildcard_name == name else None
 
 
-def _step(current: Node, segs: tuple[Segment, ...], i: int) -> tuple[Node, int] | None:
-    seg = segs[i]
-    if seg.kind == "exact":
-        child = current.exact.get(seg.name)
-    else:
-        child = _param_child(current, seg)
-    if child is None:
-        return None
-    return child, i + 1
-
-
-def _collect_middleware(
+def _collect_path_middleware(
     tree: Node,
-    host_segments: tuple[Segment, ...],
     path_segments: tuple[Segment, ...],
 ) -> list[Middleware]:
     middlewares: list[Middleware] = list(tree.middleware)
     current = tree
-
-    def follow(segs: tuple[Segment, ...], *, halt: bool) -> bool:
-        nonlocal current
-        i = 0
-        while i < len(segs):
-            stepped = _step(current, segs, i)
-            if stepped is None:
-                return halt
-            current, i = stepped
-            middlewares.extend(current.middleware)
-        return False
-
-    if follow(host_segments[::-1], halt=True):
-        return middlewares
-    follow(path_segments, halt=False)
+    for seg in path_segments:
+        child = _step_node(current, seg.kind, seg.name)
+        if child is None:
+            break
+        current = child
+        middlewares.extend(current.middleware)
     return middlewares
 
 
@@ -169,18 +180,6 @@ def _memoized_na(
     return resolve
 
 
-def _path_step(node: Node, kind: str, name: str) -> Node | None:
-    if kind == "exact":
-        return node.exact.get(name)
-    if kind == "catchall":
-        if node.catchall_name != name:
-            return None
-        return node.catchall
-    if node.wildcard_name != name:
-        return None
-    return node.wildcard
-
-
 class _Composed:
     """Router-shaped view with middleware already applied, for `compile_router`."""
 
@@ -208,7 +207,7 @@ class _Composed:
 
 
 def _open_param(current: Node, segment: Segment) -> Node:
-    child = _param_child(current, segment)
+    child = _step_node(current, segment.kind, segment.name)
     if child is not None:
         return child
     catchall = segment.kind == "catchall"
@@ -294,16 +293,16 @@ class Router:
         """
         return self.compiled().lookup(host, path, method)
 
+    def _on_compiled(self, compiled: CRouter | None) -> None:
+        pass
+
     def compiled(self) -> CRouter:
         """The compiled trie, built now if a registration changed it."""
         compiled = self._cy_router
         if compiled is None:
             compiled = compile_router(self._composed())
             self._cy_router = compiled
-            state = getattr(self, "_app_state", None)
-            if state is not None:
-                state.host_routing = self._host_routing
-                state.router = compiled
+            self._on_compiled(compiled)
         return compiled
 
     def freeze(self) -> None:
@@ -323,18 +322,14 @@ class Router:
 
     def _invalidate_lookup(self) -> None:
         self._cy_router = None
-        state = getattr(self, "_app_state", None)
-        if state is not None:
-            state.host_routing = self._host_routing
-            state.router = None
+        self._on_compiled(None)
 
     def _composed(self) -> _Composed:
         """Copy of the three trees with middleware folded into every handler."""
         return _Composed(
-            self._compose_node(self._path, self._path, param_host=False),
+            self._compose_node(self._path, param_host=False),
             {
                 host: self._compose_node(
-                    tree,
                     tree,
                     param_host=False,
                     path_node=self._path,
@@ -342,7 +337,7 @@ class Router:
                 )
                 for host, tree in self._hosts_exact.items()
             },
-            self._compose_node(self._hosts_param, self._hosts_param, param_host=True),
+            self._compose_node(self._hosts_param, param_host=True),
             self._has_param_hosts,
             self._host_routing,
         )
@@ -350,7 +345,6 @@ class Router:
     def _compose_node(
         self,
         node: Node,
-        orig_tree: Node,
         *,
         param_host: bool,
         chain: tuple[Middleware, ...] = (),
@@ -387,9 +381,15 @@ class Router:
         if node.endpoints:
             out.endpoints = {}
             for method, endpoint in node.endpoints.items():
-                endpoint_mws = self._endpoint_scope(
-                    endpoint.route, orig_tree, param_host
-                )
+                if param_host:
+                    endpoint_mws: Sequence[Middleware] = (
+                        *scoped,
+                        *_collect_path_middleware(
+                            self._path, endpoint.route.path_segments
+                        ),
+                    )
+                else:
+                    endpoint_mws = scoped
                 wrapped = _wrap(endpoint.handler, (*endpoint_mws, *endpoint.middleware))
                 if wrapped is not endpoint.handler:
                     require_async_handler(wrapped, what="Composed handler")
@@ -409,7 +409,7 @@ class Router:
         ) -> tuple[Node | None, tuple[Middleware, ...]]:
             if path_node is None:
                 return None, path_chain
-            pchild = _path_step(path_node, kind, name)
+            pchild = _step_node(path_node, kind, name)
             if pchild is None:
                 return None, path_chain
             return pchild, (*path_chain, *pchild.middleware)
@@ -418,7 +418,6 @@ class Router:
             pnode, pchain = child_args("exact", name)
             out.exact[name] = self._compose_node(
                 child,
-                orig_tree,
                 param_host=param_host,
                 chain=chain,
                 not_found=not_found,
@@ -436,7 +435,6 @@ class Router:
             pnode, pchain = child_args(kind, cname)
             composed = self._compose_node(
                 cnode,
-                orig_tree,
                 param_host=param_host,
                 chain=chain,
                 not_found=not_found,
@@ -452,15 +450,6 @@ class Router:
                 out.catchall_name = cname
                 out.catchall = composed
         return out
-
-    def _endpoint_scope(
-        self, route: Route, orig_tree: Node, param_host: bool
-    ) -> list[Middleware]:
-        walk_host = route.host_segments if param_host else ()
-        scoped = _collect_middleware(orig_tree, walk_host, route.path_segments)
-        if route.host:
-            scoped += _collect_middleware(self._path, (), route.path_segments)
-        return scoped
 
     def _tree_for(self, route: Route) -> Node:
         if not route.host:

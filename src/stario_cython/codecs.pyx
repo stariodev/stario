@@ -1,9 +1,10 @@
-# cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, freethreading_compatible=True
+# cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, auto_pickle=False, freethreading_compatible=True
 """Brotli and zstd, using the same C codecs as the HTTP writer; xxHash64 for
 asset fingerprints."""
 
 cimport cython
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
+from cpython.pycapsule cimport PyCapsule_New
 from libc.stdint cimport uint32_t, uint64_t
 from cpython.buffer cimport PyBUF_FORMAT, PyBUF_ND, PyBuffer_Release, PyObject_GetBuffer
 from libc.string cimport memcpy
@@ -11,6 +12,7 @@ from libc.string cimport memcpy
 from stario.exceptions import StarioError, StarioRuntime
 
 from stario_cython.compression_buf cimport (
+    STARIO_CODECS_CAPSULE_NAME,
     StarioBrotli,
     StarioBrotliDecoder,
     StarioZstd,
@@ -27,6 +29,7 @@ from stario_cython.compression_buf cimport (
     stario_brotli_decompress_borrowed,
     stario_brotli_finish_borrowed,
     stario_brotli_release,
+    stario_codecs_api,
     stario_zstd_acquire,
     stario_zstd_block_borrowed,
     stario_zstd_decoder_finished,
@@ -38,6 +41,10 @@ from stario_cython.compression_buf cimport (
     stario_zstd_finish_borrowed,
     stario_zstd_release,
 )
+
+# C function-pointer table consumed by `stario_cython.exchange` so
+# `compression_buf.c` and its thread-local encoder pools exist once per process.
+_C_API = PyCapsule_New(<void*>stario_codecs_api(), STARIO_CODECS_CAPSULE_NAME, NULL)
 
 
 cdef object _owned_bytes(const unsigned char* data, size_t n):
@@ -125,6 +132,8 @@ def zstd_decompress(bytes data) -> bytes:
 # in a critical section on the object; with the GIL it costs nothing.
 
 
+@cython.final
+@cython.no_gc
 cdef class BrotliEncoder:
     cdef StarioBrotli* _enc
 
@@ -169,6 +178,8 @@ cdef class BrotliEncoder:
                 self._enc = NULL
 
 
+@cython.final
+@cython.no_gc
 cdef class ZstdEncoder:
     cdef StarioZstd* _enc
 
@@ -213,6 +224,8 @@ cdef class ZstdEncoder:
                 self._enc = NULL
 
 
+@cython.final
+@cython.no_gc
 cdef class BrotliDecoder:
     """Streaming decoder. ``decompress(data, max_length)`` returns at most
     ``max_length`` bytes (0: no bound) and keeps the input it did not take in
@@ -260,6 +273,8 @@ cdef class BrotliDecoder:
             return stario_brotli_decoder_finished(self._dec) != 0
 
 
+@cython.final
+@cython.no_gc
 cdef class ZstdDecoder:
     """Streaming decoder. ``decompress(data, max_length)`` returns at most
     ``max_length`` bytes (0: no bound) and keeps the input it did not take in
@@ -387,6 +402,8 @@ cdef int _check_byte_buffer(Py_buffer* view) except -1:
     )
 
 
+@cython.final
+@cython.no_gc
 cdef class xxh64:
     cdef uint64_t v1, v2, v3, v4, total
     cdef unsigned char tail[32]

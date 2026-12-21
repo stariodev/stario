@@ -34,14 +34,20 @@ _BODY_METHODS = freeze(frozenset({"POST", "PUT", "PATCH", "QUERY"}))
 
 
 def start_h2_request(
-    conn: H2Connection, request: Request, *, host: str | None = None
+    conn: H2Connection,
+    request: Request,
+    *,
+    host: str | None = None,
+    target: bytes | None = None,
+    authority: bytes | None = None,
 ) -> tuple[H2Stream, AsyncIterable[bytes] | None]:
     """Open a stream for `request`; return it and an async body still to send.
 
     `host` replaces the URL's authority in `:authority`; only `TestClient`
     passes one (a test's own `host` header).
     """
-    target, authority = wire_target(request.url)
+    if target is None or authority is None:
+        target, authority = wire_target(request.url)
     scheme = request.url.partition(":")[0].encode("ascii")
     content = request.content
     stream_body: AsyncIterable[bytes] | None = None
@@ -57,10 +63,8 @@ def start_h2_request(
         raise TypeError("Request.headers must be a stario Headers object.")
     if host is not None:
         authority = host.strip().encode("latin-1")
-        headers = Headers()
-        for name, value in request.headers.unsafe_items():
-            if name != b"host":
-                headers.unsafe_add(name, value)
+        headers = headers.copy()
+        headers.remove("host")
     length = None if stream_body is None else declared_length(request, stream_body)
     stream = conn.submit(
         request.method.encode("latin-1"),

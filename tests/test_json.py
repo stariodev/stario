@@ -13,47 +13,6 @@ from stario.testing import TestClient
 from tests.helpers import make_request, make_writer_raw
 
 
-class RecordingCodec:
-    def __init__(self) -> None:
-        self.dumped: list[tuple[object, stario_json.JsonDefault | None]] = []
-        self.dumped_bytes: list[tuple[object, stario_json.JsonDefault | None]] = []
-        self.loaded: list[str | bytes | bytearray] = []
-
-    def dumps(
-        self,
-        value: object,
-        /,
-        *,
-        default: stario_json.JsonDefault | None = None,
-    ) -> str:
-        self.dumped.append((value, default))
-        return json_module.dumps(
-            value,
-            default=default,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-
-    def dumps_bytes(
-        self,
-        value: object,
-        /,
-        *,
-        default: stario_json.JsonDefault | None = None,
-    ) -> bytes:
-        self.dumped_bytes.append((value, default))
-        return json_module.dumps(
-            value,
-            default=default,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode()
-
-    def loads(self, value: str | bytes | bytearray, /) -> object:
-        self.loaded.append(value)
-        return json_module.loads(value)
-
-
 def _recorders():
     encoded: list[object] = []
     loaded: list[object] = []
@@ -73,11 +32,9 @@ def _recorders():
 def _restore_codec():
     encode = stario_json._encode
     decode = stario_json._decode
-    legacy = stario_json._legacy
     yield
     stario_json._encode = encode
     stario_json._decode = decode
-    stario_json._legacy = legacy
 
 
 def test_default_codec_uses_compact_utf8_bytes_and_accepts_text() -> None:
@@ -144,43 +101,7 @@ def test_loads_uses_decode_for_text_bytes_and_bytearray() -> None:
     assert loaded == ['{"a":1}', b'{"a":1}', bytearray(b'{"a":1}')]
 
 
-def test_set_codec_accepts_a_deprecated_codec_object() -> None:
-    codec = RecordingCodec()
-    with pytest.warns(DeprecationWarning, match="two functions"):
-        stario_json.set_codec(codec)
-
-    assert stario_json.dumps({"a": 1}) == '{"a":1}'
-    assert stario_json.dumps_bytes({"a": 1}) == b'{"a":1}'
-    assert stario_json.loads('{"a":1}') == {"a": 1}
-    assert codec.dumped_bytes == [({"a": 1}, None), ({"a": 1}, None)]
-    assert codec.loaded == ['{"a":1}']
-
-    marker = object()
-    with pytest.warns(DeprecationWarning, match="default="):
-        out = stario_json.dumps(marker, default=str)
-    assert codec.dumped == [(marker, str)]
-    assert out.startswith('"<object object')
-
-
-def test_default_kwarg_warns_and_falls_back_to_stdlib() -> None:
-    stario_json.set_codec(lambda _v: "{}", json_module.loads)
-    marker = object()
-    with pytest.warns(DeprecationWarning, match="default="):
-        out = stario_json.dumps(marker, default=str)
-    assert out.startswith('"<object object')
-    with pytest.warns(DeprecationWarning, match="default="):
-        out_bytes = stario_json.dumps_bytes(marker, default=str)
-    assert out_bytes == out.encode()
-
-
-def test_stdlib_codec_construction_warns() -> None:
-    with pytest.warns(DeprecationWarning, match="StdlibJsonCodec"):
-        stario_json.StdlibJsonCodec()
-
-
 def test_set_codec_rejects_non_callables() -> None:
-    with pytest.raises(TypeError):
-        stario_json.set_codec(lambda _v: b"")  # pyrefly: ignore[bad-argument-type]
     with pytest.raises(TypeError):
         stario_json.set_codec(1, 2)  # pyrefly: ignore[bad-argument-type]
 

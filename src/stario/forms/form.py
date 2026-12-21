@@ -5,11 +5,16 @@ value, `getlist` all of them, in the order the client sent them. A form that
 moves from `method="get"` to `method="post"` keeps the same handler code.
 """
 
+from __future__ import annotations
+
 import asyncio
+import contextlib
 from collections.abc import Callable, Iterable
-from tempfile import SpooledTemporaryFile
 from types import TracebackType
-from typing import Self, overload
+from typing import TYPE_CHECKING, Self, overload
+
+if TYPE_CHECKING:
+    from tempfile import SpooledTemporaryFile
 
 
 async def in_thread[T](fn: Callable[[], T]) -> T:
@@ -22,7 +27,9 @@ async def in_thread[T](fn: Callable[[], T]) -> T:
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        await asyncio.wait({task})
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(task)
         raise
 
 

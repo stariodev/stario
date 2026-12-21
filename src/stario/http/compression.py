@@ -1,8 +1,8 @@
 """HTTP content-coding negotiation and one-shot encoding for precompressed files."""
 
-import zlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
+from types import MappingProxyType
 
 from stario._env import env_int, env_optional_int, env_optional_str
 from stario.exceptions import StarioError
@@ -87,11 +87,11 @@ def _parse_accept_encoding_uncached(accept_encoding: bytes) -> dict[bytes, float
 
 
 @lru_cache(maxsize=64)
-def _parse_accept_encoding_cached(accept_encoding: bytes) -> dict[bytes, float]:
-    return _parse_accept_encoding_uncached(accept_encoding)
+def _parse_accept_encoding_cached(accept_encoding: bytes) -> Mapping[bytes, float]:
+    return MappingProxyType(_parse_accept_encoding_uncached(accept_encoding))
 
 
-def parse_accept_encoding(accept_encoding: str | bytes) -> dict[bytes, float]:
+def parse_accept_encoding(accept_encoding: str | bytes) -> Mapping[bytes, float]:
     """Parse `Accept-Encoding` into lowercased token bytes -> q-value."""
     if isinstance(accept_encoding, str):
         accept_encoding = accept_encoding.encode("latin-1")
@@ -143,21 +143,23 @@ _NONCOMPRESSIBLE_CONTENT_TYPE_PREFIXES = (
     b"video/",
 )
 
-_NONCOMPRESSIBLE_CONTENT_TYPES = (
-    b"application/gzip",
-    b"application/x-gzip",
-    b"application/zip",
-    b"application/x-zip-compressed",
-    b"application/x-7z-compressed",
-    b"application/vnd.rar",
-    b"application/x-rar-compressed",
-    b"application/x-bzip",
-    b"application/x-bzip2",
-    b"application/x-xz",
-    b"application/zstd",
-    b"application/x-zstd",
-    b"font/woff",
-    b"font/woff2",
+_NONCOMPRESSIBLE_CONTENT_TYPES = frozenset(
+    (
+        b"application/gzip",
+        b"application/x-gzip",
+        b"application/zip",
+        b"application/x-zip-compressed",
+        b"application/x-7z-compressed",
+        b"application/vnd.rar",
+        b"application/x-rar-compressed",
+        b"application/x-bzip",
+        b"application/x-bzip2",
+        b"application/x-xz",
+        b"application/zstd",
+        b"application/x-zstd",
+        b"font/woff",
+        b"font/woff2",
+    )
 )
 
 
@@ -167,6 +169,8 @@ def content_type_is_compressible(content_type: bytes) -> bool:
     if not media_type:
         return False
 
+    if media_type.startswith(b"text/") or media_type == b"application/json":
+        return True
     if media_type in _NONCOMPRESSIBLE_CONTENT_TYPES:
         return False
     if media_type == b"image/svg+xml":
@@ -201,7 +205,6 @@ class CompressionConfig:
     """
 
     __slots__ = (
-        "_enabled_encodings",
         "brotli_level",
         "brotli_window_log",
         "gzip_level",
@@ -291,7 +294,6 @@ class CompressionConfig:
         self.gzip_window_bits = gzip_window_bits
         self.stream_window_log = stream_window_log
         self.preference = _normalize_preference(preference)
-        self._enabled_encodings = self.enabled_encodings()
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CompressionConfig):
@@ -329,6 +331,8 @@ def compress_bytes(config: CompressionConfig, encoding: bytes, data: bytes) -> b
     if encoding == b"zstd" and config.zstd_level >= 0:
         return zstd_compress(data, config.zstd_level, config.zstd_window_log or 0)
     if encoding == b"gzip" and config.gzip_level >= 0:
+        import zlib
+
         window = config.gzip_window_bits
         compressor = zlib.compressobj(
             config.gzip_level,

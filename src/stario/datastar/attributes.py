@@ -29,20 +29,19 @@ Rules:
 - `on`, `init` and `effect` take several statements: `data.on("submit",
   at.post(SAVE.href()), "$_edit.close()")` runs them in order.
 - A duration (`delay=`, `debounce=`, `throttle=`, `duration=`) is a string
-  with a unit: `"300ms"` or `"2s"`. A number is the 5.8 form (seconds):
-  it still works and warns.
-  `Debounce("300ms", leading=True)` and `Throttle("1s", trailing=True)` set
-  the edge flags.
+  with a unit: `"300ms"` or `"2s"`. `Debounce("300ms", leading=True)` and
+  `Throttle("1s", trailing=True)` set the edge flags.
 - Datastar Pro attributes (`persist`, `query_string`, `replace_url`, …)
   say so in their docstring. The free Datastar bundle ignores them.
 
 Reference: https://data-star.dev/reference/attributes
 """
 
-from collections.abc import Mapping
-from typing import Literal
+from __future__ import annotations
 
-from stario._deprecate import warn_deprecated
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Literal
+
 from stario.exceptions import StarioError
 from stario.json import dumps as json_dumps
 from stario.markup.escape import escape_attribute_value as escape_attr
@@ -50,8 +49,6 @@ from stario.markup.escape import escape_sq_attribute_value, validate_attribute_k
 from stario.markup.types import Attrs
 from stario_cython.markup import FRAGMENT_CACHE_MAX, fragment_cache, remember_attrs
 
-from ._jsevents import JSEvent
-from ._legacy import legacy_duration
 from .format import (
     Case,
     Debounce,
@@ -59,8 +56,10 @@ from .format import (
     FilterValue,
     SignalValue,
     Throttle,
+    _expand_for_encode,
     check_signal_name,
     debounce_to_string,
+    duration,
     encode_signals,
     expand_signal_paths,
     filter_js,
@@ -68,10 +67,12 @@ from .format import (
     key_case,
     require_mapping,
     signal_attr_key,
-    signal_object,
     throttle_to_string,
     to_kebab_key,
 )
+
+if TYPE_CHECKING:
+    from ._jsevents import JSEvent
 
 # Fragment caches, one per helper (see stario_cython.markup.remember_attrs).
 # A full cache takes no new keys, so the helpers stop looking in it: a call
@@ -82,26 +83,14 @@ _ATTR = fragment_cache()
 _CAP = FRAGMENT_CACHE_MAX
 
 
-def _code(
-    helper: str, statements: tuple[str, ...], expression: str | None = None
-) -> str:
+def _code(helper: str, statements: tuple[str, ...]) -> str:
     """Statements joined into one Datastar expression.
 
     Datastar runs an attribute value as one function body, so `; ` keeps the
-    statements apart and runs them in order. `expression=` is the 5.8
-    keyword for one statement: it still works and warns.
+    statements apart and runs them in order.
     """
-    if expression is not None:
-        if statements:
-            raise StarioError(
-                f"data.{helper}() takes statements or expression=, not both",
-                help_text="Pass every statement as an argument and drop expression=.",
-            )
-        warn_deprecated(
-            f"data.{helper}(expression=...)",
-            "pass the statement as an argument, without the keyword",
-        )
-        return expression
+    if len(statements) == 1:
+        return statements[0]
     if not statements:
         raise StarioError(
             f"data.{helper}() needs at least one statement",
@@ -113,20 +102,27 @@ def _code(
     return "; ".join(statements)
 
 
+def _reject_double_underscore(
+    helper: str, name: str, value: str, help_text: str
+) -> None:
+    if "__" in value:
+        raise StarioError(
+            f"data.{helper}() {name} {value!r} has '__'",
+            context={"helper": helper, "name": value},
+            help_text=help_text,
+        )
+
+
 def _reject_uppercase_key(helper: str, key: str, alternative: str) -> None:
     """Key-form attributes travel in the attribute name, which HTML lowercases."""
-    if "__" in key:
-        # Datastar reads everything after `__` as modifiers, so a name with
-        # it would silently change how the attribute works.
-        raise StarioError(
-            f"data.{helper}() name {key!r} has '__'",
-            context={"helper": helper, "name": key},
-            help_text=(
-                "'__' starts a Datastar modifier in an attribute name, so the "
-                f"rest would change how the attribute works. Use {alternative}, "
-                "where the name is a JavaScript object key."
-            ),
-        )
+    _reject_double_underscore(
+        helper,
+        "name",
+        key,
+        "'__' starts a Datastar modifier in an attribute name, so the "
+        f"rest would change how the attribute works. Use {alternative}, "
+        "where the name is a JavaScript object key.",
+    )
     if any(c.isupper() for c in key):
         raise StarioError(
             f"data.{helper}() cannot use a name with uppercase letters: {key!r}",
@@ -139,8 +135,22 @@ def _reject_uppercase_key(helper: str, key: str, alternative: str) -> None:
         )
 
 
-def _reject_uppercase_modifier(helper: str, modifier: str, value: str) -> None:
-    if any(c.isupper() for c in value):
+def _validate_modifier(
+    helper: str,
+    modifier: str,
+    value: str,
+    *,
+    reject_uppercase: bool = False,
+) -> str:
+    validate_attribute_key(value)
+    _reject_double_underscore(
+        helper,
+        modifier,
+        value,
+        "'__' starts a Datastar modifier in an attribute name, so a modifier "
+        "value cannot contain '__'.",
+    )
+    if reject_uppercase and any(c.isupper() for c in value):
         raise StarioError(
             f"data.{helper}() {modifier}={value!r} cannot carry uppercase letters",
             context={"helper": helper, "modifier": modifier, "value": value},
@@ -149,6 +159,7 @@ def _reject_uppercase_modifier(helper: str, modifier: str, value: str) -> None:
                 "browser lowercases before Datastar reads it."
             ),
         )
+    return value
 
 
 def _timing(
@@ -158,7 +169,7 @@ def _timing(
 ) -> list[str]:
     modifiers: list[str] = []
     if delay is not None:
-        modifiers.append("delay." + legacy_duration(delay, "delay"))
+        modifiers.append("delay." + duration(delay, "delay"))
     if debounce is not None:
         modifiers.append(debounce_to_string(debounce))
     if throttle is not None:
@@ -191,6 +202,32 @@ class DatastarAttributes:
         self.prefix = prefix if prefix.endswith("-") else prefix + "-"
         # Every helper writes the prefix into an attribute name.
         validate_attribute_key(self.prefix)
+
+    def _expr(self, name: str, expression: str) -> Attrs:
+        return Attrs(f' {self.prefix}{name}="{escape_attr(expression)}"')
+
+    def _mapping(self, name: str, mapping: dict[str, str]) -> Attrs:
+        return Attrs(f' {self.prefix}{name}="{escape_attr(js_object(mapping))}"')
+
+    def _signal_attr(self, name: str, signal_name: str) -> Attrs:
+        check_signal_name(signal_name)
+        return Attrs(f' {self.prefix}{name}="{escape_attr(signal_name)}"')
+
+    def _mod_key(self, name: str, modifiers: list[str]) -> str:
+        if modifiers:
+            return f"{self.prefix}{name}__{'__'.join(modifiers)}"
+        return self.prefix + name
+
+    def _filter_attr(
+        self,
+        key: str,
+        include: FilterValue | None,
+        exclude: FilterValue | None,
+    ) -> Attrs:
+        filters = filter_js(include, exclude)
+        if filters is None:
+            return Attrs(f" {key}")
+        return Attrs(f' {key}="{escape_attr(filters)}"')
 
     def attr(self, key: str, expression: str) -> Attrs:
         """Set one HTML attribute from a reactive expression.
@@ -226,7 +263,7 @@ class DatastarAttributes:
         # Attrs(' data-attr="{'open':$sidebarOpen}"')
         ```
         """
-        return Attrs(f' {self.prefix}attr="{escape_attr(js_object(mapping))}"')
+        return self._mapping("attr", mapping)
 
     def bind(
         self,
@@ -253,16 +290,12 @@ class DatastarAttributes:
         else:
             cache_key = ()
         check_signal_name(signal_name)
-        if prop is not None:
-            validate_attribute_key(prop)
-            _reject_uppercase_modifier("bind", "prop", prop)
-        if event is not None:
-            validate_attribute_key(event)
-            _reject_uppercase_modifier("bind", "event", event)
         modifiers = ""
         if prop is not None:
+            _validate_modifier("bind", "prop", prop, reject_uppercase=True)
             modifiers += f"__prop.{prop}"
         if event is not None:
+            _validate_modifier("bind", "event", event, reject_uppercase=True)
             modifiers += f"__event.{event}"
         text = f' {self.prefix}bind{modifiers}="{escape_attr(signal_name)}"'
         return remember_attrs(_BIND, cache_key, text) if cache_key else Attrs(text)
@@ -276,16 +309,14 @@ class DatastarAttributes:
         ```
         """
         validate_attribute_key(name)
-        if "__" in name:
-            raise StarioError(
-                f"data.class_() name {name!r} has '__'",
-                context={"helper": "class_", "name": name},
-                help_text=(
-                    "'__' starts a Datastar modifier in an attribute name. Use "
-                    "data.classes({name: expression}), where the name is a "
-                    "JavaScript object key."
-                ),
-            )
+        _reject_double_underscore(
+            "class_",
+            "name",
+            name,
+            "'__' starts a Datastar modifier in an attribute name. Use "
+            "data.classes({name: expression}), where the name is a "
+            "JavaScript object key.",
+        )
         key, case = key_case(name)
         if case is not None:
             key = f"{key}__case.{case}"
@@ -299,7 +330,7 @@ class DatastarAttributes:
         # Attrs(' data-class="{'loading':$pending}"')
         ```
         """
-        return Attrs(f' {self.prefix}class="{escape_attr(js_object(mapping))}"')
+        return self._mapping("class", mapping)
 
     def computed(self, key: str, expression: str) -> Attrs:
         """Create one computed signal from a reactive expression.
@@ -330,9 +361,9 @@ class DatastarAttributes:
         tree = expand_signal_paths(
             {name: f"() => ({expr})" for name, expr in mapping.items()}
         )
-        return Attrs(f' {self.prefix}computed="{escape_attr(js_object(tree))}"')
+        return self._mapping("computed", tree)
 
-    def effect(self, *statements: str, expression: str | None = None) -> Attrs:
+    def effect(self, *statements: str) -> Attrs:
         """Run statements when the element initializes and when a signal they read changes.
 
         ```python
@@ -340,12 +371,7 @@ class DatastarAttributes:
         # Attrs(' data-effect="el.focus()"')
         ```
         """
-        expression = (
-            statements[0]
-            if len(statements) == 1 and expression is None
-            else _code("effect", statements, expression)
-        )
-        return Attrs(f' {self.prefix}effect="{escape_attr(expression)}"')
+        return self._expr("effect", _code("effect", statements))
 
     def ignore(self, self_only: bool = False) -> Attrs:
         """Skip Datastar processing for this element or subtree.
@@ -380,13 +406,11 @@ class DatastarAttributes:
         # Attrs(' data-indicator="saving"')
         ```
         """
-        check_signal_name(signal_name)
-        return Attrs(f' {self.prefix}indicator="{escape_attr(signal_name)}"')
+        return self._signal_attr("indicator", signal_name)
 
     def init(
         self,
         *statements: str,
-        expression: str | None = None,  # 5.8 keyword, deprecated
         delay: Duration | None = None,
         view_transition: bool = False,
     ) -> Attrs:
@@ -400,17 +424,13 @@ class DatastarAttributes:
         # Attrs(' data-init__delay.200ms__viewtransition="setup()"')
         ```
         """
-        expression = (
-            statements[0]
-            if len(statements) == 1 and expression is None
-            else _code("init", statements, expression)
-        )
+        expression = _code("init", statements)
         # No cache: building this costs no more than a lookup would.
         if delay is None and not view_transition:
-            return Attrs(f' {self.prefix}init="{escape_attr(expression)}"')
+            return self._expr("init", expression)
         key = self.prefix + "init"
         if delay is not None:
-            key += "__delay." + legacy_duration(delay, "delay")
+            key += "__delay." + duration(delay, "delay")
         if view_transition:
             key += "__viewtransition"
         return Attrs(f' {key}="{escape_attr(expression)}"')
@@ -432,20 +452,13 @@ class DatastarAttributes:
         # data-json-signals__terse="{'include':'^(?:email|password)(?:\\\\.|$)'}"
         ```
         """
-        filters = filter_js(include, exclude)
-        if terse:
-            key = self.prefix + "json-signals__terse"
-        else:
-            key = self.prefix + "json-signals"
-        if filters is None:
-            return Attrs(f" {key}")
-        return Attrs(f' {key}="{escape_attr(filters)}"')
+        key = self.prefix + ("json-signals__terse" if terse else "json-signals")
+        return self._filter_attr(key, include, exclude)
 
     def on(
         self,
         event: JSEvent | str,
         *statements: str,
-        expression: str | None = None,  # 5.8 keyword, deprecated
         once: bool = False,
         passive: bool = False,
         capture: bool = False,
@@ -459,7 +472,6 @@ class DatastarAttributes:
         prevent: bool = False,
         stop: bool = False,
         case: Case = "kebab",
-        target: Literal["window", "document", "outside"] | None = None,
     ) -> Attrs:
         """Listen for an event and run the statements in order.
 
@@ -478,15 +490,9 @@ class DatastarAttributes:
         ```
 
         Modifiers have Datastar's names: `window`, `document` and `outside`
-        pick where the listener sits (one at most). `target=` is the
-        deprecated spelling of the same three.
+        pick where the listener sits (one at most).
         """
-        # One statement is the common call: no join.
-        expression = (
-            statements[0]
-            if len(statements) == 1 and expression is None
-            else _code("on", statements, expression)
-        )
+        expression = _code("on", statements)
         if (
             not once
             and not passive
@@ -501,7 +507,6 @@ class DatastarAttributes:
             and not prevent
             and not stop
             and case == "kebab"
-            and target is None
         ):
             # No modifiers: no cache. Building this costs about what a lookup
             # costs, and per-row expressions (a URL with an id) would fill it.
@@ -510,23 +515,7 @@ class DatastarAttributes:
                 validate_attribute_key(event)
                 return Attrs(f' {self.prefix}on:{event}="{escape_attr(expression)}"')
             cache_key: tuple[object, ...] = ()
-        elif (
-            len(_ON) >= _CAP
-            or target is not None
-            or (delay is not None and type(delay) is not str)
-            or (
-                debounce is not None
-                and type(debounce) is not str
-                and type(debounce) is not Debounce
-            )
-            or (
-                throttle is not None
-                and type(throttle) is not str
-                and type(throttle) is not Throttle
-            )
-        ):
-            # Full, or a deprecated form: a number or tuple duration (250
-            # and 250.0 hash alike) or target=. Built each call, so it warns.
+        elif len(_ON) >= _CAP:
             cache_key = ()
         else:
             cache_key = (
@@ -546,7 +535,6 @@ class DatastarAttributes:
                 prevent,
                 stop,
                 case,
-                target,
             )
             try:
                 hit = _ON.get(cache_key)
@@ -567,20 +555,6 @@ class DatastarAttributes:
             )
         validate_attribute_key(event)
 
-        if target is not None:
-            validate_attribute_key(target)
-            warn_deprecated(f"data.on(target={target!r})", f"write {target}=True")
-            if target == "window":
-                window = True
-            elif target == "document":
-                document = True
-            elif target == "outside":
-                outside = True
-            else:
-                raise StarioError(
-                    f"Unknown data.on target: {target!r}",
-                    help_text="Write window=True, document=True or outside=True.",
-                )
         if window + document + outside > 1:
             raise StarioError(
                 "data.on() takes one of window, document and outside",
@@ -612,25 +586,20 @@ class DatastarAttributes:
         if view_transition:
             modifiers.append("viewtransition")
 
-        kebab_event = to_kebab_key(event)
         if case != "kebab":
-            validate_attribute_key(case)
-            modifiers.append("case." + case)
+            kebab_event = to_kebab_key(event)
+            modifiers.append("case." + _validate_modifier("on", "case", case))
         else:
             # `myEvent` has to travel as `my-event__case.camel`: the HTML
             # parser lowercases the key and Datastar's default conversion
             # for `data-on` is kebab.
-            _kebab, inferred = key_case(event)
+            spelled, inferred = key_case(event)
+            kebab_event = to_kebab_key(event) if inferred is None else spelled
             if inferred is not None:
                 modifiers.append("case." + inferred)
 
-        if modifiers:
-            text = (
-                f' {self.prefix}on:{kebab_event}__{"__".join(modifiers)}="'
-                f'{escape_attr(expression)}"'
-            )
-        else:
-            text = f' {self.prefix}on:{kebab_event}="{escape_attr(expression)}"'
+        key = self._mod_key(f"on:{kebab_event}", modifiers)
+        text = f' {key}="{escape_attr(expression)}"'
         if not cache_key:
             return Attrs(text)
         return remember_attrs(_ON, cache_key, text)
@@ -638,7 +607,6 @@ class DatastarAttributes:
     def on_intersect(
         self,
         *statements: str,
-        expression: str | None = None,  # 5.8 keyword, deprecated
         threshold: float | Literal["half", "full"] | str | None = None,
         once: bool = False,
         exit: bool = False,
@@ -654,19 +622,17 @@ class DatastarAttributes:
         # Attrs(' data-on-intersect__threshold.25__once__viewtransition="load()"')
         ```
         """
-        expression = (
-            statements[0]
-            if len(statements) == 1 and expression is None
-            else _code("on_intersect", statements, expression)
-        )
+        expression = _code("on_intersect", statements)
         modifiers: list[str] = []
         if threshold is not None:
             if isinstance(threshold, str):
                 if threshold in ("half", "full"):
                     modifiers.append(threshold)
                 else:
-                    validate_attribute_key(threshold)
-                    modifiers.append("threshold." + threshold)
+                    modifiers.append(
+                        "threshold."
+                        + _validate_modifier("on_intersect", "threshold", threshold)
+                    )
             elif 0.0 <= threshold <= 1.0:
                 modifiers.append(f"threshold.{round(threshold * 100)}")
             else:
@@ -689,17 +655,12 @@ class DatastarAttributes:
         if view_transition:
             modifiers.append("viewtransition")
 
-        if modifiers:
-            return Attrs(
-                f' {self.prefix}on-intersect__{"__".join(modifiers)}="'
-                f'{escape_attr(expression)}"'
-            )
-        return Attrs(f' {self.prefix}on-intersect="{escape_attr(expression)}"')
+        key = self._mod_key("on-intersect", modifiers)
+        return Attrs(f' {key}="{escape_attr(expression)}"')
 
     def on_interval(
         self,
         *statements: str,
-        expression: str | None = None,  # 5.8 keyword, deprecated
         duration: Duration = "1s",
         leading: bool = False,
         view_transition: bool = False,
@@ -714,15 +675,11 @@ class DatastarAttributes:
         # Attrs(' data-on-interval__duration.2s.leading="tick()"')
         ```
         """
-        expression = (
-            statements[0]
-            if len(statements) == 1 and expression is None
-            else _code("on_interval", statements, expression)
-        )
+        expression = _code("on_interval", statements)
         key = self.prefix + "on-interval"
         if duration != "1s" or leading:
             # "1s" is Datastar's default, so it stays out of the name.
-            key += "__duration." + legacy_duration(duration, "duration")
+            key += "__duration." + _validate_duration(duration, "duration")
             if leading:
                 key += ".leading"
         if view_transition:
@@ -732,7 +689,6 @@ class DatastarAttributes:
     def on_signal_patch(
         self,
         *statements: str,
-        expression: str | None = None,  # 5.8 keyword, deprecated
         delay: Duration | None = None,
         debounce: Duration | Debounce | None = None,
         throttle: Duration | Throttle | None = None,
@@ -747,16 +703,8 @@ class DatastarAttributes:
         # data-on-signal-patch-filter="{'include':'^(?:draft)(?:\\\\.|$)'}"
         ```
         """
-        expression = (
-            statements[0]
-            if len(statements) == 1 and expression is None
-            else _code("on_signal_patch", statements, expression)
-        )
-        modifiers = _timing(delay, debounce, throttle)
-        if modifiers:
-            key = f"{self.prefix}on-signal-patch__{'__'.join(modifiers)}"
-        else:
-            key = self.prefix + "on-signal-patch"
+        expression = _code("on_signal_patch", statements)
+        key = self._mod_key("on-signal-patch", _timing(delay, debounce, throttle))
 
         filters = filter_js(include, exclude)
         if filters is not None:
@@ -776,7 +724,7 @@ class DatastarAttributes:
         ```
         """
         value = attrs if isinstance(attrs, str) else " ".join(attrs)
-        return Attrs(f' {self.prefix}preserve-attr="{escape_attr(value)}"')
+        return self._expr("preserve-attr", value)
 
     def ref(self, signal_name: str) -> Attrs:
         """Store the current element in a signal.
@@ -786,8 +734,7 @@ class DatastarAttributes:
         # Attrs(' data-ref="searchInput"')
         ```
         """
-        check_signal_name(signal_name)
-        return Attrs(f' {self.prefix}ref="{escape_attr(signal_name)}"')
+        return self._signal_attr("ref", signal_name)
 
     def show(self, expression: str) -> Attrs:
         """Show or hide an element from a boolean expression.
@@ -797,30 +744,7 @@ class DatastarAttributes:
         # Attrs(' data-show="$error != null"')
         ```
         """
-        return Attrs(f' {self.prefix}show="{escape_attr(expression)}"')
-
-    def signal(
-        self,
-        name: str,
-        expression: str,
-        *,
-        if_missing: bool = False,
-    ) -> Attrs:
-        """Deprecated: patch one signal from a Datastar expression.
-
-        `expression` is JavaScript, unlike the values of `data.signals()`, so
-        `data.signal("name", "Bob")` reads a variable named `Bob`. Write
-        `data.signals({"name": "Bob"})` for a value. Removed in 6.0.
-        """
-        warn_deprecated(
-            "data.signal(name, expression)",
-            "write data.signals({name: value}) for a value, or "
-            "data.computed(name, expression) for an expression",
-        )
-        obj = signal_object(name, expression)
-        if if_missing:
-            return Attrs(f' {self.prefix}signals__ifmissing="{escape_attr(obj)}"')
-        return Attrs(f' {self.prefix}signals="{escape_attr(obj)}"')
+        return self._expr("show", expression)
 
     def signals(
         self,
@@ -847,7 +771,7 @@ class DatastarAttributes:
         value = escape_sq_attribute_value(
             encode_signals(
                 json_dumps,
-                expand_signal_paths(require_mapping("signals", payload)),
+                _expand_for_encode(require_mapping("signals", payload)),
             ).replace("\\\\", "\\u005c")
         )
         if if_missing:
@@ -874,7 +798,7 @@ class DatastarAttributes:
         # Attrs(' data-style="{'opacity':$visible ? '1' : '0'}"')
         ```
         """
-        return Attrs(f' {self.prefix}style="{escape_attr(js_object(mapping))}"')
+        return self._mapping("style", mapping)
 
     def text(self, expression: str) -> Attrs:
         """Bind text content to a Datastar expression.
@@ -884,7 +808,7 @@ class DatastarAttributes:
         # Attrs(' data-text="$greeting"')
         ```
         """
-        return Attrs(f' {self.prefix}text="{escape_attr(expression)}"')
+        return self._expr("text", expression)
 
     # --- Datastar Pro attributes: the free bundle ignores them --------------
 
@@ -896,7 +820,7 @@ class DatastarAttributes:
         # Attrs(' data-animate="$x"')
         ```
         """
-        return Attrs(f' {self.prefix}animate="{escape_attr(expression)}"')
+        return self._expr("animate", expression)
 
     def custom_validity(self, expression: str) -> Attrs:
         """Set a custom validity message. **Datastar Pro.**
@@ -906,7 +830,7 @@ class DatastarAttributes:
         # Attrs(' data-custom-validity="$msg"')
         ```
         """
-        return Attrs(f' {self.prefix}custom-validity="{escape_attr(expression)}"')
+        return self._expr("custom-validity", expression)
 
     def match_media(self, signal_name: str, expression: str) -> Attrs:
         """Sync a signal with `matchMedia`. **Datastar Pro.**
@@ -945,7 +869,7 @@ class DatastarAttributes:
                 f' {self.prefix}on-raf__{throttle_to_string(throttle)}="'
                 f'{escape_attr(expression)}"'
             )
-        return Attrs(f' {self.prefix}on-raf="{escape_attr(expression)}"')
+        return self._expr("on-raf", expression)
 
     def on_resize(
         self,
@@ -961,13 +885,8 @@ class DatastarAttributes:
         # Attrs(' data-on-resize__debounce.50ms__throttle.100ms="layout()"')
         ```
         """
-        modifiers = _timing(None, debounce, throttle)
-        if modifiers:
-            return Attrs(
-                f' {self.prefix}on-resize__{"__".join(modifiers)}="'
-                f'{escape_attr(expression)}"'
-            )
-        return Attrs(f' {self.prefix}on-resize="{escape_attr(expression)}"')
+        key = self._mod_key("on-resize", _timing(None, debounce, throttle))
+        return Attrs(f' {key}="{escape_attr(expression)}"')
 
     def persist(
         self,
@@ -984,9 +903,8 @@ class DatastarAttributes:
         # data-persist:prefs__session="{'include':'^(?:draft)(?:\\\\.|$)'}"
         ```
         """
-        filters = filter_js(include, exclude)
         if storage_key is not None:
-            validate_attribute_key(storage_key)
+            _validate_modifier("persist", "storage_key", storage_key)
         key = (
             self.prefix + "persist"
             if storage_key is None
@@ -994,9 +912,7 @@ class DatastarAttributes:
         )
         if session:
             key += "__session"
-        if filters is None:
-            return Attrs(f" {key}")
-        return Attrs(f' {key}="{escape_attr(filters)}"')
+        return self._filter_attr(key, include, exclude)
 
     def query_string(
         self,
@@ -1018,15 +934,9 @@ class DatastarAttributes:
             modifiers.append("filter")
         if history:
             modifiers.append("history")
-
-        if modifiers:
-            key = f"{self.prefix}query-string__{'__'.join(modifiers)}"
-        else:
-            key = self.prefix + "query-string"
-        filters = filter_js(include, exclude)
-        if filters is None:
-            return Attrs(f" {key}")
-        return Attrs(f' {key}="{escape_attr(filters)}"')
+        return self._filter_attr(
+            self._mod_key("query-string", modifiers), include, exclude
+        )
 
     def replace_url(self, expression: str) -> Attrs:
         """Replace the current browser URL. **Datastar Pro.**
@@ -1039,7 +949,7 @@ class DatastarAttributes:
         # Attrs(' data-replace-url="`/page/${$page}`"')
         ```
         """
-        return Attrs(f' {self.prefix}replace-url="{escape_attr(expression)}"')
+        return self._expr("replace-url", expression)
 
     def scroll_into_view(
         self,
@@ -1058,17 +968,21 @@ class DatastarAttributes:
         """
         modifiers: list[str] = []
         if behavior is not None:
-            modifiers.append(validate_attribute_key(behavior))
+            modifiers.append(
+                _validate_modifier("scroll_into_view", "behavior", behavior)
+            )
         if horizontal is not None:
-            modifiers.append("h" + validate_attribute_key(horizontal))
+            modifiers.append(
+                "h" + _validate_modifier("scroll_into_view", "horizontal", horizontal)
+            )
         if vertical is not None:
-            modifiers.append("v" + validate_attribute_key(vertical))
+            modifiers.append(
+                "v" + _validate_modifier("scroll_into_view", "vertical", vertical)
+            )
         if focus:
             modifiers.append("focus")
 
-        if modifiers:
-            return Attrs(f" {self.prefix}scroll-into-view__{'__'.join(modifiers)}")
-        return Attrs(f" {self.prefix}scroll-into-view")
+        return Attrs(f" {self._mod_key('scroll-into-view', modifiers)}")
 
     def view_transition(self, expression: str) -> Attrs:
         """Set `view-transition-name`. **Datastar Pro.**
@@ -1078,7 +992,9 @@ class DatastarAttributes:
         # Attrs(' data-view-transition="$id"')
         ```
         """
-        return Attrs(f' {self.prefix}view-transition="{escape_attr(expression)}"')
+        return self._expr("view-transition", expression)
 
+
+_validate_duration = duration
 
 data = DatastarAttributes()

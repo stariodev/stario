@@ -952,51 +952,6 @@ def test_a_control_character_in_a_cookie_is_refused_on_every_python(bad: str) ->
         jar.set("n", bad, domain="a.test")
 
 
-def test_the_old_xxh64_module_warns_at_the_callers_line() -> None:
-    import warnings
-
-    from stario_cython.codecs import xxh64 as current
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        from stario_cython.xxh64 import xxh64
-    assert xxh64 is current
-    (warning,) = [w for w in caught if w.category is DeprecationWarning]
-    assert warning.filename == __file__
-    assert "stario_cython.codecs" in str(warning.message)
-    assert xxh64(b"abc").hexdigest() == current(b"abc").hexdigest()
-
-
-@pytest.mark.parametrize(
-    ("module", "name"),
-    [
-        ("stario.datastar.format", "legacy_duration"),
-        ("stario.datastar.format", "legacy_duration_ms"),
-        ("stario.datastar.format", "warn_deprecated"),
-        ("stario.testing.encode", "parse_set_cookie_headers"),
-        ("stario.testing.encode", "FileData"),
-        ("stario.testing.encode", "FormData"),
-        ("stario.testing.encode", "QueryParamInput"),
-        ("stario.testing.cookies", "morsels_from_lines"),
-        ("stario.testing.types", "Headers"),
-    ],
-)
-def test_a_name_the_59_module_had_still_resolves_and_warns(
-    module: str, name: str
-) -> None:
-    import importlib
-    import warnings
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        value = getattr(importlib.import_module(module), name)
-    assert value is not None
-    named = [w for w in caught if f"{module}.{name}" in str(w.message)]
-    assert named, [str(w.message) for w in caught]
-    assert all(w.category is DeprecationWarning for w in named)
-    assert "Removed in 6.0" in str(named[0].message)
-
-
 async def test_a_connection_the_client_ended_with_goaway_takes_no_new_stream() -> None:
     """Found by Hypothesis: a window overflow makes nghttp2 send GOAWAY
     (FLOW_CONTROL_ERROR). The connection is then not usable, at once."""

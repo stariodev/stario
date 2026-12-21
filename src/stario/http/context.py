@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, overload
 
@@ -132,7 +131,6 @@ class Context(Protocol):
         ...
 
 
-@dataclass(slots=True)
 class _Alive[T]:
     """Connection lifecycle helper bound to a request context.
 
@@ -152,13 +150,24 @@ class _Alive[T]:
     ours to swallow. ``async with`` around the source loop covers the body.
     """
 
-    c: Context
-    source: AsyncIterable[T] | None = None
-    expired: bool = False
-    _task: asyncio.Task[Any] | None = None
-    _futures: tuple[asyncio.Future[None], ...] = ()
-    _armed: bool = False
-    _cancelling: int = 0
+    __slots__ = (
+        "_armed",
+        "_cancelling",
+        "_futures",
+        "_task",
+        "c",
+        "expired",
+        "source",
+    )
+
+    def __init__(self, c: Context, source: AsyncIterable[T] | None = None) -> None:
+        self.c = c
+        self.source = source
+        self.expired = False
+        self._task: asyncio.Task[Any] | None = None
+        self._futures: tuple[asyncio.Future[None], ...] = ()
+        self._armed = False
+        self._cancelling = 0
 
     async def __aiter__(self) -> AsyncIterator[T]:
         if self.source is None:

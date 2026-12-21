@@ -10,10 +10,22 @@ H1 vs H2 is chosen once (TLS ALPN or the cleartext H2 preface). Timeouts:
 ``Connections.sweep`` compares stored deadlines once a second.
 """
 
+cimport cython
+
 import asyncio
 import logging
 from collections import deque
 from threading import Lock
+
+from stario_cython.exchange import (
+    Connections as _Connections,
+    bind_loop_connections as _bind_loop_connections,
+    loop_connections as _loop_connections,
+)
+
+globals()["Connections"] = _Connections
+globals()["bind_loop_connections"] = _bind_loop_connections
+globals()["loop_connections"] = _loop_connections
 
 from libc.stddef cimport size_t
 from libc.stdint cimport int32_t, uint8_t, uint16_t, uint32_t, uint64_t
@@ -53,6 +65,8 @@ from stario.http.request import (
 from stario_cython.exchange cimport (
     ABORT_TOO_LARGE,
     BODY_LIMIT_MAX,
+    CLEANUP_OFF,
+    CLEANUP_SWEEP,
     SMALL_BODY,
     PATH_BAD,
     PATH_HAS_PCT,
@@ -60,6 +74,7 @@ from stario_cython.exchange cimport (
     PATH_REDIRECT,
     AppState,
     CRouter,
+    Connections,
     HttpConnection,
     Headers,
     Ticked,
@@ -80,52 +95,18 @@ from stario_cython.exchange cimport (
     scan_request_path,
     _status_line,
 )
+from stario_cython.exchange import (
+    Connections as _Connections,
+    bind_loop_connections as _bind_loop_connections,
+    loop_connections as _loop_connections,
+)
+
+globals()["Connections"] = _Connections
+globals()["bind_loop_connections"] = _bind_loop_connections
+globals()["loop_connections"] = _loop_connections
 
 cdef extern from *:
     """
-    #include <stdio.h>
-    #include <time.h>
-
-    /* Wall-clock second for the Date header. The coarse clock is a few ns
-       (no syscall); macOS has no coarse variant, and the plain one is ~30 ns.
-       Windows has no clock_gettime; time() reads the system time without a
-       kernel transition. ``long long``: Windows ``long`` is 32 bits. */
-    static long long stario_wall_second(void) {
-    #if defined(_WIN32)
-        return (long long)time(NULL);
-    #else
-        struct timespec ts;
-    #if defined(CLOCK_REALTIME_COARSE)
-        clock_gettime(CLOCK_REALTIME_COARSE, &ts);
-    #else
-        clock_gettime(CLOCK_REALTIME, &ts);
-    #endif
-        return (long long)ts.tv_sec;
-    #endif
-    }
-
-    /* ``date: Tue, 18 Aug 2026 00:00:00 GMT\\r\\n`` (RFC 9110 IMF-fixdate). */
-    static int stario_date_line(long long second, char* out, size_t cap) {
-        static const char days[] = "SunMonTueWedThuFriSat";
-        static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-        struct tm parts;
-        time_t t = (time_t)second;
-    #if defined(_WIN32)
-        if (gmtime_s(&parts, &t) != 0) {
-            return -1;
-        }
-    #else
-        if (gmtime_r(&t, &parts) == NULL) {
-            return -1;
-        }
-    #endif
-        return snprintf(
-            out, cap, "date: %.3s, %02d %.3s %04d %02d:%02d:%02d GMT\\r\\n",
-            days + parts.tm_wday * 3, parts.tm_mday, months + parts.tm_mon * 3,
-            parts.tm_year + 1900, parts.tm_hour, parts.tm_min, parts.tm_sec
-        );
-    }
-
     /* glibc only. Keeps 128 KiB - 64 MiB buffers (bodies, compressor
        scratch, compressed output) on the heap instead of mmap/munmap per
        allocation, and stops the heap top being trimmed back after each
@@ -147,8 +128,6 @@ cdef extern from *:
     #endif
     """
     void stario_malloc_tune() noexcept
-    long long stario_wall_second() noexcept nogil
-    int stario_date_line(long long second, char* out, size_t cap) noexcept nogil
 from stario_cython.llhttp cimport *
 from stario_cython.nghttp2 cimport (
     ssize_t,
@@ -433,8 +412,6 @@ cdef bytes H1_OVERLOADED = (
     b"retry-after: 1\r\n"
     b"\r\n"
 )
-cdef int CLEANUP_OFF = 0
-cdef int CLEANUP_SWEEP = 1
 
 cdef object METH_DELETE = "DELETE"
 cdef object METH_GET = "GET"
@@ -787,268 +764,7 @@ cdef int _h2_send_data(
     return proto._h2_send_data_frame(frame, framehd, length, source)
 
 
-cdef class Connections:
-    """One event loop's live connections, their timeout tick, and the clock.
-
-    The ``Server`` creates one per loop and hands it to every protocol on
-    that loop. It is the only thing that reads a clock:
-
-    - ``tick()`` runs from one ``loop.call_later`` handle while a connection
-      with timeouts exists, reads ``loop.time()`` once, and walks the live
-      list in C comparing stored deadlines (``sweep``). No Task, no wakeup
-      when idle, no Python call per connection.
-    - ``c_date()`` is the ``date: ...\\r\\n`` line for responses: one coarse
-      wall-clock read per call, reformatted only when the second changed.
-      ``pin_date()`` fixes it for tests.
-
-    Nothing here is shared between loops, so nothing is locked. Iterable and
-    sized like the set it replaces.
-
-    The client's connections and request deadlines (``Ticked`` objects) are
-    held in a second list, ``watch()`` / ``unwatch()``: the same tick
-    compares them, and they are not counted, iterated or capped as server
-    connections. ``drain_clients()`` closes the idle ones when the server
-    drains.
-    """
-
-    cdef list _live
-    cdef list _ticked
-    cdef Py_ssize_t _timed
-    cdef object _tick_handle
-    cdef object _loop
-    cdef double _interval
-    # Loop time of the next scheduled tick (``_tick_handle.when()``).
-    cdef double _next_at
-    # ``loop.time()`` at the last tick, for anything that wants a cheap,
-    # slightly stale clock.
-    cdef public double now
-    cdef long long _date_second
-    cdef object _date_line
-    cdef bint _date_fixed
-    # 0 means unlimited; `rejected` counts connections refused at the cap.
-    cdef public Py_ssize_t max_connections
-    cdef public Py_ssize_t rejected
-    # ``Task(coro, loop=..., eager_start=...)`` kwargs, built once per loop
-    # and borrowed by every protocol on it (``_bind_task_kwargs``).
-    cdef object _task_loop
-    cdef dict _task_kw_eager
-    cdef dict _task_kw_lazy
-
-    def __cinit__(self):
-        self._live = []
-        self._ticked = []
-        self._timed = 0
-        self._tick_handle = None
-        self._loop = None
-        self._interval = 1.0
-        self._next_at = 0.0
-        self.now = 0.0
-        self._date_second = -1
-        self._date_line = b""
-        self._date_fixed = False
-        self.max_connections = 0
-        self.rejected = 0
-        self._task_loop = None
-        self._task_kw_eager = None
-        self._task_kw_lazy = None
-
-    def __init__(self, *, sweep_interval=1.0, max_connections=0, date=None):
-        interval = float(sweep_interval)
-        if interval < 0.001:
-            interval = 0.001
-        self._interval = interval
-        self.max_connections = max(int(max_connections), 0)
-        if date is not None:
-            self.pin_date(date)
-
-    def pin_date(self, bytes line not None):
-        """Serve ``line`` (``date: ...\\r\\n``) on every response; tests only."""
-        if not line.endswith(b"\r\n"):
-            raise ValueError("date line must end with CRLF")
-        self._date_line = line
-        self._date_fixed = True
-
-    cdef inline object c_date(self):
-        cdef long long second
-        if self._date_fixed:
-            return self._date_line
-        second = stario_wall_second()
-        if second != self._date_second:
-            self._refresh_date(second)
-        return self._date_line
-
-    cdef void _refresh_date(self, long long second):
-        cdef char buf[48]
-        cdef int n = stario_date_line(second, buf, sizeof(buf))
-        if n > 0 and n < <int>sizeof(buf):
-            self._date_line = PyBytes_FromStringAndSize(buf, n)
-            self._date_second = second
-
-    @property
-    def date_line(self):
-        """The current ``date: ...\\r\\n`` line."""
-        return self.c_date()
-
-    def add(self, proto):
-        if not isinstance(proto, CHttpProtocol):
-            raise TypeError("Connections holds HttpProtocol objects")
-        self._connection_opened(<CHttpProtocol>proto)
-
-    def discard(self, proto):
-        if isinstance(proto, CHttpProtocol):
-            self._connection_closed(<CHttpProtocol>proto)
-
-    def __len__(self):
-        return len(self._live)
-
-    def __iter__(self):
-        # A snapshot: a close inside the loop body unregisters from the list.
-        return iter(list(self._live))
-
-    def __contains__(self, proto):
-        cdef Py_ssize_t i
-        if not isinstance(proto, CHttpProtocol):
-            return False
-        i = (<CHttpProtocol>proto)._live_index
-        return i >= 0 and i < len(self._live) and self._live[i] is proto
-
-    def __bool__(self):
-        return len(self._live) > 0
-
-    @property
-    def sweep_interval(self):
-        return self._interval
-
-    @property
-    def sweeping(self):
-        """True while a tick is scheduled (a connection with timeouts exists)."""
-        return self._tick_handle is not None
-
-    def watch(self, Ticked entry not None, loop):
-        """Compare ``entry``'s deadlines on every tick until ``unwatch``."""
-        if entry._tick_index >= 0:
-            return
-        entry._tick_index = len(self._ticked)
-        self._ticked.append(entry)
-        if self._loop is None:
-            self._loop = loop
-        if self._tick_handle is None:
-            self._schedule()
-        entry.due(self._next_at)
-
-    def unwatch(self, Ticked entry not None):
-        cdef Py_ssize_t i = entry._tick_index
-        cdef Ticked last
-        if i < 0 or i >= len(self._ticked) or self._ticked[i] is not entry:
-            return
-        entry._tick_index = -1
-        entry.unwatched()
-        last = <Ticked>self._ticked[len(self._ticked) - 1]
-        if last is not entry:
-            self._ticked[i] = last
-            last._tick_index = i
-        self._ticked.pop()
-        if self._timed == 0 and not self._ticked and self._tick_handle is not None:
-            self._tick_handle.cancel()
-            self._tick_handle = None
-
-    @property
-    def watched(self):
-        """How many client entries (connections, request deadlines) the tick holds."""
-        return len(self._ticked)
-
-    def drain_clients(self):
-        """The server is draining: client connections close when idle, now or later."""
-        cdef Ticked entry
-        for entry in list(self._ticked):
-            try:
-                entry.drain()
-            except Exception:
-                _log.exception("Draining a client connection failed")
-
-    cpdef void sweep(self, double now):
-        """Compare every connection's stored deadlines to ``now``."""
-        cdef Py_ssize_t i = 0
-        cdef list live = self._live
-        cdef list ticked = self._ticked
-        cdef CHttpProtocol proto
-        cdef Ticked entry
-        cdef double next_tick = now + self._interval
-        self.now = now
-        while i < len(ticked):
-            entry = <Ticked>ticked[i]
-            try:
-                entry.tick(now)
-                if entry._tick_index >= 0:
-                    entry.due(next_tick)
-            except Exception:
-                _log.exception("Timeout sweep failed for a client entry")
-            if i < len(ticked) and ticked[i] is entry:
-                i += 1
-        i = 0
-        # A firing timeout may close the connection, which swaps the last
-        # entry into this slot: only advance when the slot is unchanged.
-        while i < len(live):
-            proto = <CHttpProtocol>live[i]
-            try:
-                proto._check_timeouts(now)
-            except Exception:
-                # One connection's failure must not leave the rest unchecked.
-                _log.exception("Timeout sweep failed for a connection")
-            if i < len(live) and live[i] is proto:
-                i += 1
-
-    def _tick(self):
-        self._tick_handle = None
-        try:
-            self.sweep(self._loop.time())
-        finally:
-            # A failing sweep must not stop every later timeout on this loop.
-            if self._timed > 0 or self._ticked:
-                self._schedule()
-
-    cdef void _schedule(self):
-        self._tick_handle = self._loop.call_later(self._interval, self._tick)
-        self._next_at = self._tick_handle.when()
-
-    cdef void _bind_task_kwargs(self, object loop):
-        """Build the task kwargs for ``loop`` once; later protocols reuse them."""
-        if self._task_loop is not loop:
-            self._task_loop = loop
-            self._task_kw_eager = {"loop": loop, "eager_start": True}
-            self._task_kw_lazy = {"loop": loop, "eager_start": False}
-
-    cdef void _connection_opened(self, CHttpProtocol proto):
-        if proto._live_index >= 0:
-            return
-        proto._live_index = len(self._live)
-        self._live.append(proto)
-        if proto.timeout_cleanup != CLEANUP_SWEEP:
-            return
-        self._timed += 1
-        if self._tick_handle is None:
-            self._loop = proto.loop
-            self._schedule()
-
-    cdef void _connection_closed(self, CHttpProtocol proto):
-        cdef Py_ssize_t i = proto._live_index
-        cdef CHttpProtocol last
-        if i < 0:
-            return
-        proto._live_index = -1
-        last = <CHttpProtocol>self._live[len(self._live) - 1]
-        if last is not proto:
-            self._live[i] = last
-            last._live_index = i
-        self._live.pop()
-        if proto.timeout_cleanup != CLEANUP_SWEEP:
-            return
-        self._timed -= 1
-        if self._timed == 0 and not self._ticked and self._tick_handle is not None:
-            self._tick_handle.cancel()
-            self._tick_handle = None
-
-
+@cython.final
 cdef class _AbandonedAfterClose(Ticked):
     """Handlers of reset streams whose connection closed: cancelled at
     ``deadline`` by the loop's tick (no timer of their own)."""
@@ -1077,43 +793,15 @@ cdef class _AbandonedAfterClose(Ticked):
             self._owner = None
 
 
-_LOOP_ATTRIBUTE = "_stario_connections"
-
-
-def loop_connections(loop):
-    """The ``Connections`` of ``loop``: the server's, or one made on first use.
-
-    Stored on the loop object, so a loop with no server (a script, a job in
-    its own thread) still gets one clock for its client deadlines.
-    """
-    try:
-        return getattr(loop, _LOOP_ATTRIBUTE)
-    except AttributeError:
-        pass
-    connections = Connections()
-    setattr(loop, _LOOP_ATTRIBUTE, connections)
-    return connections
-
-
-def bind_loop_connections(loop, Connections connections not None):
-    """Make ``connections`` the loop's clock for client deadlines, unless it has one."""
-    if getattr(loop, _LOOP_ATTRIBUTE, None) is None:
-        setattr(loop, _LOOP_ATTRIBUTE, connections)
-    return getattr(loop, _LOOP_ATTRIBUTE)
-
-
 cdef class CHttpProtocol(HttpConnection):
     """asyncio connection: socket, parser, pipeline queue, and timeouts."""
 
     cdef llhttp_t* parser
-    cdef public object loop
     cdef object app
     cdef object tracer
     cdef object noop_span
     cdef object compression
     cdef Connections connections
-    # Slot in ``connections``' live list, -1 when not registered.
-    cdef Py_ssize_t _live_index
     # This thread's ``app.tasks`` set, bound once: handler Tasks that did not
     # finish eagerly join it so shutdown drain can await them.
     cdef set _tasks

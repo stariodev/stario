@@ -354,6 +354,10 @@ class TestWriter:
         return self._disconnect is not None and self._disconnect.done()
 
     @property
+    def server_closed(self) -> bool:
+        return False
+
+    @property
     def body(self) -> bytes:
         return bytes(self.buf)
 

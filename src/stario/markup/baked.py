@@ -240,33 +240,39 @@ def _frozen_segment_plan(
     pending: list[str] = []
     segments: list[PlanSegment] = []
 
-    if type(root) is list:
-        for node in cast(list[BakedNode], root):
-            _flatten_node_into_segments(
-                node,
-                pending,
-                segments,
-                builder_qualname=builder_qualname,
-            )
-    else:
-        _flatten_node_into_segments(
-            root,
-            pending,
-            segments,
-            builder_qualname=builder_qualname,
-        )
+    _flatten_node_into_segments(
+        root,
+        pending,
+        segments,
+        builder_qualname=builder_qualname,
+    )
 
     if pending:
         segments.append(SafeString("".join(pending)))
     return tuple(segments)
 
 
-def _raw_collect(tag: str, value: Any, run: list[str], pieces: list[str]) -> None:
+_MAX_RAW_DEPTH = 1000
+
+
+def _raw_collect(
+    tag: str,
+    value: Any,
+    run: list[str],
+    pieces: list[str],
+    depth: int = 0,
+) -> None:
     """One value in a raw-text slot, as `Tag.__call__` treats a literal child.
 
     Text joins the open run, which is checked as one piece. A `SafeString`
     ends the run and goes out verbatim, unchecked. An element raises.
     """
+    if depth > _MAX_RAW_DEPTH:
+        raise StarioError(
+            f"<{tag}> raw text nesting exceeds maximum depth ({_MAX_RAW_DEPTH})",
+            context={"tag": tag, "max_depth": _MAX_RAW_DEPTH},
+            help_text="Flatten deeply nested lists before passing them to a raw-text element.",
+        )
     value_type = type(value)
     if value_type is str:
         run.append(cast(str, value))
@@ -284,7 +290,7 @@ def _raw_collect(tag: str, value: Any, run: list[str], pieces: list[str]) -> Non
         run.append(str(value))
     elif value_type is list:
         for item in cast(list[Any], value):
-            _raw_collect(tag, item, run, pieces)
+            _raw_collect(tag, item, run, pieces, depth + 1)
     else:
         raise StarioError(
             f"<{tag}> holds raw text, not elements",

@@ -72,17 +72,18 @@ def _origin(value: str) -> str:
     return f"{scheme}://{authority}" if authority else ""
 
 
-def _exempt_prefixes(paths: Iterable[str]) -> tuple[bytes, ...]:
+def _exempt_prefixes(paths: Iterable[str]) -> tuple[tuple[bytes, bytes], ...]:
     # Compared with the raw path: the decoded path of `/hooks%2Fx` starts
     # with `/hooks/`, but the router matches it as one segment elsewhere.
-    out: list[bytes] = []
+    out: list[tuple[bytes, bytes]] = []
     for path in paths:
         if not path.startswith("/"):
             raise StarioError(
                 "same_origin exempt paths must start with '/'",
                 context={"path": path},
             )
-        out.append(quote(path.rstrip("/"), safe="/!$&'()*+,;=:@").encode("ascii"))
+        p = quote(path.rstrip("/"), safe="/!$&'()*+,;=:@").encode("ascii")
+        out.append((p, p + b"/"))
     return tuple(out)
 
 
@@ -135,22 +136,28 @@ def same_origin(
     allowed_sites = _FETCH_SITES_OK_SAME_SITE if allow_same_site else _FETCH_SITES_OK
 
     def blocked(req: Request) -> bool:
-        if req.method.upper() in _FETCH_SAFE_METHODS:
+        method = req.method
+        if method in _FETCH_SAFE_METHODS or (
+            not method.isupper() and method.upper() in _FETCH_SAFE_METHODS
+        ):
             return False
         if prefixes:
             raw = req.raw_path
-            if any(raw == p or raw.startswith(p + b"/") for p in prefixes):
-                return False
+            for p, p_slash in prefixes:
+                if raw == p or raw.startswith(p_slash):
+                    return False
         fetch_site = req.headers.get("sec-fetch-site")
-        origin = req.headers.get("origin")
         if fetch_site is not None:
-            cross = fetch_site.lower() not in allowed_sites
-        elif origin is not None:
-            host = req.headers.get("host") or ""
-            cross = origin.strip() == "null" or _authority(origin) != _authority(host)
-        else:
+            if fetch_site in allowed_sites or fetch_site.lower() in allowed_sites:
+                return False
+            origin = req.headers.get("origin")
+            return origin is None or _origin(origin) not in trusted
+        origin = req.headers.get("origin")
+        if origin is None:
             return False
-        return cross and (origin is None or _origin(origin) not in trusted)
+        host = req.headers.get("host") or ""
+        cross = origin.strip() == "null" or _authority(origin) != _authority(host)
+        return cross and _origin(origin) not in trusted
 
     def middleware(handler: Handler) -> Handler:
         async def wrapped(c: Context, w: Writer) -> None:
@@ -188,19 +195,27 @@ def security_headers(
             "security_headers hsts must be >= 0",
             context={"hsts": hsts},
         )
+    from stario_cython.exchange import encode_header_value
+
+    pairs: list[tuple[bytes, bytes]] = [(b"x-content-type-options", b"nosniff")]
+    if frame is not None:
+        pairs.append((b"x-frame-options", frame.encode("ascii")))
+    if referrer is not None:
+        pairs.append((b"referrer-policy", encode_header_value(referrer)))
+    if hsts is not None:
+        pairs.append(
+            (
+                b"strict-transport-security",
+                f"max-age={hsts}; includeSubDomains".encode("ascii"),
+            )
+        )
+    fixed = tuple(pairs)
 
     def middleware(handler: Handler) -> Handler:
         async def wrapped(c: Context, w: Writer) -> None:
-            w.headers.set("x-content-type-options", "nosniff")
-            if frame is not None:
-                w.headers.set("x-frame-options", frame)
-            if referrer is not None:
-                w.headers.set("referrer-policy", referrer)
-            if hsts is not None:
-                w.headers.set(
-                    "strict-transport-security",
-                    f"max-age={hsts}; includeSubDomains",
-                )
+            headers = w.headers
+            for name, value in fixed:
+                headers.unsafe_set(name, value)
             await handler(c, w)
 
         return wrapped

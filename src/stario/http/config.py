@@ -4,11 +4,12 @@ Body and header size defaults for `RequestPolicy` are defined in `request.py`;
 this module re-exports them for env wiring.
 """
 
+from __future__ import annotations
+
 import os
 import warnings
 from collections.abc import Callable
-from pathlib import Path
-from ssl import SSLContext
+from typing import TYPE_CHECKING
 
 from stario._env import (
     env_bool,
@@ -20,7 +21,6 @@ from stario._env import (
     env_str,
 )
 from stario.exceptions import StarioError
-from stario.http.tls import load_tls_context
 
 from .compression import CompressionConfig, compression_config_from_env
 from .request import (
@@ -32,6 +32,10 @@ from .request import (
     DEFAULT_MAX_PIPELINED_REQUESTS,
     DEFAULT_WRITE_TIMEOUT,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from ssl import SSLContext
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -287,6 +291,8 @@ class ServerConfig:
         if ssl is not None:
             self.ssl = ssl
         elif ssl_certfile is not None:
+            from stario.http.tls import load_tls_context
+
             self.ssl = load_tls_context(
                 certfile=ssl_certfile,
                 keyfile=ssl_keyfile,
@@ -295,7 +301,7 @@ class ServerConfig:
             self.ssl = None
 
     @classmethod
-    def from_env(cls) -> "ServerConfig":
+    def from_env(cls) -> ServerConfig:
         """Read `STARIO_*` listen, limit, compression, and shutdown settings."""
         return server_config_from_env()
 

@@ -167,6 +167,7 @@ class RelaySubscription[T]:
             if self.active:
                 raise StarioRuntime("subscription is already active")
             self.generation += 1
+            self.dropped = 0
             # Reused handle: start clean so a prior enter's messages never surface.
             self._items.clear()
             self.loop = loop
@@ -181,6 +182,7 @@ class RelaySubscription[T]:
                     bucket = relay.subs[pat] = {}
                     relay._count_prefix(pat, 1)
                 bucket[self] = None
+                relay._snapshots.pop(pat, None)
         with self._inbox_lock:
             self.active = True
 
@@ -224,12 +226,13 @@ class RelaySubscription[T]:
             self._waiter = waiter
         try:
             return await waiter
-        finally:
+        except BaseException:
             # Clear our slot unless deliver already consumed it (or a newer receive
             # replaced it after a cancellation woke us).
             with self._inbox_lock:
                 if self._waiter is waiter:
                     self._waiter = None
+            raise
 
     def _append_locked(self, msg: Msg[T]) -> None:
         # Inbox policy lives here so deliver() and enqueue() share it.
@@ -266,6 +269,12 @@ class RelaySubscription[T]:
             # Stale delivery for a torn-down / re-registered subscription: drop it.
             if not self.active or self.generation != generation:
                 return
+            waiter = self._waiter
+            if waiter is not None and not self._items:
+                self._waiter = None
+                if not waiter.done():
+                    waiter.set_result(msg)
+                    return
             self._append_locked(msg)
             self._hand_off_locked()
 
@@ -342,7 +351,7 @@ class Relay[T]:
     report delivery failures.
     """
 
-    __slots__ = ("_keys", "_prefix_counts", "_prefixes", "lock", "subs")
+    __slots__ = ("_keys", "_prefix_counts", "_prefixes", "_snapshots", "lock", "subs")
 
     def __init__(self) -> None:
         self.lock = Lock()
@@ -350,6 +359,8 @@ class Relay[T]:
         # keeps insertion order with O(1) add and remove, so N subscribers of
         # one pattern can leave without rebuilding the bucket N times.
         self.subs: dict[str, dict[RelaySubscription[T], None]] = {}
+        # Lazy per-bucket tuple snapshots so publish() scans outside `lock`.
+        self._snapshots: dict[str, tuple[RelaySubscription[T], ...]] = {}
         # Registered `prefix.*` keys by the length of `prefix.`, and those
         # lengths longest first (see _matching_patterns). Guarded by `lock`.
         self._prefix_counts: dict[int, int] = {}
@@ -380,6 +391,7 @@ class Relay[T]:
                 if subs is None:
                     continue
                 subs.pop(subscription, None)
+                self._snapshots.pop(pattern, None)
                 if not subs:
                     # Drop empty buckets so the registry doesn't accumulate dead keys.
                     del self.subs[pattern]
@@ -414,68 +426,87 @@ class Relay[T]:
         except RuntimeError:
             caller_loop = None
 
-        # Snapshot matching subscribers under the lock, then deliver outside it so
-        # set_result / call_soon_threadsafe never run while lock is held.
-        immediate: list[tuple[RelaySubscription[T], int]] = []
-        deferred: list[tuple[RelaySubscription[T], int, AbstractEventLoop]] = []
-        dead: list[RelaySubscription[T]] = []
-
+        # Snapshot matching subscriber tuples under the lock, then scan and
+        # deliver outside it so set_result / call_soon_threadsafe / is_closed
+        # never run while lock is held.
+        buckets: list[tuple[RelaySubscription[T], ...]] = []
         with self.lock:
-            keys = self._keys.get(subject)
-            if keys is None:
-                keys = _matching_patterns(subject, self._prefixes)
-                if len(subject) <= _KEYS_CACHE_CHARS:
-                    if len(self._keys) >= _KEYS_CACHE_SIZE:
-                        self._keys.clear()
-                    self._keys[subject] = keys
+            if not self._prefixes:
+                keys: tuple[str, ...] = (subject, "*")
+            else:
+                cached = self._keys.get(subject)
+                if cached is None:
+                    cached = _matching_patterns(subject, self._prefixes)
+                    if len(subject) <= _KEYS_CACHE_CHARS:
+                        if len(self._keys) >= _KEYS_CACHE_SIZE:
+                            self._keys.clear()
+                        self._keys[subject] = cached
+                keys = cached
             for pattern in keys:
                 subs = self.subs.get(pattern)
                 if not subs:
                     continue
-                # Patterns are de-duplicated at subscribe time, so each subscription
-                # matches at most one of these keys — no per-subject de-dup needed.
-                for subscription in subs:
-                    # Inbox fields (active/loop/generation) are guarded by
-                    # _inbox_lock, not lock. Reading them here is a lock-free
-                    # snapshot; deliver re-validates under _inbox_lock, so a stale
-                    # read only skips, or harmlessly schedules, one delivery.
-                    if not subscription.active:
-                        continue
-                    loop = subscription.loop
-                    if loop is None:
-                        continue
-                    generation = subscription.generation
-                    if loop is caller_loop:
-                        immediate.append((subscription, generation))
-                    elif loop.is_closed():
-                        dead.append(subscription)
-                    else:
-                        deferred.append((subscription, generation, loop))
+                snap = self._snapshots.get(pattern)
+                if snap is None:
+                    snap = tuple(subs)
+                    self._snapshots[pattern] = snap
+                buckets.append(snap)
 
-        # Same-loop subscribers: deliver inline (we are already on their loop).
-        for subscription, generation in immediate:
-            subscription.deliver(msg, generation)
+        if not buckets:
+            return
+
+        deferred: list[tuple[RelaySubscription[T], int, AbstractEventLoop]] | None = (
+            None
+        )
+        dead: list[RelaySubscription[T]] | None = None
+
+        # Patterns are de-duplicated at subscribe time, so each subscription
+        # matches at most one bucket — no per-subject de-dup needed.
+        for snap in buckets:
+            for subscription in snap:
+                # Inbox fields (active/loop/generation) are guarded by
+                # _inbox_lock, not lock. Reading them here is a lock-free
+                # snapshot; deliver re-validates under _inbox_lock, so a stale
+                # read only skips, or harmlessly schedules, one delivery.
+                if not subscription.active:
+                    continue
+                loop = subscription.loop
+                if loop is None:
+                    continue
+                generation = subscription.generation
+                if loop is caller_loop:
+                    subscription.deliver(msg, generation)
+                elif loop.is_closed():
+                    if dead is None:
+                        dead = []
+                    dead.append(subscription)
+                else:
+                    if deferred is None:
+                        deferred = []
+                    deferred.append((subscription, generation, loop))
 
         # Subscribers whose loop has closed are unreachable — reap them.
-        for subscription in dead:
-            self.drop_subscription(subscription)
+        if dead is not None:
+            for subscription in dead:
+                self.drop_subscription(subscription)
 
         # Cross-loop subscribers: buffer here, hop onto the owning loop only
         # when a blocked receive() needs waking (one hop per burst, not per
         # message).
-        for subscription, generation, loop in deferred:
-            if loop.is_closed():
-                self.drop_subscription(subscription)
-                continue
-            if not subscription.enqueue(msg, generation):
-                continue
-            try:
-                loop.call_soon_threadsafe(subscription.wake, generation)
-            except RuntimeError:
-                # Lost a race with loop shutdown; only swallow the closed-loop case.
-                if not loop.is_closed():
-                    raise
-                self.drop_subscription(subscription)
+        if deferred is not None:
+            for subscription, generation, loop in deferred:
+                if loop.is_closed():
+                    self.drop_subscription(subscription)
+                    continue
+                if not subscription.enqueue(msg, generation):
+                    continue
+                try:
+                    loop.call_soon_threadsafe(subscription.wake, generation)
+                except RuntimeError:
+                    # Lost a race with loop shutdown; only swallow the closed-loop case.
+                    if not loop.is_closed():
+                        raise
+                    self.drop_subscription(subscription)
 
     def subscribe(
         self,

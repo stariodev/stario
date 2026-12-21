@@ -99,10 +99,13 @@ def test_require_thread_workers_allow_gil_hatch(
 
 
 def test_require_thread_workers_gil_reenabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sysconfig
+
     monkeypatch.delenv("STARIO_THREADS_ALLOW_GIL", raising=False)
     monkeypatch.setattr("stario.http.server.gil_is_enabled", lambda: True)
     monkeypatch.setattr(
-        "stario.http.server.sysconfig.get_config_var",
+        sysconfig,
+        "get_config_var",
         lambda name: 1 if name == "Py_GIL_DISABLED" else None,
     )
     with pytest.raises(StarioError, match="GIL to stay disabled"):

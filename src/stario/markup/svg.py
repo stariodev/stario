@@ -9,104 +9,195 @@ Then e.g. `svg.Circle(...)`. Attribute and child rules match HTML tags (same
 `Tag` implementation). SVG uses camelCase attribute names (`viewBox`,
 `stdDeviation`) and literal colon keys (`"xlink:href"`). For standalone SVG
 documents, set `xmlns` on the root `svg.Svg` element.
+
+Tags are constructed lazily on first attribute access so apps that render
+only `<svg><path/></svg>` do not allocate and immortalize 70 SVG tag objects.
 """
 
+from __future__ import annotations
+
+import threading
+from typing import TYPE_CHECKING
+
+from .tag import EmptyMode
 from .tag import Tag as _Tag
 
-# --- root / structure ---------------------------------------------------------
+if TYPE_CHECKING:
+    Svg: _Tag
+    G: _Tag
+    Defs: _Tag
+    Symbol: _Tag
+    Use: _Tag
+    Marker: _Tag
+    Mask: _Tag
+    ClipPath: _Tag
+    Pattern: _Tag
+    LinearGradient: _Tag
+    RadialGradient: _Tag
+    Stop: _Tag
+    Filter: _Tag
+    ForeignObject: _Tag
+    Switch: _Tag
+    View: _Tag
+    Path: _Tag
+    Rect: _Tag
+    Circle: _Tag
+    Ellipse: _Tag
+    Line: _Tag
+    Polyline: _Tag
+    Polygon: _Tag
+    Image: _Tag
+    Text: _Tag
+    TextPath: _Tag
+    Tspan: _Tag
+    Title: _Tag
+    Desc: _Tag
+    Metadata: _Tag
+    Animate: _Tag
+    AnimateMotion: _Tag
+    AnimateTransform: _Tag
+    Set: _Tag
+    Mpath: _Tag
+    Discard: _Tag
+    A: _Tag
+    Mesh: _Tag
+    MeshGradient: _Tag
+    MeshRow: _Tag
+    MeshPatch: _Tag
+    Hatch: _Tag
+    Hatchpath: _Tag
+    FeBlend: _Tag
+    FeColorMatrix: _Tag
+    FeComponentTransfer: _Tag
+    FeComposite: _Tag
+    FeConvolveMatrix: _Tag
+    FeDiffuseLighting: _Tag
+    FeDisplacementMap: _Tag
+    FeDistantLight: _Tag
+    FeDropShadow: _Tag
+    FeFlood: _Tag
+    FeFuncA: _Tag
+    FeFuncB: _Tag
+    FeFuncG: _Tag
+    FeFuncR: _Tag
+    FeGaussianBlur: _Tag
+    FeImage: _Tag
+    FeMerge: _Tag
+    FeMergeNode: _Tag
+    FeMorphology: _Tag
+    FeOffset: _Tag
+    FePointLight: _Tag
+    FeSpecularLighting: _Tag
+    FeSpotLight: _Tag
+    FeTile: _Tag
+    FeTurbulence: _Tag
+    Script: _Tag
+    Style: _Tag
 
-Svg = _Tag("svg")
-G = _Tag("g")
-Defs = _Tag("defs")
-Symbol = _Tag("symbol")
-Use = _Tag("use", empty="self_closing_when_empty")
-Marker = _Tag("marker")
-Mask = _Tag("mask")
-ClipPath = _Tag("clipPath")
-Pattern = _Tag("pattern")
-LinearGradient = _Tag("linearGradient")
-RadialGradient = _Tag("radialGradient")
-Stop = _Tag("stop", empty="self_closing_when_empty")
-Filter = _Tag("filter")
-ForeignObject = _Tag("foreignObject")
-Switch = _Tag("switch")
-View = _Tag("view")
+_SC: EmptyMode = "self_closing_when_empty"
 
-# --- shapes ------------------------------------------------------------------
+_SPECS: dict[str, tuple[str, EmptyMode]] = {
+    # root / structure
+    "Svg": ("svg", "normal"),
+    "G": ("g", "normal"),
+    "Defs": ("defs", "normal"),
+    "Symbol": ("symbol", "normal"),
+    "Use": ("use", _SC),
+    "Marker": ("marker", "normal"),
+    "Mask": ("mask", "normal"),
+    "ClipPath": ("clipPath", "normal"),
+    "Pattern": ("pattern", "normal"),
+    "LinearGradient": ("linearGradient", "normal"),
+    "RadialGradient": ("radialGradient", "normal"),
+    "Stop": ("stop", _SC),
+    "Filter": ("filter", "normal"),
+    "ForeignObject": ("foreignObject", "normal"),
+    "Switch": ("switch", "normal"),
+    "View": ("view", "normal"),
+    # shapes
+    "Path": ("path", _SC),
+    "Rect": ("rect", _SC),
+    "Circle": ("circle", _SC),
+    "Ellipse": ("ellipse", _SC),
+    "Line": ("line", _SC),
+    "Polyline": ("polyline", _SC),
+    "Polygon": ("polygon", _SC),
+    "Image": ("image", _SC),
+    # text
+    "Text": ("text", "normal"),
+    "TextPath": ("textPath", "normal"),
+    "Tspan": ("tspan", "normal"),
+    # metadata / descriptive
+    "Title": ("title", "normal"),
+    "Desc": ("desc", "normal"),
+    "Metadata": ("metadata", "normal"),
+    # animation
+    "Animate": ("animate", _SC),
+    "AnimateMotion": ("animateMotion", _SC),
+    "AnimateTransform": ("animateTransform", _SC),
+    "Set": ("set", _SC),
+    "Mpath": ("mpath", _SC),
+    "Discard": ("discard", _SC),
+    # linking
+    "A": ("a", "normal"),
+    # SVG2 mesh / hatch
+    "Mesh": ("mesh", _SC),
+    "MeshGradient": ("meshgradient", "normal"),
+    "MeshRow": ("meshrow", "normal"),
+    "MeshPatch": ("meshpatch", "normal"),
+    "Hatch": ("hatch", "normal"),
+    "Hatchpath": ("hatchpath", _SC),
+    # filter primitives
+    "FeBlend": ("feBlend", _SC),
+    "FeColorMatrix": ("feColorMatrix", _SC),
+    "FeComponentTransfer": ("feComponentTransfer", "normal"),
+    "FeComposite": ("feComposite", _SC),
+    "FeConvolveMatrix": ("feConvolveMatrix", _SC),
+    "FeDiffuseLighting": ("feDiffuseLighting", "normal"),
+    "FeDisplacementMap": ("feDisplacementMap", _SC),
+    "FeDistantLight": ("feDistantLight", _SC),
+    "FeDropShadow": ("feDropShadow", _SC),
+    "FeFlood": ("feFlood", _SC),
+    "FeFuncA": ("feFuncA", _SC),
+    "FeFuncB": ("feFuncB", _SC),
+    "FeFuncG": ("feFuncG", _SC),
+    "FeFuncR": ("feFuncR", _SC),
+    "FeGaussianBlur": ("feGaussianBlur", _SC),
+    "FeImage": ("feImage", _SC),
+    "FeMerge": ("feMerge", "normal"),
+    "FeMergeNode": ("feMergeNode", _SC),
+    "FeMorphology": ("feMorphology", _SC),
+    "FeOffset": ("feOffset", _SC),
+    "FePointLight": ("fePointLight", _SC),
+    "FeSpecularLighting": ("feSpecularLighting", "normal"),
+    "FeSpotLight": ("feSpotLight", _SC),
+    "FeTile": ("feTile", _SC),
+    "FeTurbulence": ("feTurbulence", _SC),
+    # misc
+    "Script": ("script", "normal"),
+    "Style": ("style", "normal"),
+}
 
-Path = _Tag("path", empty="self_closing_when_empty")
-Rect = _Tag("rect", empty="self_closing_when_empty")
-Circle = _Tag("circle", empty="self_closing_when_empty")
-Ellipse = _Tag("ellipse", empty="self_closing_when_empty")
-Line = _Tag("line", empty="self_closing_when_empty")
-Polyline = _Tag("polyline", empty="self_closing_when_empty")
-Polygon = _Tag("polygon", empty="self_closing_when_empty")
-Image = _Tag("image", empty="self_closing_when_empty")
+_LOCK = threading.Lock()
 
-# --- text --------------------------------------------------------------------
 
-Text = _Tag("text")
-TextPath = _Tag("textPath")
-Tspan = _Tag("tspan")
+def __getattr__(name: str) -> _Tag:
+    spec = _SPECS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    with _LOCK:
+        ns = globals()
+        existing = ns.get(name)
+        if existing is not None:
+            return existing
+        tag_name, empty_mode = spec
+        tag = _Tag(tag_name, empty=empty_mode)
+        ns[name] = tag
+        return tag
 
-# --- metadata / descriptive --------------------------------------------------
 
-Title = _Tag("title")
-Desc = _Tag("desc")
-Metadata = _Tag("metadata")
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_SPECS))
 
-# --- animation ---------------------------------------------------------------
 
-Animate = _Tag("animate", empty="self_closing_when_empty")
-AnimateMotion = _Tag("animateMotion", empty="self_closing_when_empty")
-AnimateTransform = _Tag("animateTransform", empty="self_closing_when_empty")
-Set = _Tag("set", empty="self_closing_when_empty")
-Mpath = _Tag("mpath", empty="self_closing_when_empty")
-
-Discard = _Tag("discard", empty="self_closing_when_empty")
-
-# --- linking -----------------------------------------------------------------
-
-A = _Tag("a")
-
-# --- SVG2 mesh / hatch (lowercase wire names per SVG2 resolution) ------------
-# Deferred from SVG 2 with no browser support; kept for authoring (e.g. Inkscape).
-Mesh = _Tag("mesh", empty="self_closing_when_empty")
-MeshGradient = _Tag("meshgradient")
-MeshRow = _Tag("meshrow")
-MeshPatch = _Tag("meshpatch")
-Hatch = _Tag("hatch")
-Hatchpath = _Tag("hatchpath", empty="self_closing_when_empty")
-
-# --- filter primitives (mostly empty leaves) ----------------------------------
-
-FeBlend = _Tag("feBlend", empty="self_closing_when_empty")
-FeColorMatrix = _Tag("feColorMatrix", empty="self_closing_when_empty")
-FeComponentTransfer = _Tag("feComponentTransfer")
-FeComposite = _Tag("feComposite", empty="self_closing_when_empty")
-FeConvolveMatrix = _Tag("feConvolveMatrix", empty="self_closing_when_empty")
-FeDiffuseLighting = _Tag("feDiffuseLighting")
-FeDisplacementMap = _Tag("feDisplacementMap", empty="self_closing_when_empty")
-FeDistantLight = _Tag("feDistantLight", empty="self_closing_when_empty")
-FeDropShadow = _Tag("feDropShadow", empty="self_closing_when_empty")
-FeFlood = _Tag("feFlood", empty="self_closing_when_empty")
-FeFuncA = _Tag("feFuncA", empty="self_closing_when_empty")
-FeFuncB = _Tag("feFuncB", empty="self_closing_when_empty")
-FeFuncG = _Tag("feFuncG", empty="self_closing_when_empty")
-FeFuncR = _Tag("feFuncR", empty="self_closing_when_empty")
-FeGaussianBlur = _Tag("feGaussianBlur", empty="self_closing_when_empty")
-FeImage = _Tag("feImage", empty="self_closing_when_empty")
-FeMerge = _Tag("feMerge")
-FeMergeNode = _Tag("feMergeNode", empty="self_closing_when_empty")
-FeMorphology = _Tag("feMorphology", empty="self_closing_when_empty")
-FeOffset = _Tag("feOffset", empty="self_closing_when_empty")
-FePointLight = _Tag("fePointLight", empty="self_closing_when_empty")
-FeSpecularLighting = _Tag("feSpecularLighting")
-FeSpotLight = _Tag("feSpotLight", empty="self_closing_when_empty")
-FeTile = _Tag("feTile", empty="self_closing_when_empty")
-FeTurbulence = _Tag("feTurbulence", empty="self_closing_when_empty")
-
-# --- misc --------------------------------------------------------------------
-
-Script = _Tag("script")
-Style = _Tag("style")
+__all__ = sorted(_SPECS)

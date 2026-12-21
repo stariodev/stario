@@ -16,6 +16,8 @@ there. Call `await attach(app)` in bootstrap (register + load).
 The `Assets` directory must exist at construction.
 """
 
+from __future__ import annotations
+
 import asyncio
 import errno
 import functools
@@ -23,28 +25,30 @@ import os
 import re
 import stat as stat_module
 import sys
-import unicodedata
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from email.utils import format_datetime, parsedate_to_datetime
+from datetime import UTC
 from os import stat_result
 from pathlib import Path
-from typing import Any, Final, NamedTuple, TypeGuard
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, TypeGuard
 
 from stario.exceptions import StarioError, StarioRuntime
-from stario.http.app import App
 from stario.http.compression import (
     CompressionConfig,
     compress_bytes,
     content_type_is_compressible,
     negotiate_content_encoding,
 )
-from stario.http.context import Context
-from stario.http.headers import Headers, RequestHeaders, encode_header_value
+from stario.http.headers import encode_header_value
 from stario.http.route import Route, append_query_fragment, public_prefix
-from stario.http.writer import Writer
 from stario_cython.codecs import xxh64
+
+if TYPE_CHECKING:
+    from stario.http.app import App
+    from stario.http.context import Context
+    from stario.http.headers import Headers, RequestHeaders
+    from stario.http.writer import Writer
 
 DEFAULT_TYPE: Final = b"application/octet-stream"
 CONTENT_TYPES: Final = {
@@ -190,7 +194,11 @@ _UNTRUSTED_REWRITE: Final = _ACTIVE_TYPES | {
 }
 
 
-UNSAT: Final = object()
+class _Unsat:
+    __slots__ = ()
+
+
+UNSAT: Final = _Unsat()
 
 
 class _Range(NamedTuple):
@@ -227,6 +235,7 @@ class _Ready:
     __slots__ = (
         "cache_control",
         "cached",
+        "content_lengths",
         "content_type",
         "etags",
         "hashed",
@@ -241,11 +250,15 @@ class _Ready:
         self.cache_control = cache_control
         self.content_type = cached.content_type
         self.modified = hashed.modified_ns / 1_000_000_000
-        self.last_modified = _last_modified(self.modified)
+        self.last_modified = _http_date(int(self.modified))
         self.vary = tuple(cached.encodings)
         self.etags: dict[bytes | None, bytes] = {None: _etag(hashed.digest, None)}
-        for encoding in cached.encodings:
+        self.content_lengths: dict[bytes | None, bytes] = {
+            None: b"%d" % len(cached.content)
+        }
+        for encoding, data in cached.encodings.items():
             self.etags[encoding] = _etag(hashed.digest, encoding)
+            self.content_lengths[encoding] = b"%d" % len(data)
 
 
 @functools.lru_cache(maxsize=256)
@@ -402,6 +415,8 @@ def _strip_win_prefix(path: str) -> str:
 
 
 def _fold(path: str) -> str:
+    import unicodedata
+
     return unicodedata.normalize("NFC", path).casefold()
 
 
@@ -529,7 +544,7 @@ async def _to_thread_open[P](
         raise
 
 
-def _parse_range(header: bytes, size: int) -> _Range | object | None:
+def _parse_range(header: bytes, size: int) -> _Range | _Unsat | None:
     """Inclusive start/end, `UNSAT`, or `None` when Range is absent or ignored."""
     if not header:
         return None
@@ -575,21 +590,39 @@ def _stat_validator(stat: stat_result) -> str:
     return f"{stat.st_dev:x}-{stat.st_ino:x}-{stat.st_mtime_ns:x}-{stat.st_size:x}"
 
 
-def _last_modified(modified: float) -> bytes:
-    return _http_date(int(modified))
+_HTTP_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_HTTP_MONTHS = (
+    "",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
 
 
 @functools.lru_cache(maxsize=1024)
 def _http_date(seconds: int) -> bytes:
-    return format_datetime(datetime.fromtimestamp(seconds, UTC), usegmt=True).encode(
-        "ascii"
-    )
+    tm = time.gmtime(seconds)
+    return (
+        f"{_HTTP_DAYS[tm.tm_wday]}, {tm.tm_mday:02d} {_HTTP_MONTHS[tm.tm_mon]} "
+        f"{tm.tm_year:04d} {tm.tm_hour:02d}:{tm.tm_min:02d}:{tm.tm_sec:02d} GMT"
+    ).encode("ascii")
 
 
 def _range_header(
     request: RequestHeaders, identity_etag: bytes, modified: float
 ) -> bytes:
     range_header = request.unsafe_get(b"range", b"")
+    if not range_header:
+        return b""
     if (if_range := request.unsafe_get(b"if-range")) is None:
         return range_header
     stripped = if_range.strip()
@@ -614,6 +647,8 @@ def _not_found(writer: Writer) -> None:
 
 
 def _date_matches(value: bytes, modified: float) -> bool:
+    from email.utils import parsedate_to_datetime
+
     try:
         parsed = parsedate_to_datetime(value.decode("ascii"))
         if parsed.tzinfo is None:
@@ -728,8 +763,9 @@ def _emit_ready(request: RequestHeaders, writer: Writer, ready: _Ready) -> None:
         else None
     )
     etag = ready.etags[encoding]
+    headers = writer.headers
     _set_file_headers(
-        writer.headers,
+        headers,
         ready.cache_control,
         ready.content_type,
         etag,
@@ -739,7 +775,13 @@ def _emit_ready(request: RequestHeaders, writer: Writer, ready: _Ready) -> None:
     if _fresh(request, etag, ready.modified):
         writer.write_headers(304).end()
         return
-    _emit_cached(writer, ready.cached, encoding)
+    if encoding is None:
+        body = ready.cached.content
+    else:
+        body = ready.cached.encodings[encoding]
+        headers.unsafe_set(b"content-encoding", encoding)
+    headers.unsafe_set(b"content-length", ready.content_lengths[encoding])
+    writer.write_headers(200).end(body)
 
 
 class _Mount:
@@ -822,6 +864,12 @@ class _Mount:
                 )
         self._content_types = types
         self._cache: dict[str, _Cached] = {}
+        self._cache_control: bytes = b""
+        self._codecs: tuple[bytes, ...] = ()
+        self._compression: CompressionConfig = COMPRESSION
+        self.max_bytes = 0
+        self.max_file_size = 0
+        self.stats: dict[str, int] = _empty_stats()
         self._loaded = False
         # The real path of `directory`, resolved on first use (see resolve()).
         self._root: Path | None = None
@@ -1058,18 +1106,6 @@ class _Mount:
         found.sort(key=lambda item: item[0])
         return found
 
-    def _read(
-        self,
-        path: Path,
-        *,
-        size: int,
-        budget: int,
-        identity: tuple[int, int, int, int] | None = None,
-    ) -> _Cached | None:
-        if size > self.max_file_size or size > budget:
-            return None
-        return self._hold(path, path.read_bytes(), budget, identity)
-
     def _hold(
         self,
         path: Path,
@@ -1095,23 +1131,6 @@ class _Mount:
                 encodings[codec] = compressed
                 retained += len(compressed)
         return _Cached(content_type, content, identity, encodings)
-
-    def _headers(
-        self,
-        writer: Writer,
-        content_type: bytes,
-        etag: bytes,
-        modified: float,
-        encodings: Mapping[bytes, bytes] | None = None,
-    ) -> None:
-        _set_file_headers(
-            writer.headers,
-            self._cache_control,
-            content_type,
-            etag,
-            _last_modified(modified),
-            bool(encodings),
-        )
 
     async def _emit_file(
         self, context: Context, writer: Writer, fd: int, size: int
@@ -1168,7 +1187,14 @@ class _Mount:
             active = media_type in _ACTIVE_TYPES
             if media_type in _UNTRUSTED_REWRITE:
                 content_type = DEFAULT_TYPE
-        self._headers(writer, content_type, etag, modified, encodings)
+        _set_file_headers(
+            writer.headers,
+            self._cache_control,
+            content_type,
+            etag,
+            _http_date(int(modified)),
+            bool(encodings),
+        )
         if untrusted:
             headers = writer.headers
             headers.unsafe_set(b"content-security-policy", b"sandbox")
@@ -1197,7 +1223,7 @@ class _Mount:
         self,
         context: Context,
         writer: Writer,
-        byte_range: _Range | object,
+        byte_range: _Range | _Unsat,
         *,
         size: int,
         source: int | None = None,
@@ -1356,8 +1382,8 @@ class Assets(_Mount):
 
     def _prepare(self) -> None:
         """Build `_ready` from the held bodies, once `register` set cache-control."""
-        cache_control = getattr(self, "_cache_control", None)
-        if cache_control is None:
+        cache_control = self._cache_control
+        if not cache_control:
             return
         self._ready = {
             path: _Ready(self._hashed[path], cached, cache_control)
@@ -1375,6 +1401,16 @@ class Assets(_Mount):
                 # validators was settled at load.
                 _emit_ready(request, writer, ready)
                 return
+            await self._serve(
+                context,
+                writer,
+                validator=ready.hashed.digest,
+                size=len(ready.cached.content),
+                modified=ready.modified,
+                source=ready.hashed.source,
+                cached=ready.cached,
+            )
+            return
         if not _is_relative(path):
             _not_found(writer)
             return
@@ -1488,13 +1524,12 @@ class Files(_Mount):
         stats = _empty_stats()
         for relative, path, file_stat in self._walk():
             identity = _identity(file_stat)
+            budget = self.max_bytes - stats["retained_bytes"]
             try:
-                entry = self._read(
-                    path,
-                    size=file_stat.st_size,
-                    identity=identity,
-                    budget=self.max_bytes - stats["retained_bytes"],
-                )
+                if file_stat.st_size > self.max_file_size or file_stat.st_size > budget:
+                    entry = None
+                else:
+                    entry = self._hold(path, path.read_bytes(), budget, identity)
                 after = path.stat()
             except FileNotFoundError:
                 continue
