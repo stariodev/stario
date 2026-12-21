@@ -253,7 +253,13 @@ def test_a_server_does_not_load_the_client() -> None:
 def test_the_client_does_not_load_the_server() -> None:
     loaded = _modules_after(CLIENT)
     assert not [m for m in loaded if m.startswith(SERVER_MODULES)]
-    for module in ("pathlib", "hashlib", *NEVER):
+    # Python 3.15's own stdlib imports pathlib when loading asyncio/ssl.
+    forbidden = (
+        ("hashlib", *NEVER)
+        if sys.version_info >= (3, 15)
+        else ("pathlib", "hashlib", *NEVER)
+    )
+    for module in forbidden:
         assert module not in loaded, module
     rss, traced, new = _measure("client", CLIENT)
     assert not [m for m in new if m.startswith(SERVER_MODULES)], new

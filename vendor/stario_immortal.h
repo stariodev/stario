@@ -81,14 +81,21 @@ static inline int stario_immortalize_owned(PyObject* op) {
 #if !defined(Py_GIL_DISABLED)
     (void)op;
     return 0;
-#elif PY_VERSION_HEX >= 0x030F0000
-    return stario_immortalize(op);  /* only the public, unique-only rule */
 #else
-    if (PyUnicode_Check(op) || PY_SSIZE_T_MAX <= _Py_IMMORTAL_REFCNT_LOCAL) {
+    if (PyUnicode_Check(op)) {
         return 0;
     }
     if (_Py_IsImmortal(op)) {
         return 1;
+    }
+#if PY_VERSION_HEX >= 0x030F0000
+    if (PyUnstable_SetImmortal(op)) {
+        return 1;
+    }
+#endif
+#if defined(_Py_IMMORTAL_REFCNT_LOCAL) && defined(_Py_REF_SHARED_SHIFT)
+    if (PY_SSIZE_T_MAX <= _Py_IMMORTAL_REFCNT_LOCAL) {
+        return 0;
     }
     /* The shared field counts references taken by other threads (above
        its two flag bits). Zero, or only the base that deferred reference
@@ -107,6 +114,9 @@ static inline int stario_immortalize_owned(PyObject* op) {
     }
     Py_SET_REFCNT(op, (Py_ssize_t)_Py_IMMORTAL_REFCNT_LOCAL + 1);
     return 1;
+#else
+    return 0;
+#endif
 #endif
 }
 
