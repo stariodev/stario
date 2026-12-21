@@ -56,15 +56,9 @@ static inline int stario_immortalize(PyObject* op) {
     if (_Py_IsImmortal(op)) {
         return 1;
     }
-#if PY_VERSION_HEX >= 0x030E0000
     if (!PyUnstable_Object_IsUniquelyReferenced(op)) {
         return 0;
     }
-#else
-    if (!_Py_IsOwnedByCurrentThread(op) || Py_REFCNT(op) != 1) {
-        return 0;
-    }
-#endif
     if (PyObject_IS_GC(op) && PyObject_GC_IsTracked(op)) {
         PyObject_GC_UnTrack(op);
     }
@@ -84,7 +78,7 @@ static inline int stario_immortalize(PyObject* op) {
    the owner writes the local refcount, so no write races; an immortal
    object is never freed, so no thread can lose it either. */
 static inline int stario_immortalize_owned(PyObject* op) {
-#if !defined(Py_GIL_DISABLED) || PY_VERSION_HEX < 0x030E0000
+#if !defined(Py_GIL_DISABLED)
     (void)op;
     return 0;
 #elif PY_VERSION_HEX >= 0x030F0000

@@ -517,13 +517,14 @@ def literal(value: SignalValue) -> str:
     if isinstance(value, Mapping):
         parts: list[str] = []
         for key, item in cast(Mapping[object, SignalValue], value).items():
-            if isinstance(key, str) and type(key) is not str:
-                key = str.__str__(key)
             if type(key) is not str:
-                raise StarioError(
-                    f"literal() object keys must be str, not {type(key).__name__}",
-                    context={"key": repr(key)[:100]},
-                )
+                if isinstance(key, str):
+                    key = str.__str__(key)
+                else:
+                    raise StarioError(
+                        f"literal() object keys must be str, not {type(key).__name__}",
+                        context={"key": repr(key)[:100]},
+                    )
             parts.append(string_literal(key) + ":" + literal(item))
         return "{" + ",".join(parts) + "}"
     if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
@@ -548,7 +549,9 @@ def check_signal_name(name: object) -> None:
     if (
         not isinstance(name, str)
         or not name
-        or any(part == "" for part in name.split("."))
+        or name[0] == "."
+        or name[-1] == "."
+        or ".." in name
     ):
         raise StarioError(
             f"Invalid Datastar signal name: {name!r}",

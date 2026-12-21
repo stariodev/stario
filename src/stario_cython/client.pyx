@@ -502,7 +502,8 @@ cdef int _keep_piece(object chunks, const char* data, Py_ssize_t n) except -1:
         if type(last) is bytearray:
             size = PyByteArray_GET_SIZE(last)
             if size < JOINED:
-                PyByteArray_Resize(last, size + n)
+                if PyByteArray_Resize(last, size + n) < 0:
+                    raise MemoryError()
                 memcpy(PyByteArray_AS_STRING(last) + size, data, <size_t>n)
                 return 0
     chunks.append(PyByteArray_FromStringAndSize(data, n))
@@ -906,7 +907,7 @@ cdef class ClientProtocol(Ticked):
         self._tls = _ssl_object(transport) is not None
 
     def data_received(self, data):
-        cdef bytes raw = bytes(data)
+        cdef bytes raw = <bytes>data if type(data) is bytes else bytes(data)
         cdef const char* base = PyBytes_AS_STRING(raw)
         cdef Py_ssize_t n = PyBytes_GET_SIZE(raw)
         cdef Py_ssize_t offset = 0
@@ -1117,14 +1118,22 @@ cdef class ClientProtocol(Ticked):
             return -1
         if self._in_value:
             self._commit_pair()
-        _ba_append_raw(self._field, at, <Py_ssize_t>n)
+        try:
+            _ba_append_raw(self._field, at, <Py_ssize_t>n)
+        except MemoryError:
+            self.failure = "Out of memory while reading response headers"
+            return -1
         return 0
 
     cdef int _on_header_value(self, const char* at, size_t n) noexcept:
         if self._over_limit(n):
             return -1
         self._in_value = True
-        _ba_append_raw(self._value, at, <Py_ssize_t>n)
+        try:
+            _ba_append_raw(self._value, at, <Py_ssize_t>n)
+        except MemoryError:
+            self.failure = "Out of memory while reading response headers"
+            return -1
         return 0
 
     cdef int _on_header_value_complete(self) noexcept:
@@ -1203,7 +1212,11 @@ cdef class ClientProtocol(Ticked):
     cdef int _on_body(self, const char* at, size_t n) noexcept:
         if self._interim:
             return 0
-        _keep_piece(self._chunks, at, <Py_ssize_t>n)
+        try:
+            _keep_piece(self._chunks, at, <Py_ssize_t>n)
+        except MemoryError:
+            self.failure = "Out of memory while reading response body"
+            return -1
         self.buffered += <Py_ssize_t>n
         if self.buffered > READ_HIGH and not self._reading_paused:
             self._pause_reading()
@@ -2255,15 +2268,17 @@ cdef class H2Connection(Ticked):
         self._flush()
 
     def data_received(self, data):
+        cdef bytes raw
         if self.closed or self._session == NULL:
             return
         self._heard = True
+        raw = <bytes>data if type(data) is bytes else bytes(data)
         if self._writing or self._feeding:
             # Our own write is still running (the in-memory pair answers at
             # once): take these bytes after it returns, never re-entered.
-            self._pending_in.append(bytes(data))
+            self._pending_in.append(raw)
             return
-        self._feed(bytes(data))
+        self._feed(raw)
 
     cdef void _feed(self, bytes data):
         cdef Py_ssize_t rv
@@ -2749,7 +2764,6 @@ cdef inline str _utf8(const char* s, Py_ssize_t n):
 
 @cython.final
 @cython.no_gc
-@cython.final
 cdef class EventReader:
     """Server-sent events from body pieces: `feed` bytes, `next` an event or None.
 

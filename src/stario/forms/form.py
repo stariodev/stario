@@ -23,7 +23,8 @@ async def in_thread[T](fn: Callable[[], T]) -> T:
     Without the wait, cleanup after the cancel (`Form.close`) could close a
     spool file while the thread still writes or reads it.
     """
-    task = asyncio.ensure_future(asyncio.to_thread(fn))
+    loop = asyncio.get_running_loop()
+    task = loop.run_in_executor(None, fn)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:

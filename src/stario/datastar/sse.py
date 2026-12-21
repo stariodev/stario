@@ -194,9 +194,13 @@ class SSE:
                 # without building the line list.
                 self._prepare_headers()
                 self.w.write(
-                    b"event: datastar-patch-elements\ndata: elements "
-                    + html_bytes
-                    + b"\n\n"
+                    b"".join(
+                        (
+                            b"event: datastar-patch-elements\ndata: elements ",
+                            html_bytes,
+                            b"\n\n",
+                        )
+                    )
                 )
                 return
             lines = [_EVENT_PATCH_ELEMENTS]
@@ -256,7 +260,13 @@ class SSE:
             # The common event: one data line (see patch_elements).
             self._prepare_headers()
             self.w.write(
-                b"event: datastar-patch-signals\ndata: signals " + json_bytes + b"\n\n"
+                b"".join(
+                    (
+                        b"event: datastar-patch-signals\ndata: signals ",
+                        json_bytes,
+                        b"\n\n",
+                    )
+                )
             )
             return
         lines = [_EVENT_PATCH_SIGNALS, *_sse_event_meta(event_id, retry)]
@@ -394,8 +404,10 @@ class SSE:
             )
 
         if w.started:
+            if getattr(w, "is_sse", False):
+                return
             content_type = w.headers.unsafe_get(b"content-type")
-            # Runs on every event. Fast-path exact match with what we set below.
+            # Runs once after headers start. Fast-path exact match with what we set below.
             if content_type != b"text/event-stream" and (
                 content_type is None
                 or content_type.lower().find(b"text/event-stream") < 0
@@ -408,6 +420,9 @@ class SSE:
                         "non-SSE Content-Type."
                     ),
                 )
+            mark_sse = getattr(w, "mark_sse", None)
+            if mark_sse is not None:
+                mark_sse()
             return
 
         w.headers.unsafe_set(b"content-type", b"text/event-stream")

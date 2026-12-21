@@ -388,17 +388,18 @@ class LoopState:
             protocol.close()
             return
         protocol.deadline = None
-        stack = self.idle.setdefault(key, [])
+        stack = self.idle.get(key)
         if (
             self.idle_limit is not None
-            and len(stack) >= self.idle_limit
+            and (len(stack) if stack is not None else 0) >= self.idle_limit
             and not self.waiters.get(key)  # a waiting request takes it at once
         ):
             # Over max_idle_connections_per_host: this one is not kept.
-            if not stack:
-                del self.idle[key]
             protocol.close()
             return
+        if stack is None:
+            stack = []
+            self.idle[key] = stack
         protocol.pooled = True
         stack.append(protocol)
         self._wake_one(key)

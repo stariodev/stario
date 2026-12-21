@@ -29,7 +29,7 @@ async def _closed_within(reader: asyncio.StreamReader, seconds: float) -> bool:
                 pass
     except TimeoutError:
         return False
-    except (ConnectionResetError, ConnectionAbortedError):
+    except ConnectionResetError, ConnectionAbortedError:
         # Windows reports a write after the server's close as aborted.
         pass
     return True
@@ -270,7 +270,7 @@ async def _drain_socket(sock: socket.socket, timeout: float) -> int:
         async with asyncio.timeout(timeout):
             while chunk := await loop.sock_recv(sock, 1 << 20):
                 total += len(chunk)
-    except (ConnectionResetError, ConnectionAbortedError):
+    except ConnectionResetError, ConnectionAbortedError:
         pass
     return total
 

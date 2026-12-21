@@ -416,7 +416,7 @@ async def serve_h2(script: Script) -> AsyncIterator[H2Server]:
         server_info.seen.append(conn.log)
         try:
             await script(server_info, conn)
-        except (ConnectionError, asyncio.IncompleteReadError):
+        except ConnectionError, asyncio.IncompleteReadError:
             pass
         finally:
             tasks.discard(task)

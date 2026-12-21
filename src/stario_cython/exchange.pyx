@@ -397,19 +397,11 @@ cdef extern from *:
     }
 
     static int stario_is_unique(PyObject* obj) {
-    #if PY_VERSION_HEX >= 0x030e00a0
         return PyUnstable_Object_IsUniquelyReferenced(obj);
-    #else
-        return Py_REFCNT(obj) == 1;
-    #endif
     }
 
     static PyThreadState* stario_tstate_get(void) {
-    #if PY_VERSION_HEX >= 0x030d0000
         return PyThreadState_GetUnchecked();
-    #else
-        return _PyThreadState_UncheckedGet();
-    #endif
     }
 
     /* Borrowed TLS cache of the current thread's spare list; ownership lives
@@ -830,11 +822,27 @@ cdef object _dec(size_t n):
     return PyBytes_FromStringAndSize(buf + 24 - k, k)
 
 
+cdef inline Py_ssize_t _format_hex(char* end, size_t n) noexcept:
+    cdef const char* digits = "0123456789abcdef"
+    cdef char* p = end
+    if n == 0:
+        p -= 1
+        p[0] = 48
+        return 1
+    while n:
+        p -= 1
+        p[0] = digits[n & 15]
+        n >>= 4
+    return end - p
+
+
 cdef object _chunk_header(Py_ssize_t n):
     """``<hex>\\r\\n`` for one chunked frame."""
     cdef char buf[26]
-    cdef int i = sprintf(buf, "%zx\r\n", <size_t>n)
-    return PyBytes_FromStringAndSize(buf, i)
+    cdef Py_ssize_t k = _format_hex(buf + 24, <size_t>n)
+    buf[24] = 13
+    buf[25] = 10
+    return PyBytes_FromStringAndSize(buf + 24 - k, k + 2)
 
 
 cdef inline object _freeze_parts(object body):
@@ -1250,6 +1258,7 @@ cdef class RequestExchange:
         self._declared_length = -1
         self._bytes_written = 0
         self._completed = False
+        self._is_sse = False
         self._close_delimited = False
         self._out_len = 0
         self.headers.c_clear()
@@ -1401,7 +1410,7 @@ cdef class RequestExchange:
             raise StarioError("gzip stream init failed")
         return 0
 
-    cdef void _free_compressors(self):
+    cdef void _free_compressors(self) noexcept:
         if self._brotli != NULL:
             _codecs_api.brotli_release(self._brotli)
             self._brotli = NULL
@@ -1441,9 +1450,15 @@ cdef class RequestExchange:
         return 0
 
     cdef int _buf_bytes(self, object data) except -1:
-        cdef Py_ssize_t n = _real_len(data)
+        cdef Py_ssize_t n
         cdef const char* p
         cdef Py_buffer view
+        if type(data) is bytes:
+            n = PyBytes_GET_SIZE(data)
+            if n == 0:
+                return 0
+            return self._buf_add(PyBytes_AS_STRING(data), n)
+        n = _real_len(data)
         if n == 0:
             return 0
         if isinstance(data, memoryview):
@@ -1457,12 +1472,12 @@ cdef class RequestExchange:
 
     cdef int _buf_uint(self, size_t n, int base) except -1:
         cdef char tmp[24]
-        cdef int i
+        cdef Py_ssize_t k
         if base == 16:
-            i = sprintf(tmp, "%zx", n)
-            return self._buf_add(tmp, i)
-        i = <int>_format_dec(tmp + 24, n)
-        return self._buf_add(tmp + 24 - i, i)
+            k = _format_hex(tmp + 24, n)
+            return self._buf_add(tmp + 24 - k, k)
+        k = _format_dec(tmp + 24, n)
+        return self._buf_add(tmp + 24 - k, k)
 
     cdef object _take_out(self):
         """The buffered output as one ``bytes``; the buffer is left empty."""
@@ -1481,7 +1496,7 @@ cdef class RequestExchange:
         if self._http2:
             self._connection.h2_write_data(self, payload, False)
             return
-        self._transport.write(payload)
+        self._t_write(payload)
 
     cdef int _reserve_request_arena(
         self,
@@ -1817,6 +1832,7 @@ cdef class RequestExchange:
             self.app = app
             self._transport = transport
             self._t_is_closing = transport.is_closing if transport is not None else None
+            self._t_write = transport.write if transport is not None else None
             self._t_writelines = transport.writelines if transport is not None else None
             if self._compression is not compression:
                 self._compression = compression
@@ -1829,6 +1845,7 @@ cdef class RequestExchange:
         self._clear_request_headers()
         # No leftover from the last response or upload may survive.
         self._completed = False
+        self._is_sse = False
         self._status_code = -1
         self._close_delimited = False
         self._expect_continue = False
@@ -2281,6 +2298,7 @@ cdef class RequestExchange:
         self._connection = None
         self._transport = None
         self._t_is_closing = None
+        self._t_write = None
         self._t_writelines = None
         if self._spare_handle is not None:
             self._spare_handle._conn = None
@@ -2382,8 +2400,14 @@ cdef class RequestExchange:
         const unsigned char** out,
         size_t* out_len,
     ) except -1:
-        cdef const char* ptr = data
-        cdef size_t n = <size_t>_real_len(data)
+        cdef const char* ptr
+        cdef size_t n
+        if type(data) is bytes:
+            ptr = PyBytes_AS_STRING(data)
+            n = <size_t>PyBytes_GET_SIZE(data)
+        else:
+            ptr = data
+            n = <size_t>_real_len(data)
         if encoding == b"br":
             # Whole body known: the one-shot API skips the stream encoder.
             if _codecs_api.brotli_compress_borrowed(
@@ -2412,6 +2436,10 @@ cdef class RequestExchange:
 
     cdef int _block(self, object data, const unsigned char** out, size_t* out_len) except -1:
         cdef Py_buffer view
+        if type(data) is bytes:
+            return self._block_raw(
+                PyBytes_AS_STRING(data), <size_t>PyBytes_GET_SIZE(data), out, out_len
+            )
         if isinstance(data, memoryview):
             PyObject_GetBuffer(data, &view, PyBUF_SIMPLE)
             try:
@@ -4165,7 +4193,7 @@ cdef class RequestHeaders:
         cdef Py_ssize_t n
         try:
             _fold_header_name(name, buf, &n)
-        except ValueError:
+        except (TypeError, ValueError):
             return False
         return self.c_find_n(buf, n) >= 0
 
@@ -4233,6 +4261,26 @@ cdef class RequestHandle:
         self._req = None
         self._final_status = -1
         self._drain_streak = 0
+
+    @property
+    def _http_method(self):
+        cdef RequestExchange ex = self._ex
+        if ex is not None:
+            return ex._method
+        if self._req is not None:
+            return self._req.method
+        return None
+
+    @property
+    def is_sse(self):
+        cdef RequestExchange ex = self._ex
+        return ex is not None and ex._is_sse
+
+    def mark_sse(self):
+        cdef RequestExchange ex = self._ex
+        if ex is None:
+            _raise_finished()
+        ex._is_sse = True
 
     @property
     def req(self):

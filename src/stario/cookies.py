@@ -139,9 +139,11 @@ def set_cookie(
     `domain`; one that starts with `__Secure-` needs `secure=True`. Browsers
     drop such a cookie otherwise, so this raises `StarioError`.
     """
+    samesite_lower = samesite.lower() if samesite is not None else None
+    effective_secure = secure or samesite_lower == "none"
     _check_prefix(
         name,
-        secure=secure or (samesite is not None and samesite.lower() == "none"),
+        secure=effective_secure,
         path=path,
         domain=domain,
     )
@@ -157,11 +159,17 @@ def set_cookie(
             context={"domain": domain},
             help_text="Cookie Domain must not contain ';' or ','.",
         )
-    if samesite is not None and samesite.lower() not in _SAMESITE:
+    if samesite_lower is not None and samesite_lower not in _SAMESITE:
         raise StarioError(
             "Invalid cookie samesite",
             context={"samesite": samesite},
             help_text="SameSite must be 'lax', 'strict', 'none', or None.",
+        )
+    if isinstance(expires, bool):
+        raise StarioError(
+            "Invalid cookie expires",
+            context={"expires": expires},
+            help_text="Cookie Expires must be a datetime, str, int, or None.",
         )
     if isinstance(expires, str) and ";" in expires:
         raise StarioError(
@@ -192,7 +200,7 @@ def set_cookie(
             domain,
             httponly,
             samesite,
-            secure or (samesite is not None and samesite.lower() == "none"),
+            effective_secure,
         )
         w.headers.add("set-cookie", line)
     except (CookieError, ValueError) as exc:
@@ -340,6 +348,24 @@ class SignedCookie:
                 help_text="Generate one with: python -c 'import secrets; "
                 "print(secrets.token_urlsafe(32))'",
             )
+        if path and (";" in path or "," in path):
+            raise StarioError(
+                "Invalid cookie path",
+                context={"path": path},
+                help_text="Cookie Path must not contain ';' or ','.",
+            )
+        if domain and (";" in domain or "," in domain):
+            raise StarioError(
+                "Invalid cookie domain",
+                context={"domain": domain},
+                help_text="Cookie Domain must not contain ';' or ','.",
+            )
+        if samesite is not None and samesite.lower() not in _SAMESITE:
+            raise StarioError(
+                "Invalid cookie samesite",
+                context={"samesite": samesite},
+                help_text="SameSite must be 'lax', 'strict', 'none', or None.",
+            )
         _check_prefix(name, secure=secure, path=path, domain=domain)
         if max_age <= 0:
             raise StarioError(
@@ -358,15 +384,18 @@ class SignedCookie:
         self.httponly = httponly
         self.samesite = samesite
 
+    def _sign_bytes(self, key: bytes, body: bytes) -> str:
+        return _b64encode(hmac.new(key, body, hashlib.sha256).digest())
+
     def _sign(self, key: bytes, body: str) -> str:
-        return _b64encode(hmac.new(key, body.encode("ascii"), hashlib.sha256).digest())
+        return self._sign_bytes(key, body.encode("ascii"))
 
     def set(self, w: Writer, data: Mapping[str, Any]) -> Writer:
         """Sign `data` (JSON) and add `Set-Cookie`; a new expiry starts now."""
         now = int(time.time())
         payload = dumps_bytes({"d": dict(data), "i": now, "e": now + self.max_age})
         body = f"{_SIGNED_VERSION}.{_b64encode(payload)}"
-        value = f"{body}.{self._sign(self._keys[0], body)}"
+        value = f"{body}.{self._sign_bytes(self._keys[0], body.encode('ascii'))}"
         # Leave about 200 bytes of the browser limit for the attributes.
         if len(self.name) + len(value) > _MAX_COOKIE_BYTES - 200:
             raise StarioError(
@@ -401,8 +430,10 @@ class SignedCookie:
             or not raw.isascii()
         ):
             return None
+        body_bytes = body.encode("ascii")
         if not any(
-            hmac.compare_digest(self._sign(key, body), signature) for key in self._keys
+            hmac.compare_digest(self._sign_bytes(key, body_bytes), signature)
+            for key in self._keys
         ):
             return None
         try:

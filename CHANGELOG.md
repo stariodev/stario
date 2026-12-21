@@ -12,6 +12,9 @@ speeds up server, SSE, and HTTP client hot paths.
 
 ### Breaking changes
 
+- **Python 3.14+ baseline (`>=3.14`)**: dropped Python 3.12 and 3.13 support,
+  removed pre-3.14 C/Python compatibility shims, and expanded CI and wheel
+  matrices to Python 3.14, 3.14t, 3.15, and 3.15t.
 - **Removed `SqliteTracer`** (`stario.telemetry.sqlite`, `STARIO_TRACER=sqlite`).
   Use `JsonTracer` (`STARIO_TRACER=json`, `STARIO_TRACERS_JSON=<path>`).
 - **Removed legacy `stario.json` codec API**: `JsonCodec`, `StdlibJsonCodec`,
@@ -41,9 +44,21 @@ speeds up server, SSE, and HTTP client hot paths.
 - **Safe JSON & TTY formatting**: `dumps_json` handles cyclic structures and
   non-string dict keys without crashing; `TTYRenderer` escapes `\u2028`/`\u2029`
   line separators and accounts for zero-width `Cf`/`Mn`/`Me` code points.
-- **Form cancellation safety**: `forms.in_thread()` loops until the worker
-  thread completes even under repeated cancellation so spool files are never
-  closed while a write is in flight.
+- **Form cancellation & limit safety**: `forms.in_thread()` loops until the
+  worker thread completes even under repeated cancellation so spool files are
+  never closed while a write is in flight; multipart `empty_parts` and
+  `max_fields` share one unified limit check.
+- **Origin, compression, CSS, and Cython hardening**: `same_origin()` matches
+  default ports against the scheme of `Origin` and rejects empty authorities;
+  `Accept-Encoding` rejects `q=nan`/`q=inf` as `0.0`; `styles()` rejects empty
+  CSS property names; `@baked` preserves dynamic leading newlines inside
+  `<textarea>`, `<pre>`, and `<listing>`; `stario_cython.client` checks
+  `PyByteArray_Resize` and propagates `MemoryError` out of llhttp callbacks;
+  bounded Brotli/zstd decoders grow buffers on demand instead of eagerly
+  allocating `max_length`; `set_cookie(expires=...)` and
+  `data.on_intersect(threshold=...)` reject `bool`; `RequestHeaders.__contains__`
+  returns `False` for non-string/bytes keys; `INTERN_MAX` bumped to 48 so
+  `idempotency-key` interns properly.
 
 ### Performance & footprint
 
@@ -58,11 +73,19 @@ speeds up server, SSE, and HTTP client hot paths.
   +0.47 MB traced (5.0 ms) to +0.03 MB RSS / +0.01 MB traced (1.2 ms); server
   startup drops from +3.13 MB to +2.68 MB traced; `Client` no longer loads
   `stario_cython.protocol`.
-- **Hot-path speedups**: SSE `patch_elements`/`patch_signals` 22–40% faster;
-  traced JSON 22% faster; HTML page responses 9–18% faster; HTTP/1.1 & HTTP/2
-  client exchanges 5–27% faster; `Headers.copy()`/`merge()` in C; lock-free
-  `Relay.publish()` bucket snapshots and direct waiter handoff; `@baked`
-  recursion depth guard; no `exec()` in `Route.href()`.
+- **Hot-path speedups**: SSE `patch_elements`/`patch_signals` 15–34% faster
+  (with `is_sse` fast path and single-allocation joins); traced JSON 32%
+  faster; HTML page responses 15–23% faster (SWAR-looped `_write_escaped`,
+  `noexcept` markup helpers, unchecked `Attrs` construction); HTTP/2 server
+  responses 9–20% faster (`nghttp2_session_get_stream_user_data`, pure-C hex
+  chunk framing, bound `transport.write`); HTTP/1.1 & HTTP/2 client exchanges
+  14–31% faster (TLS `ZSTD_DCtx` reuse, direct `_next_piece()` reads, lazy
+  `_is_ip()`, `memoryview` multipart slicing); `same_origin` skips `c.req`
+  materialization on safe methods; Datastar fragment caches still hit existing
+  entries when full; `Headers.copy()`/`merge()` in C; lock-free
+  `Relay.publish()` bucket snapshots and direct waiter handoff; `_Pipe`/`_End`
+  break protocol cycles on close; `@baked` recursion depth guard; no `exec()`
+  in `Route.href()`.
 
 ## 5.11.3 - 2026-12-19
 

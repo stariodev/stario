@@ -28,7 +28,25 @@ from .tag import Tag
 from .types import Element, HtmlElement, SafeString
 
 type BakedNode = HtmlElement | BakeSlot | Tag
-type PlanSegment = SafeString | BakeSlot | AttrSlot | RawSlot
+
+
+class _KeepNewlineSlot:
+    __slots__ = ("slot",)
+
+    def __init__(self, slot: BakeSlot) -> None:
+        self.slot = slot
+
+
+type PlanSegment = SafeString | BakeSlot | _KeepNewlineSlot | AttrSlot | RawSlot
+
+_LEADING_NEWLINE_TAGS = frozenset(("<textarea", "<pre", "<listing"))
+
+
+def _splice_child_keep_nl(value: Any) -> str:
+    rendered = splice_child(value)
+    if rendered and rendered[0] in ("\n", "\r"):
+        return "\n" + rendered
+    return rendered
 
 
 def _reject_unsupported_parameter_kinds(sig: inspect.Signature) -> None:
@@ -60,6 +78,8 @@ def _reject_unused_parameters(
         segment_type = type(segment)
         if segment_type is BakeSlot:
             used.add(slot_name(cast(BakeSlot, segment)))
+        elif segment_type is _KeepNewlineSlot:
+            used.add(slot_name(cast(_KeepNewlineSlot, segment).slot))
         elif segment_type is AttrSlot:
             used.add(cast(AttrSlot, segment).name)
         elif segment_type is RawSlot:
@@ -137,7 +157,20 @@ def _flatten_node_into_segments(
             else:
                 if attrs is not None:
                     pending.append(">")
+                keep_nl = tag_start.rstrip(">").lower() in _LEADING_NEWLINE_TAGS
                 for child in cast(list[BakedNode], children):
+                    if (
+                        keep_nl
+                        and child is not None
+                        and not (type(child) is str and not child)
+                    ):
+                        keep_nl = False
+                        if type(child) is BakeSlot:
+                            if pending:
+                                segments.append(SafeString("".join(pending)))
+                                pending.clear()
+                            segments.append(_KeepNewlineSlot(cast(BakeSlot, child)))
+                            continue
                     _flatten_node_into_segments(
                         child,
                         pending,
@@ -353,6 +386,7 @@ def _generate_splice_function(
         "__stario_SafeString": SafeString,
         "__stario_attr": splice_attribute,
         "__stario_child": splice_child,
+        "__stario_child_nl": _splice_child_keep_nl,
         "__stario_raw": _splice_raw,
     }
 
@@ -403,6 +437,9 @@ def _generate_splice_function(
                 expr_parts.append(
                     f"__stario_raw({raw_slot.tag!r}, ({', '.join(parts_src)},))"
                 )
+            elif segment_type is _KeepNewlineSlot:
+                nl_slot = cast(_KeepNewlineSlot, segment)
+                expr_parts.append(f"__stario_child_nl({slot_name(nl_slot.slot)})")
             else:
                 slot = cast(BakeSlot, segment)
                 expr_parts.append(f"__stario_child({slot_name(slot)})")

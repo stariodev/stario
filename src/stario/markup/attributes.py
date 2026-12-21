@@ -59,7 +59,14 @@ def _styles_checked(declarations: StyleDeclarations) -> Attrs:
         # block. Literal checks, not a module-level regex: free-threaded
         # CPython increfs a module global (a compiled pattern) on every load,
         # from every thread, and string constants are immortal.
-        if ":" in key or ";" in key or "{" in key or "}" in key or "\\" in key:
+        if (
+            not key
+            or ":" in key
+            or ";" in key
+            or "{" in key
+            or "}" in key
+            or "\\" in key
+        ):
             raise StarioError(
                 f"Invalid CSS property name: {key!r}",
                 context={"property": key},

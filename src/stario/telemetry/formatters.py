@@ -9,7 +9,6 @@ import json as json_module
 import math
 import os
 from functools import lru_cache
-from traceback import StackSummary, format_exception_only, format_list
 from types import TracebackType
 from typing import Any, cast
 
@@ -54,6 +53,8 @@ def _walk_tb_application_frames(tb: TracebackType | None):
 
 
 def _format_single_exception(exc: BaseException) -> str:
+    from traceback import StackSummary, format_exception_only, format_list
+
     tb = exc.__traceback__
     if tb is None:
         return "".join(format_exception_only(type(exc), exc))
@@ -152,7 +153,7 @@ def dumps_json(value: Any) -> str:
     """Compact JSON for span export; unknown value types become strings."""
     try:
         return json_dumps(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return json_module.dumps(
             _finite_safe(value),
             allow_nan=False,

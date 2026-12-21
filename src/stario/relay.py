@@ -28,7 +28,7 @@ from collections import deque
 from collections.abc import AsyncIterator
 from threading import Lock
 from types import TracebackType
-from typing import Self, cast
+from typing import Self
 
 from stario.exceptions import StarioError, StarioRuntime
 
@@ -237,30 +237,27 @@ class RelaySubscription[T]:
     def _append_locked(self, msg: Msg[T]) -> None:
         # Inbox policy lives here so deliver() and enqueue() share it.
         items = self._items
-        if self._latest:
-            latest_items = cast(dict[str, Msg[T]], items)
+        if isinstance(items, dict):
             subject = msg[0]
-            if subject in latest_items:
+            if subject in items:
                 # Newer value for a buffered subject replaces it, latest at end.
-                del latest_items[subject]
+                del items[subject]
                 self.dropped += 1
-            elif self._maxsize is not None and len(latest_items) >= self._maxsize:
-                del latest_items[next(iter(latest_items))]
+            elif self._maxsize is not None and len(items) >= self._maxsize:
+                del items[next(iter(items))]
                 self.dropped += 1
-            latest_items[subject] = msg
+            items[subject] = msg
             return
-        queue = cast(deque[Msg[T]], items)
-        if self._maxsize is not None and len(queue) >= self._maxsize:
-            queue.popleft()
+        if self._maxsize is not None and len(items) >= self._maxsize:
+            items.popleft()
             self.dropped += 1
-        queue.append(msg)
+        items.append(msg)
 
     def _popleft_locked(self) -> Msg[T]:
         items = self._items
-        if self._latest:
-            latest_items = cast(dict[str, Msg[T]], items)
-            return latest_items.pop(next(iter(latest_items)))
-        return cast(deque[Msg[T]], items).popleft()
+        if isinstance(items, dict):
+            return items.pop(next(iter(items)))
+        return items.popleft()
 
     def deliver(self, msg: Msg[T], generation: int) -> None:
         # Runs on the subscription's own loop (same-loop publishers call it
@@ -333,12 +330,12 @@ class RelaySubscription[T]:
             self._relay.drop_subscription(self)
         return False
 
-    async def __aiter__(self) -> AsyncIterator[Msg[T]]:
-        # A fresh async generator per `async for`; each step just awaits receive().
+    def __aiter__(self) -> AsyncIterator[Msg[T]]:
         if not self.active:
             raise StarioRuntime("subscription must be used with async with")
-        while True:
-            yield await self.receive()
+        return self
+
+    __anext__ = receive
 
 
 class Relay[T]:
@@ -415,6 +412,9 @@ class Relay[T]:
             )
         if not _valid_subject(subject):
             raise StarioError("publish subject segments must be non-empty")
+
+        if not self.subs:
+            return
 
         msg: Msg[T] = (subject, data)
 

@@ -48,27 +48,34 @@ _FETCH_SITES_OK = frozenset({"same-origin", "none"})
 _FETCH_SITES_OK_SAME_SITE = _FETCH_SITES_OK | {"same-site"}
 
 
-def _authority(value: str) -> str:
-    """`host[:port]`, lowercased, default ports stripped; "" when no host."""
-    value = value.strip()
-    if "://" in value:
-        value = value.split("://", 1)[1]
-    # Authority is up to the first `/`; drop any userinfo just in case.
-    authority = value.split("/", 1)[0].rsplit("@", 1)[-1].lower()
-    if authority.endswith(":80") or authority.endswith(":443"):
-        authority = authority.rsplit(":", 1)[0]
+def _strip_default_port(authority: str, scheme: str) -> str:
+    default = ":443" if scheme == "https" else ":80" if scheme == "http" else ""
+    if default and authority.endswith(default):
+        return authority[: -len(default)]
     return authority
+
+
+def _origin_scheme_and_authority(value: str) -> tuple[str, str]:
+    """`(scheme, host[:port])` lowercased with default port stripped; `('', '')` if invalid."""
+    scheme, sep, rest = value.strip().lower().partition("://")
+    if not sep or scheme not in ("http", "https") or not rest or "/" in rest:
+        return "", ""
+    authority = _strip_default_port(rest.rsplit("@", 1)[-1], scheme)
+    return (scheme, authority) if authority else ("", "")
+
+
+def _host_authority(value: str, scheme: str) -> str:
+    """`host[:port]` from a `Host` header, lowercased with `scheme`'s default port stripped."""
+    value = value.strip()
+    if not value:
+        return ""
+    authority = value.split("/", 1)[0].rsplit("@", 1)[-1].lower()
+    return _strip_default_port(authority, scheme)
 
 
 def _origin(value: str) -> str:
     """`scheme://host[:port]` lowercased, default port stripped; "" if not one."""
-    scheme, sep, rest = value.strip().lower().partition("://")
-    if not sep or scheme not in ("http", "https") or not rest or "/" in rest:
-        return ""
-    authority = rest.rsplit("@", 1)[-1]
-    default = ":443" if scheme == "https" else ":80"
-    if authority.endswith(default):
-        authority = authority[: -len(default)]
+    scheme, authority = _origin_scheme_and_authority(value)
     return f"{scheme}://{authority}" if authority else ""
 
 
@@ -150,17 +157,31 @@ def same_origin(
         if fetch_site is not None:
             if fetch_site in allowed_sites or fetch_site.lower() in allowed_sites:
                 return False
+            if not trusted:
+                return True
             origin = req.headers.get("origin")
             return origin is None or _origin(origin) not in trusted
         origin = req.headers.get("origin")
         if origin is None:
             return False
+        if origin.strip() == "null":
+            return True
+        origin_scheme, origin_auth = _origin_scheme_and_authority(origin)
         host = req.headers.get("host") or ""
-        cross = origin.strip() == "null" or _authority(origin) != _authority(host)
-        return cross and _origin(origin) not in trusted
+        host_auth = _host_authority(host, origin_scheme) if origin_auth else ""
+        cross = not origin_auth or not host_auth or origin_auth != host_auth
+        if not cross:
+            return False
+        if not trusted:
+            return True
+        return f"{origin_scheme}://{origin_auth}" not in trusted
 
     def middleware(handler: Handler) -> Handler:
         async def wrapped(c: Context, w: Writer) -> None:
+            method = getattr(c, "_http_method", None)
+            if method in _FETCH_SAFE_METHODS:
+                await handler(c, w)
+                return
             if blocked(c.req):
                 w.text("Cross-origin request blocked", 403)
                 return

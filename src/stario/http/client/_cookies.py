@@ -21,7 +21,6 @@ cookie) is decided under that lock too, against the snapshot it replaces.
 from __future__ import annotations
 
 import heapq
-import http.cookies
 import re
 import socket
 import threading
@@ -107,6 +106,14 @@ def _pair(name: str, value: str) -> str:
         ) from exc
 
 
+def _unquote(value: str) -> str:
+    if len(value) < 2 or value[0] != '"' or value[-1] != '"':
+        return value
+    from http.cookies import _unquote as stdlib_unquote  # type: ignore[attr-defined]
+
+    return stdlib_unquote(value)
+
+
 def set_cookie_values(lines: Iterable[str]) -> dict[str, str]:
     """Name → value of the cookies `Set-Cookie` lines set, as the jar reads them.
 
@@ -118,7 +125,7 @@ def set_cookie_values(lines: Iterable[str]) -> dict[str, str]:
         parsed = parse_set_cookie(line)
         if parsed is None:
             continue
-        value = http.cookies._unquote(parsed[1])  # type: ignore[attr-defined]
+        value = _unquote(parsed[1])
         if value:
             cookies[parsed[0]] = value
     return cookies
@@ -460,21 +467,29 @@ class CookieJar(Mapping[str, str]):
 
     def cookies_for(self, host: str, path: str, secure: bool) -> list[tuple[str, str]]:
         """The (name, value) pairs a request to `host`/`path` carries, in RFC order."""
+        cookies = self._cookies
+        if not cookies:
+            return []
         host = _host_name(host)
-        host_is_ip = _is_ip(host)
+        host_is_ip: bool | None = None
         now = time.time()
-        found = [
-            c
-            for c in self._cookies
-            if (
-                host == c.domain
-                if c.host_only
-                else _domain_match(host, c.domain, host_is_ip=host_is_ip)
-            )
-            and _path_match(path, c.path)
-            and (secure or not c.secure)
-            and (c.expires is None or c.expires > now)
-        ]
+        found: list[_Cookie] = []
+        for c in cookies:
+            if c.secure and not secure:
+                continue
+            if c.expires is not None and c.expires <= now:
+                continue
+            if not _path_match(path, c.path):
+                continue
+            if c.host_only:
+                if host != c.domain:
+                    continue
+            elif host != c.domain:
+                if host_is_ip is None:
+                    host_is_ip = _is_ip(host)
+                if not _domain_match(host, c.domain, host_is_ip=host_is_ip):
+                    continue
+            found.append(c)
         found.sort(key=lambda c: (-len(c.path), c.order))
         return [(c.name, WireValue(c.wire)) for c in found]
 
@@ -549,7 +564,7 @@ def _from_line(
         domain, host_only = host, True
     # The mapping shows the value as `http.cookies` reads it (quotes and
     # their escapes removed); the wire keeps what the server wrote.
-    value = http.cookies._unquote(wire)  # type: ignore[attr-defined]
+    value = _unquote(wire)
     return _Cookie(
         name,
         value,
@@ -599,7 +614,7 @@ def _expiry(attributes: Mapping[str, str], now: float) -> float | None:
             if parsed.tzinfo is None:  # a date with no zone is UTC, not local time
                 parsed = parsed.replace(tzinfo=UTC)
             when = parsed.timestamp()
-        except (TypeError, ValueError, OverflowError, IndexError):
+        except TypeError, ValueError, OverflowError, IndexError:
             return None
         return min(when, now + _MAX_LIFETIME)
     return None

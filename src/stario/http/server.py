@@ -141,10 +141,7 @@ def _same_loop_factory(
 
 def gil_is_enabled() -> bool:
     """True when this process cannot run Python bytecode in parallel."""
-    check = getattr(sys, "_is_gil_enabled", None)
-    if check is None:
-        return True
-    return bool(check())
+    return bool(sys._is_gil_enabled())
 
 
 def require_thread_workers(threads: int) -> None:
@@ -166,8 +163,8 @@ def require_thread_workers(threads: int) -> None:
             ),
         )
     raise StarioError(
-        "STARIO_THREADS>1 requires free-threaded Python (3.14t)",
-        help_text="Run a 3.14t interpreter or set STARIO_THREADS=1.",
+        "STARIO_THREADS>1 requires free-threaded Python (3.14t+)",
+        help_text="Run a 3.14t+ interpreter or set STARIO_THREADS=1.",
     )
 
 
@@ -248,28 +245,27 @@ def _probe_unix_reuseport(flag: int) -> bool:
     global _unix_reuseport_ok
     if _unix_reuseport_ok is not None:
         return _unix_reuseport_ok
-    path = os.path.join(
-        os.getenv("TMPDIR", "/tmp"), f"stario-reuseport-{os.getpid()}.sock"
-    )
+    from tempfile import TemporaryDirectory
+
     first = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     second: socket.socket | None = None
     try:
-        first.setsockopt(socket.SOL_SOCKET, flag, 1)
-        first.bind(path)
-        first.listen(1)
-        second = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        second.setsockopt(socket.SOL_SOCKET, flag, 1)
-        second.bind(path)
-        second.listen(1)
-        _unix_reuseport_ok = True
+        with TemporaryDirectory(prefix="stario-reuseport-") as tmpdir:
+            path = os.path.join(tmpdir, "probe.sock")
+            first.setsockopt(socket.SOL_SOCKET, flag, 1)
+            first.bind(path)
+            first.listen(1)
+            second = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            second.setsockopt(socket.SOL_SOCKET, flag, 1)
+            second.bind(path)
+            second.listen(1)
+            _unix_reuseport_ok = True
     except OSError:
         _unix_reuseport_ok = False
     finally:
         first.close()
         if second is not None:
             second.close()
-        with suppress(FileNotFoundError, OSError):
-            os.unlink(path)
     return _unix_reuseport_ok
 
 
@@ -543,8 +539,15 @@ class Server:
         )
         close_deadline = loop.time() + force_close_budget
         while connections and not self._urgent_drain and loop.time() < close_deadline:
-            force_closed += await self._force_close_open_transports(connections)
-            await asyncio.sleep(0)
+            closed_now = await self._force_close_open_transports(connections)
+            force_closed += closed_now
+            if closed_now == 0:
+                remaining = close_deadline - loop.time()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(0.01, remaining))
+            else:
+                await asyncio.sleep(0)
 
         # A close()d transport flushes forever against a peer that stopped
         # reading; wait_closed() would hang on it. abort() drops the socket.
@@ -715,15 +718,15 @@ class Server:
             app.signal_shutdown()
 
         previous_handlers: dict[signal.Signals, PreviousSignalHandler] = {}
+
+        def _on_signal(_signum: int, _frame: FrameType | None) -> None:
+            loop.call_soon_threadsafe(on_signal)
+
         for sig in SHUTDOWN_SIGNALS:
             try:
                 previous_handlers[sig] = signal.getsignal(sig)
-
-                def _on_signal(_signum: int, _frame: FrameType | None) -> None:
-                    loop.call_soon_threadsafe(on_signal)
-
                 signal.signal(sig, _on_signal)
-            except (RuntimeError, ValueError):
+            except RuntimeError, ValueError:
                 continue
 
         try:
@@ -735,7 +738,7 @@ class Server:
                         signal.signal(sig, signal.SIG_IGN)
                     else:
                         signal.signal(sig, previous)
-                except (RuntimeError, ValueError):
+                except RuntimeError, ValueError:
                     continue
 
     @contextmanager
@@ -858,6 +861,7 @@ class Server:
         )
         cancelled: list[str] = []
         started_workers: list[_LoopWorker] = []
+        joined = False
         try:
             listener = await self._create_listener(
                 sock,
@@ -896,6 +900,7 @@ class Server:
                     )
             finally:
                 app.signal_shutdown()
+                joined = True
                 for worker in started_workers:
                     await asyncio.to_thread(worker.join, join_timeout)
                 # Workers drain on their own loops; thread 0 owns the span.
@@ -917,9 +922,10 @@ class Server:
                 if errors:
                     raise errors[0]
         except BaseException:
-            app.signal_shutdown()
-            for worker in started_workers:
-                await asyncio.to_thread(worker.join, min(join_timeout, 1.0))
+            if not joined:
+                app.signal_shutdown()
+                for worker in started_workers:
+                    await asyncio.to_thread(worker.join, min(join_timeout, 1.0))
             raise
         finally:
             if sock is not None:

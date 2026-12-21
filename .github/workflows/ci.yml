@@ -16,9 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.14t is the free-threaded build: the cp314t wheel and
+        # 3.14t/3.15t are free-threaded builds: the cp314t/cp315t wheels and
         # STARIO_THREADS>1 are only real if the suite runs with the GIL off.
-        python-version: ["3.12", "3.13", "3.14", "3.14t"]
+        python-version: ["3.14", "3.14t", "3.15", "3.15t"]
     runs-on: ubuntu-26.04
     # A hung apt mirror or build stops here, not at the 6-hour default.
     timeout-minutes: 30
@@ -55,7 +55,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --all-extras
       - name: GIL is off on the free-threaded build
-        if: matrix.python-version == '3.14t'
+        if: endsWith(matrix.python-version, 't')
         run: |
           uv run python -c "import sys, stario_cython.exchange, stario_cython.protocol, stario_cython.markup, stario_cython.codecs, stario_cython.client; assert not sys._is_gil_enabled(), 'an extension re-enabled the GIL'"
       - run: uv run ruff check src tests setup.py
@@ -84,7 +84,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13", "3.14", "3.14t"]
+        python-version: ["3.14", "3.14t", "3.15", "3.15t"]
     runs-on: windows-latest
     # The first vcpkg build of the native libraries takes several minutes.
     timeout-minutes: 45
@@ -116,7 +116,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --all-extras
       - name: GIL is off on the free-threaded build
-        if: matrix.python-version == '3.14t'
+        if: endsWith(matrix.python-version, 't')
         run: |
           uv run python -c "import sys, stario_cython.exchange, stario_cython.protocol, stario_cython.markup, stario_cython.codecs, stario_cython.client; assert not sys._is_gil_enabled(), 'an extension re-enabled the GIL'"
       # Windows' own curl.exe has no HTTP/2 (nghttp2); the curl.se build does.

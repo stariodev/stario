@@ -12,17 +12,17 @@ functions must be safe to call from any thread.
 import json as json_module
 import sys
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any
 
 type JsonScalar = str | int | float | bool | None
-type JsonValue = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
+type JsonValue = JsonScalar | list[JsonValue] | dict[str, JsonValue]
 type JsonEncode = Callable[[Any], str | bytes]
 type JsonDecode = Callable[[str | bytes | bytearray], Any]
 
 # The GIL is off (a free-threaded build that kept it off), read without
 # `sysconfig`, which costs a process 0.3 MB. A build that turns the GIL back
 # on never turns it off again, so the shared encoder stays safe there.
-if not getattr(sys, "_is_gil_enabled", lambda: True)():
+if not sys._is_gil_enabled():
     # Free-threaded: one shared encoder would have its refcount written by
     # every thread on every call. An encoder per call scales.
     def _stdlib_encode(value: Any, /) -> str:
@@ -62,13 +62,13 @@ def set_codec(encode: JsonEncode, decode: JsonDecode, /) -> None:
 def dumps(value: object, /) -> str:
     """Serialize a value as compact JSON text."""
     out = _encode(value)
-    return out if type(out) is str else cast(bytes, out).decode()
+    return out if isinstance(out, str) else out.decode()
 
 
 def dumps_bytes(value: object, /) -> bytes:
     """Serialize a value as compact UTF-8 JSON bytes."""
     out = _encode(value)
-    return out if type(out) is bytes else cast(str, out).encode()
+    return out if isinstance(out, bytes) else out.encode()
 
 
 def dumps_script(value: object, /) -> str:

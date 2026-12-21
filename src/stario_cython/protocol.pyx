@@ -17,16 +17,6 @@ import logging
 from collections import deque
 from threading import Lock
 
-from stario_cython.exchange import (
-    Connections as _Connections,
-    bind_loop_connections as _bind_loop_connections,
-    loop_connections as _loop_connections,
-)
-
-globals()["Connections"] = _Connections
-globals()["bind_loop_connections"] = _bind_loop_connections
-globals()["loop_connections"] = _loop_connections
-
 from libc.stddef cimport size_t
 from libc.stdint cimport int32_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc
@@ -2726,13 +2716,14 @@ cdef class CHttpProtocol(HttpConnection):
             self._drop_pending()
             return
 
-        conn = exchange.headers.c_get(b"connection")
-        if conn is not None and (
-            conn == b"close" or conn.lower() == b"close"
-        ):
-            self._close_when_done(exchange)
-            self._drop_pending()
-            return
+        if not exchange.headers.c_empty():
+            conn = exchange.headers.c_get(b"connection")
+            if conn is not None and (
+                conn == b"close" or conn.lower() == b"close"
+            ):
+                self._close_when_done(exchange)
+                self._drop_pending()
+                return
 
         keep = exchange._keep_alive
         if not keep or (
@@ -3698,9 +3689,14 @@ cdef class CHttpProtocol(HttpConnection):
         )
 
     cdef void _h2_response_sent(self, int32_t stream_id):
-        cdef RequestExchange ex = self.h2_streams.get(stream_id)
-        if ex is None:
+        cdef void* ptr
+        cdef RequestExchange ex
+        if self.h2 == NULL:
             return
+        ptr = nghttp2_session_get_stream_user_data(self.h2, stream_id)
+        if ptr == NULL:
+            return
+        ex = <RequestExchange>ptr
         ex._h2_end_sent = True
         self._h2_reset_if_half_open(ex)
 
@@ -3709,7 +3705,7 @@ cdef class CHttpProtocol(HttpConnection):
         # the request, so stop the client sending it (and pinning the stream).
         if self.h2 == NULL or not ex._h2_end_sent or not ex.handler_done:
             return
-        if self.h2_streams.get(ex._h2_stream_id) is not ex:
+        if nghttp2_session_get_stream_user_data(self.h2, ex._h2_stream_id) != <void*>ex:
             return
         if nghttp2_session_get_stream_remote_close(self.h2, ex._h2_stream_id) != 0:
             return
@@ -3751,10 +3747,11 @@ cdef class CHttpProtocol(HttpConnection):
         self._h2_send()
 
     cdef void _h2_reject_stream(self, int32_t stream_id, uint32_t error_code) noexcept:
-        cdef RequestExchange ex = self.h2_streams.get(stream_id)
-        if ex is not None:
-            self._h2_settle(ex)
+        cdef void* ptr
         if self.h2 != NULL:
+            ptr = nghttp2_session_get_stream_user_data(self.h2, stream_id)
+            if ptr != NULL:
+                self._h2_settle(<RequestExchange>ptr)
             nghttp2_submit_rst_stream(self.h2, NGHTTP2_FLAG_NONE, stream_id, error_code)
 
     cdef ssize_t _h2_read_data(
@@ -3954,7 +3951,10 @@ cdef class CHttpProtocol(HttpConnection):
         """The stream is still mapped: a reset or released stream must not
         be written to, and must not mark the exchange outbound (it would
         never return to the pool)."""
-        return self.h2_streams.get(ex._h2_stream_id) is ex
+        return (
+            self.h2 != NULL
+            and nghttp2_session_get_stream_user_data(self.h2, ex._h2_stream_id) == <void*>ex
+        )
 
     cdef int _h2_submit(
         self,
@@ -4088,9 +4088,13 @@ cdef class CHttpProtocol(HttpConnection):
             return
         if nva and nva[0][0] == b":status" and nva[0][1] == b"100":
             # Interim 100-continue: non-final HEADERS; the real response follows.
-            self._h2_submit(
+            rv = self._h2_submit(
                 ex, nva, not skip_user, skip_ce, skip_cl, skip_ct, True, False
             )
+            if rv != 0:
+                if rv < 0:
+                    self._h2_submit_failed(ex, rv)
+                return
             self._h2_send()
             return
         if ex._h2_headers_sent:
@@ -4120,7 +4124,7 @@ cdef class CHttpProtocol(HttpConnection):
         cdef Py_ssize_t off
         cdef Py_ssize_t keep
         cdef Py_ssize_t n
-        if pending == b"" or pending is None:
+        if pending is None or pending == b"":
             # A caller's bytearray is copied: it is extended in place below
             # and may be reused by the caller before nghttp2 sends it.
             if PyBytes_Check(data):

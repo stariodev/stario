@@ -8,7 +8,7 @@ license-files = ["LICENSE", "vendor/llhttp/LICENSE-MIT"]
 authors = [
     { name = "Adam Bobowski", email = "adam.bobowski@wratilabs.com" }
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 keywords = ["asyncio", "http", "hypermedia", "html", "sse", "framework"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -19,9 +19,8 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Cython",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Internet :: WWW/HTTP",
     "Typing :: Typed",
 ]
@@ -56,7 +55,7 @@ stario_cython = ["*.c", "*.pxd", "*.pxi", "*.pyx"]
 # (manylinux ships an nghttp2 that predates the CONTINUATION flood fix), or by
 # scripts/build-native-deps.ps1 (vcpkg, static, plus zlib) on Windows.
 [tool.cibuildwheel]
-build = ["cp312-*", "cp313-*", "cp314-*", "cp314t-*"]
+build = ["cp314-*", "cp314t-*", "cp315-*", "cp315t-*"]
 skip = ["*-musllinux_*"]
 test-groups = ["test"]
 # setup.py: wheel tests load the Brotli version policy from it.
@@ -112,13 +111,13 @@ timeout = 120
 timeout_method = "thread"
 
 [tool.pyrefly]
-python-version = "3.12"
+python-version = "3.14"
 project-includes = ["src", "tests", "examples"]
 project-excludes = ["benchmarks", "examples/jinja", "**/.venv", "**/__pycache__"]
 search-path = [".", "src", "examples/chat-room"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 88
 src = ["src", "tests", "examples"]
 exclude = [

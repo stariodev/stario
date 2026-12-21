@@ -123,7 +123,7 @@ def _reject_uppercase_key(helper: str, key: str, alternative: str) -> None:
         f"rest would change how the attribute works. Use {alternative}, "
         "where the name is a JavaScript object key.",
     )
-    if any(c.isupper() for c in key):
+    if key != key.lower() and any(c.isupper() for c in key):
         raise StarioError(
             f"data.{helper}() cannot use a name with uppercase letters: {key!r}",
             context={"helper": helper, "name": key},
@@ -150,7 +150,7 @@ def _validate_modifier(
         "'__' starts a Datastar modifier in an attribute name, so a modifier "
         "value cannot contain '__'.",
     )
-    if reject_uppercase and any(c.isupper() for c in value):
+    if reject_uppercase and value != value.lower() and any(c.isupper() for c in value):
         raise StarioError(
             f"data.{helper}() {modifier}={value!r} cannot carry uppercase letters",
             context={"helper": helper, "modifier": modifier, "value": value},
@@ -240,17 +240,14 @@ class DatastarAttributes:
         # Attrs(' data-attr:title="$item.label"')
         ```
         """
-        if len(_ATTR) < _CAP:
-            cache_key = (self.prefix, key, expression)
-            hit = _ATTR.get(cache_key)
-            if hit is not None:
-                return hit
-        else:
-            cache_key = ()
+        cache_key = (self.prefix, key, expression)
+        hit = _ATTR.get(cache_key)
+        if hit is not None:
+            return hit
         validate_attribute_key(key)
         _reject_uppercase_key("attr", key, "data.attrs({key: expression})")
         text = f' {self.prefix}attr:{key}="{escape_attr(expression)}"'
-        return remember_attrs(_ATTR, cache_key, text) if cache_key else Attrs(text)
+        return remember_attrs(_ATTR, cache_key, text)
 
     def attrs(self, mapping: dict[str, str]) -> Attrs:
         """Set several HTML attributes from a mapping of expressions.
@@ -282,13 +279,10 @@ class DatastarAttributes:
         # Attrs(' data-bind__prop.checked__event.change="isChecked"')
         ```
         """
-        if len(_BIND) < _CAP:
-            cache_key = (self.prefix, signal_name, prop, event)
-            hit = _BIND.get(cache_key)
-            if hit is not None:
-                return hit
-        else:
-            cache_key = ()
+        cache_key = (self.prefix, signal_name, prop, event)
+        hit = _BIND.get(cache_key)
+        if hit is not None:
+            return hit
         check_signal_name(signal_name)
         modifiers = ""
         if prop is not None:
@@ -298,7 +292,7 @@ class DatastarAttributes:
             _validate_modifier("bind", "event", event, reject_uppercase=True)
             modifiers += f"__event.{event}"
         text = f' {self.prefix}bind{modifiers}="{escape_attr(signal_name)}"'
-        return remember_attrs(_BIND, cache_key, text) if cache_key else Attrs(text)
+        return remember_attrs(_BIND, cache_key, text)
 
     def class_(self, name: str, expression: str) -> Attrs:
         """Toggle one CSS class from a reactive expression.
@@ -515,8 +509,6 @@ class DatastarAttributes:
                 validate_attribute_key(event)
                 return Attrs(f' {self.prefix}on:{event}="{escape_attr(expression)}"')
             cache_key: tuple[object, ...] = ()
-        elif len(_ON) >= _CAP:
-            cache_key = ()
         else:
             cache_key = (
                 self.prefix,
@@ -582,7 +574,8 @@ class DatastarAttributes:
             modifiers.append("prevent")
         if stop:
             modifiers.append("stop")
-        modifiers += _timing(delay, debounce, throttle)
+        if delay is not None or debounce is not None or throttle is not None:
+            modifiers += _timing(delay, debounce, throttle)
         if view_transition:
             modifiers.append("viewtransition")
 
@@ -633,7 +626,11 @@ class DatastarAttributes:
                         "threshold."
                         + _validate_modifier("on_intersect", "threshold", threshold)
                     )
-            elif 0.0 <= threshold <= 1.0:
+            elif (
+                isinstance(threshold, (int, float))
+                and not isinstance(threshold, bool)
+                and 0.0 <= threshold <= 1.0
+            ):
                 modifiers.append(f"threshold.{round(threshold * 100)}")
             else:
                 raise StarioError(
@@ -651,7 +648,8 @@ class DatastarAttributes:
             modifiers.append("once")
         if exit:
             modifiers.append("exit")
-        modifiers += _timing(delay, debounce, throttle)
+        if delay is not None or debounce is not None or throttle is not None:
+            modifiers += _timing(delay, debounce, throttle)
         if view_transition:
             modifiers.append("viewtransition")
 

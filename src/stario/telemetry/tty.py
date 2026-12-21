@@ -54,7 +54,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
-from pathlib import Path
 from types import TracebackType
 from typing import Any, TextIO, cast
 from unicodedata import combining, east_asian_width
@@ -105,7 +104,7 @@ def enable_windows_console_vt() -> None:
             enable_vt = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
             if kernel32.SetConsoleMode(handle, mode.value | enable_vt):
                 _WIN32_VT_ENABLED = True
-    except (OSError, AttributeError):
+    except OSError, AttributeError:
         pass
 
 
@@ -233,8 +232,8 @@ def _isatty(stream: object) -> bool:
 @functools.cache
 def _home_dir() -> str | None:
     try:
-        home = str(Path.home())
-    except (RuntimeError, KeyError, OSError):
+        home = os.path.expanduser("~")
+    except RuntimeError, KeyError, OSError:
         return None
     return home if len(home) > 1 else None
 
@@ -473,7 +472,7 @@ def _status_code(span: RecordingSpan) -> int | None:
             continue
         try:
             return int(span.attributes[key])
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             continue
     return None
 
@@ -1414,7 +1413,7 @@ class TTYTracer:
             resolved = codecs.lookup(
                 getattr(self._out, "encoding", None) or "utf-8"
             ).name
-        except (LookupError, TypeError):
+        except LookupError, TypeError:
             resolved = "utf-8"
         self._write_enc = None if resolved.startswith("utf") else resolved
         self._ascii = self._write_enc is not None if ascii is None else bool(ascii)

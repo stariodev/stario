@@ -28,7 +28,6 @@ import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC
 from os import stat_result
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, TypeGuard
@@ -268,6 +267,8 @@ def _negotiate_cached(accept: bytes, available: tuple[bytes, ...]) -> bytes | No
 
 def _negotiate(accept: bytes, available: tuple[bytes, ...]) -> bytes | None:
     """`negotiate_content_encoding` over `CODECS`; few distinct headers repeat."""
+    if not accept:
+        return None
     if len(accept) > 512:
         return negotiate_content_encoding(accept, available, CODECS)
     return _negotiate_cached(accept, available)
@@ -278,19 +279,19 @@ def _identity(stat: stat_result) -> tuple[int, int, int, int]:
 
 
 def _is_relative(path: object) -> TypeGuard[str]:
-    return (
-        type(path) is str
-        and bool(path)
-        and len(path) <= MAX_PATH_CHARS
-        and "\0" not in path
-        and "\\" not in path
-        and not path.startswith("/")
-        and not any(
-            part in {"", ".", ".."} or len(part) > MAX_SEGMENT_CHARS
-            for part in path.split("/")
-        )
-        and not (WINDOWS and any(map(_windows_unsafe, path.split("/"))))
-    )
+    if (
+        type(path) is not str
+        or not path
+        or len(path) > MAX_PATH_CHARS
+        or "\0" in path
+        or "\\" in path
+        or path.startswith("/")
+    ):
+        return False
+    parts = path.split("/")
+    if any(part in {"", ".", ".."} or len(part) > MAX_SEGMENT_CHARS for part in parts):
+        return False
+    return not (WINDOWS and any(map(_windows_unsafe, parts)))
 
 
 def _windows_unsafe(part: str) -> bool:
@@ -320,6 +321,8 @@ def _short_name_alias(directory: Path, path: str) -> bool:
     segment shaped like one must appear verbatim in its directory listing.
     Windows expands aliases in resolve(), and `Files` checks that path instead.
     """
+    if "~" not in path:
+        return False
     current = directory
     for part in path.split("/"):
         following = current / part
@@ -367,7 +370,7 @@ def _final_path_api() -> Any:
 
         kernel32 = ctypes.WinDLL("kernel32")  # pyrefly: ignore[missing-attribute]
         api = kernel32.GetFinalPathNameByHandleW
-    except (ImportError, AttributeError, OSError):
+    except ImportError, AttributeError, OSError:
         return None
     api.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
     api.restype = wintypes.DWORD
@@ -384,7 +387,7 @@ def _windows_final_path(fd: int) -> str | None:
         import msvcrt
 
         handle = msvcrt.get_osfhandle(fd)  # pyrefly: ignore[missing-attribute]
-    except (ImportError, OSError):
+    except ImportError, OSError:
         return None
     size = 1024
     while True:
@@ -647,6 +650,7 @@ def _not_found(writer: Writer) -> None:
 
 
 def _date_matches(value: bytes, modified: float) -> bool:
+    from datetime import UTC
     from email.utils import parsedate_to_datetime
 
     try:
@@ -654,7 +658,7 @@ def _date_matches(value: bytes, modified: float) -> bool:
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=UTC)
         return int(modified) <= int(parsed.timestamp())
-    except (UnicodeDecodeError, OverflowError, TypeError, ValueError):
+    except UnicodeDecodeError, OverflowError, TypeError, ValueError:
         return False
 
 
@@ -1528,9 +1532,10 @@ class Files(_Mount):
             try:
                 if file_stat.st_size > self.max_file_size or file_stat.st_size > budget:
                     entry = None
+                    after = file_stat
                 else:
                     entry = self._hold(path, path.read_bytes(), budget, identity)
-                after = path.stat()
+                    after = path.stat() if entry is not None else file_stat
             except FileNotFoundError:
                 continue
             stats["files"] += 1

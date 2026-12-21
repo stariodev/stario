@@ -107,3 +107,219 @@ async def test_relay_subscription_resets_dropped_on_reentry() -> None:
 def test_tty_sanitize_and_cell_width_handle_line_seps_and_format_chars() -> None:
     assert _sanitize("a\u2028b\u2029c", multiline=False) == "a\\u2028b\\u2029c"
     assert _cell_width("\u200b") == 0  # ZERO WIDTH SPACE (Cf)
+
+
+def test_accept_encoding_nan_and_inf_treated_as_zero() -> None:
+    from stario.http.compression import (
+        negotiate_content_encoding,
+        parse_accept_encoding,
+    )
+
+    parsed = parse_accept_encoding(b"gzip;q=nan, br;q=inf, zstd;q=-inf")
+    assert parsed[b"gzip"] == 0.0
+    assert parsed[b"br"] == 0.0
+    assert parsed[b"zstd"] == 0.0
+    assert negotiate_content_encoding(b"gzip;q=nan, br;q=inf", (b"gzip", b"br")) is None
+
+
+def test_styles_rejects_empty_property_name() -> None:
+    from stario.markup import styles
+
+    with pytest.raises(StarioError):
+        styles({"": "red"})
+
+
+def test_baked_textarea_preserves_dynamic_leading_newline() -> None:
+    from stario import baked, h, render
+
+    @baked
+    def editor(text: str):
+        return h.Textarea(text)
+
+    @baked
+    def code_block(text: str):
+        return h.Pre(text)
+
+    assert render(editor("\nhello")) == "<textarea>\n\nhello</textarea>"
+    assert render(editor("hello")) == "<textarea>hello</textarea>"
+    assert render(code_block("\nline")) == "<pre>\n\nline</pre>"
+
+
+async def test_multipart_empty_file_parts_count_toward_max_fields() -> None:
+    from stario import App, Route
+    from stario.exceptions import RequestBodyError
+    from stario.forms import read_form
+    from stario.testing import TestClient
+
+    app = App()
+
+    async def submit(c, w):
+        try:
+            with await read_form(c.req, max_fields=2) as form:
+                w.text(f"ok:{form.get('a', '')}:{1 if form.file('f') else 0}")
+        except RequestBodyError as exc:
+            w.text(exc.message, exc.status_code)
+
+    app.add(Route("POST /submit"), submit)
+
+    boundary = "----stario60"
+    # 2 empty file parts + 1 text field = 3 > max_fields=2 -> 413
+    body_over = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="f1"; filename=""\r\n\r\n'
+        f"\r\n--{boundary}\r\n"
+        'Content-Disposition: form-data; name="f2"; filename=""\r\n\r\n'
+        f"\r\n--{boundary}\r\n"
+        'Content-Disposition: form-data; name="a"\r\n\r\nhi'
+        f"\r\n--{boundary}--\r\n"
+    ).encode()
+    # 1 empty-filename part with actual bytes (becomes file, not empty_part) + 2 text fields = ok
+    body_file = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="f"; filename=""\r\n\r\nDATA'
+        f"\r\n--{boundary}\r\n"
+        'Content-Disposition: form-data; name="a"\r\n\r\nhi'
+        f"\r\n--{boundary}\r\n"
+        'Content-Disposition: form-data; name="b"\r\n\r\n2'
+        f"\r\n--{boundary}--\r\n"
+    ).encode()
+
+    async with TestClient(app) as client:
+        r1 = await client.post(
+            "/submit",
+            content=body_over,
+            headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert r1.status_code == 413
+
+        r2 = await client.post(
+            "/submit",
+            content=body_file,
+            headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert r2.status_code == 200
+        assert r2.text == "ok:hi:1"
+
+
+async def test_same_origin_checks_scheme_matching_default_ports() -> None:
+    from stario import App, Route
+    from stario.http.middleware import same_origin
+    from stario.testing import TestClient
+
+    app = App()
+    app.use("/", same_origin())
+
+    async def post_ok(c, w):
+        w.text("ok")
+
+    app.add(Route("POST /act"), post_ok)
+
+    async with TestClient(app) as client:
+        # http://example.com:443 must NOT match Host: example.com
+        r1 = await client.post(
+            "/act",
+            headers={"host": "example.com", "origin": "http://example.com:443"},
+        )
+        assert r1.status_code == 403
+
+        # https://example.com:80 must NOT match Host: example.com
+        r2 = await client.post(
+            "/act",
+            headers={"host": "example.com", "origin": "https://example.com:80"},
+        )
+        assert r2.status_code == 403
+
+        # http://example.com:443 DOES match Host: example.com:443
+        r3 = await client.post(
+            "/act",
+            headers={"host": "example.com:443", "origin": "http://example.com:443"},
+        )
+        assert r3.status_code == 200
+
+        # Empty origin is blocked
+        r4 = await client.post(
+            "/act",
+            headers={"host": "example.com", "origin": ""},
+        )
+        assert r4.status_code == 403
+
+
+def test_datastar_cache_full_still_hits_existing_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from stario.datastar import actions, at, attributes
+
+    full = {("get", "/cached"): "@get('/cached')"}
+    for i in range(actions.FRAGMENT_CACHE_MAX - 1):
+        full[("get", f"/k{i}")] = f"@get('/k{i}')"
+    monkeypatch.setattr(actions, "_FETCH", full)
+    assert at.get("/cached") is full[("get", "/cached")]
+
+    full_attr = {("data-", "title", "$x"): data.attr("title", "$x")}
+    for i in range(actions.FRAGMENT_CACHE_MAX - 1):
+        full_attr[("data-", f"k{i}", "$x")] = full_attr[("data-", "title", "$x")]
+    monkeypatch.setattr(attributes, "_ATTR", full_attr)
+    assert data.attr("title", "$x") is full_attr[("data-", "title", "$x")]
+
+
+def test_bounded_decoders_grow_on_demand_and_handle_small_chunks() -> None:
+    from stario_cython.codecs import (
+        BrotliDecoder,
+        ZstdDecoder,
+        brotli_compress,
+        zstd_compress,
+    )
+
+    payload = b"hello stario 6.0! " * 200
+    for compress, dec_cls in (
+        (brotli_compress, BrotliDecoder),
+        (zstd_compress, ZstdDecoder),
+    ):
+        compressed = compress(payload, 3, 0)
+        # Huge max_length on small payload must return full payload without error
+        dec_big = dec_cls()
+        assert dec_big.decompress(compressed, max_length=16 * 1024 * 1024) == payload
+        assert dec_big.is_finished()
+
+        # Small max_length looping must reconstruct exact payload
+        dec_small = dec_cls()
+        out = bytearray()
+        tail = compressed
+        while not dec_small.is_finished():
+            chunk = dec_small.decompress(tail, max_length=128)
+            assert len(chunk) <= 128
+            out.extend(chunk)
+            tail = dec_small.unconsumed_tail
+        assert bytes(out) == payload
+
+
+def test_cookie_and_intersect_reject_bool_and_headers_contains_non_str() -> None:
+    from stario.cookies import set_cookie
+    from stario_cython.exchange import RequestHeaders
+
+    with pytest.raises(StarioError):
+        data.on_intersect("go()", threshold=True)
+
+    class _DummyWriter:
+        headers = Headers()
+
+    with pytest.raises(StarioError):
+        set_cookie(_DummyWriter(), "sid", "1", expires=True)  # type: ignore[arg-type]
+
+    rh = RequestHeaders({"x-test": "1"})
+    assert (123 in rh) is False  # type: ignore[operator]
+    assert "x-test" in rh
+
+
+async def test_loop_state_close_is_idempotent() -> None:
+    loop = asyncio.get_running_loop()
+    state = LoopState(
+        loop,
+        limit=None,
+        idle_connection_timeout=30.0,
+        max_header_bytes=8192,
+        forget=lambda _loop: None,
+    )
+    state.close()
+    state.close()
+    assert state.closed is True

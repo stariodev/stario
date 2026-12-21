@@ -1,5 +1,6 @@
 """HTTP content-coding negotiation and one-shot encoding for precompressed files."""
 
+import math
 from collections.abc import Iterable, Mapping
 from functools import lru_cache
 from types import MappingProxyType
@@ -80,6 +81,8 @@ def _parse_accept_encoding_uncached(accept_encoding: bytes) -> dict[bytes, float
                     q = float(value)
                 except ValueError:
                     q = 0.0
+                if not math.isfinite(q):
+                    q = 0.0
                 break
 
         parsed[token] = max(0.0, min(1.0, q))
@@ -110,17 +113,21 @@ def negotiate_content_encoding(
     `preference` lists the encodings this path serves, best first; it breaks
     ties between encodings the client weights equally.
     """
-    if accept_encoding is None:
+    if not accept_encoding:
         return None
 
     accepted = parse_accept_encoding(accept_encoding)
     wildcard_q = accepted.get(b"*", 0.0)
-    available_set = set(available)
+    available_items = (
+        available
+        if isinstance(available, (set, frozenset, dict, tuple, list))
+        else tuple(available)
+    )
     best_q = 0.0
     best_encoding: bytes | None = None
 
     for encoding in preference:
-        if encoding not in available_set:
+        if encoding not in available_items:
             continue
         q = accepted.get(encoding, wildcard_q)
         if q > best_q:

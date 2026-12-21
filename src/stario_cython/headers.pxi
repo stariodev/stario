@@ -1,7 +1,7 @@
 """Response header list (``w.headers``). Included into ``exchange.pyx``."""
 
 cdef enum:
-    INTERN_MAX = 36
+    INTERN_MAX = 48
     INTERN_TABLE_SIZE = 64
 
 cdef extern from *:
@@ -451,7 +451,7 @@ cdef class Headers:
     cdef Py_ssize_t _find_n(self, const char* name, Py_ssize_t n) noexcept:
         cdef char buf[HEADER_NAME_STACK]
         cdef Py_ssize_t i
-        if n >= HEADER_NAME_STACK:
+        if self._n == 0 or n >= HEADER_NAME_STACK:
             return -1
         _lower_copy(buf, name, <size_t>n)
         for i in range(self._n):
@@ -537,10 +537,10 @@ cdef class Headers:
             PyBytes_GET_SIZE(key),
         )
 
-    cdef void c_clear(self):
+    cdef void c_clear(self) noexcept:
         self._n = 0
 
-    cdef bint c_empty(self):
+    cdef bint c_empty(self) noexcept:
         return self._n == 0
 
     cdef bint c_vary_contains(self, object token):
@@ -595,7 +595,7 @@ cdef class Headers:
         Py_ssize_t n,
     ) except -1:
         cdef bytearray ba = buf
-        cdef Py_ssize_t need = length[0] + n
+        cdef Py_ssize_t need
         cdef Py_ssize_t cap = PyByteArray_GET_SIZE(ba)
         cdef Py_ssize_t next_cap
         if n <= 0:

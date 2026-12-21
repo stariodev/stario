@@ -443,19 +443,26 @@ cdef class ParsedQuery:
         return _query_name_matches(buf, &self._params[i], kbuf, klen, key)
 
     cdef object _index_get(self, object key, object default):
+        cdef const char* buf
         cdef const char* kbuf
         cdef Py_ssize_t klen
         cdef Py_ssize_t i
         self._ensure_index()
         if self._pcount == 0:
             return default
+        buf = self._query_buf()
+        if buf == NULL:
+            return default
         kbuf = PyUnicode_AsUTF8AndSize(key, &klen)
         for i in range(self._pcount):
-            if self._name_eq(i, kbuf, klen, key):
-                return self._decode_value_at(i)
+            if _query_name_matches(buf, &self._params[i], kbuf, klen, key):
+                return _decode_query_component(
+                    buf + self._params[i].value_off, self._params[i].value_len
+                )
         return default
 
     cdef list _index_getlist(self, object key):
+        cdef const char* buf
         cdef const char* kbuf
         cdef Py_ssize_t klen
         cdef Py_ssize_t i
@@ -463,22 +470,33 @@ cdef class ParsedQuery:
         self._ensure_index()
         if self._pcount == 0:
             return out
+        buf = self._query_buf()
+        if buf == NULL:
+            return out
         kbuf = PyUnicode_AsUTF8AndSize(key, &klen)
         for i in range(self._pcount):
-            if self._name_eq(i, kbuf, klen, key):
-                out.append(self._decode_value_at(i))
+            if _query_name_matches(buf, &self._params[i], kbuf, klen, key):
+                out.append(
+                    _decode_query_component(
+                        buf + self._params[i].value_off, self._params[i].value_len
+                    )
+                )
         return out
 
     cdef bint _index_contains(self, object key) except -1:
+        cdef const char* buf
         cdef const char* kbuf
         cdef Py_ssize_t klen
         cdef Py_ssize_t i
         self._ensure_index()
         if self._pcount == 0:
             return False
+        buf = self._query_buf()
+        if buf == NULL:
+            return False
         kbuf = PyUnicode_AsUTF8AndSize(key, &klen)
         for i in range(self._pcount):
-            if self._name_eq(i, kbuf, klen, key):
+            if _query_name_matches(buf, &self._params[i], kbuf, klen, key):
                 return True
         return False
 

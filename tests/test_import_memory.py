@@ -40,7 +40,7 @@ import sys
 import pytest
 
 MB = 1024 * 1024
-FREE_THREADED = not getattr(sys, "_is_gil_enabled", lambda: True)()
+FREE_THREADED = not sys._is_gil_enabled()
 
 _CHILD = r"""
 import gc, json, os, subprocess, sys

@@ -808,7 +808,7 @@ def _tls_server(certs, close: str, payload: bytes):
                 tls.shutdown(socket.SHUT_WR)
             while raw.recv(65536):  # until the client closes its side
                 pass
-        except (OSError, ssl.SSLError):
+        except OSError, ssl.SSLError:
             pass
         finally:
             raw.close()

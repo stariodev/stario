@@ -309,7 +309,7 @@ async def _connections(kind: str, bytewise: bool, requests: int) -> int:
                 else:
                     writer.write(data)
                     await writer.drain()
-        except (asyncio.IncompleteReadError, ConnectionError):
+        except asyncio.IncompleteReadError, ConnectionError:
             pass
         finally:
             writer.close()
@@ -376,7 +376,7 @@ async def _late_bytes(lead: bytes, bytewise: bool, method: str = "POST") -> int:
                 else:
                     writer.write(data)
                     await writer.drain()
-        except (asyncio.IncompleteReadError, ConnectionError):
+        except asyncio.IncompleteReadError, ConnectionError:
             pass
         finally:
             writer.close()

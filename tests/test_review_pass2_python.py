@@ -282,7 +282,7 @@ def _simplecookie_line(
         if secure or (samesite is not None and samesite.lower() == "none"):
             cookie[name]["secure"] = True
         return cookie.output(header="").strip()
-    except (http.cookies.CookieError, ValueError):
+    except http.cookies.CookieError, ValueError:
         return None
 
 

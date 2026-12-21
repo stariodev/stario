@@ -21,22 +21,21 @@ def normalized_location(url: str) -> str:
             help_text="Use forward slashes in redirect targets.",
         )
 
-    parsed = urlsplit(target)
-    if target.startswith("/"):
-        pass  # app-relative path or scheme-relative host href (`//host/path`)
-    elif parsed.scheme or parsed.netloc:
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if not target.startswith("/"):
+        parsed = urlsplit(target)
+        if parsed.scheme or parsed.netloc:
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise StarioError(
+                    "Redirect target must be an app-relative path or absolute http(s) URL",
+                    context={"url": target},
+                    help_text="Use '/path', 'https://…', or 'http://…' for redirect targets.",
+                )
+        else:
             raise StarioError(
                 "Redirect target must be an app-relative path or absolute http(s) URL",
                 context={"url": target},
-                help_text="Use '/path', 'https://…', or 'http://…' for redirect targets.",
+                help_text="Relative redirect paths must start with '/'.",
             )
-    else:
-        raise StarioError(
-            "Redirect target must be an app-relative path or absolute http(s) URL",
-            context={"url": target},
-            help_text="Relative redirect paths must start with '/'.",
-        )
 
     return quote(target, safe=":/%#?=@[]!$&'()*+,;")
 

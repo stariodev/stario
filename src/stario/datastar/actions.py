@@ -27,7 +27,13 @@ from collections.abc import Mapping
 from typing import Any, Literal, TypedDict, Unpack, cast
 
 from stario.exceptions import StarioError
-from stario_cython.markup import FRAGMENT_CACHE_MAX, fragment_cache, remember_str
+from stario_cython.markup import (
+    FRAGMENT_CACHE_MAX as FRAGMENT_CACHE_MAX,
+)
+from stario_cython.markup import (
+    fragment_cache,
+    remember_str,
+)
 
 from .format import (
     Duration,
@@ -168,9 +174,6 @@ class DatastarActions:
         **options: Unpack[FetchOptions],
     ) -> str:
         """Build a Datastar backend fetch action (see `get` for the options)."""
-        if len(_FETCH) >= FRAGMENT_CACHE_MAX:
-            # Full: it takes no new keys, so skip the lookup (see attributes.py).
-            return self._build(method, url, options)
         if not options:
             cache_key: tuple[object, ...] = (method, url)
             hit = _FETCH.get(cache_key)

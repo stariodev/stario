@@ -302,7 +302,7 @@ cdef inline object _finish(
 ):
     cdef object endpoints
     cdef object hit = None
-    cdef object packed
+    cdef tuple packed
     cdef object factory
     cdef PyObject* found
     endpoints = node.endpoints
@@ -559,11 +559,13 @@ cdef object _router_lookup_n(
 
 
 @cython.final
+@cython.no_gc
 cdef class CEdge:
     pass
 
 
 @cython.final
+@cython.no_gc
 cdef class CNode:
     def __cinit__(self):
         self.edge_index = NULL
@@ -575,6 +577,7 @@ cdef class CNode:
 
 
 @cython.final
+@cython.no_gc
 cdef class CRouter:
     def lookup(self, host, path, method):
         """``path`` is the request path as sent (percent-encoded, no query)."""

@@ -97,7 +97,7 @@ async def read_signals(
         SSE(w).patch_signals({"n": sig["n"] + sig.get("step", 1)})
     ```
     """
-    if schema is not None and not is_typeddict(schema):
+    if schema is not None and schema not in _RULES and not is_typeddict(schema):
         raise TypeError(
             f"read_signals() schema must be a TypedDict class, not {schema!r}"
         )

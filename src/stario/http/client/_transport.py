@@ -59,7 +59,7 @@ from stario_cython.exchange import Shared, freeze, freeze_code
 type Send = Callable[[Request], Awaitable[Response]]
 type ClientMiddleware = Callable[[Send], Send]
 
-ACCEPT_ENCODING = "zstd, br, gzip"
+ACCEPT_ENCODING = freeze("zstd, br, gzip")
 DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_IDLE_CONNECTION_TIMEOUT = 90.0
 DEFAULT_MAX_IDLE_CONNECTIONS_PER_HOST = 100

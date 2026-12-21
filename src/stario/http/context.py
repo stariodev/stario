@@ -195,14 +195,16 @@ class _Alive[T]:
             task.cancel()
 
     async def __aenter__(self) -> _Alive[T]:
-        self._task = asyncio.current_task()
+        task = asyncio.current_task()
+        self._task = task
+        loop = task.get_loop() if task is not None else asyncio.get_running_loop()
         # The loop's own shutdown future, not the `app.shutdown` shield: a
         # done-callback cannot cancel it, and each shield would leave a
         # callback on that future until shutdown (one per scope).
-        shutdown = self.c.app._future_for(asyncio.get_running_loop())
+        shutdown = self.c.app._future_for(loop)
         self._futures = (self.c.disconnect, shutdown)
-        if self._task is not None:
-            self._cancelling = self._task.cancelling()
+        if task is not None:
+            self._cancelling = task.cancelling()
         self._armed = True
         for fut in self._futures:
             fut.add_done_callback(self._fire)
@@ -214,9 +216,10 @@ class _Alive[T]:
         exc_val: BaseException | None,
         exc_tb: object | None,
     ) -> bool:
-        self._armed = False
-        for fut in self._futures:
-            fut.remove_done_callback(self._fire)
+        if self._armed:
+            self._armed = False
+            for fut in self._futures:
+                fut.remove_done_callback(self._fire)
 
         if (
             exc_type is None
@@ -226,7 +229,7 @@ class _Alive[T]:
             return False
         # Swallow only our own cancel: after uncancel(), anything left in the
         # count is a request somebody else made — it must propagate.
-        task = asyncio.current_task()
+        task = self._task
         return task is not None and task.uncancel() <= self._cancelling
 
 

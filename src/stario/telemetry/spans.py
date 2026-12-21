@@ -320,7 +320,6 @@ class RecordingSpan:
     ) -> None:
         if self.start_ns is None or self.end_ns is not None:
             return
-        serialized_body = serialize_event_body(body)
         mutex = self.mutex
         if mutex is None:
             events = self.events
@@ -331,13 +330,22 @@ class RecordingSpan:
                 time.time_ns(),
                 name,
                 attributes=dict(attributes) if attributes else None,
-                body=serialized_body,
+                body=serialize_event_body(body),
             )
             if events is None:
                 self.events = [event]
             else:
                 events.append(event)
             return
+        events = self.events
+        if events is not None and len(events) >= _MAX_EVENTS:
+            with mutex:
+                if self.start_ns is None or self.end_ns is not None:
+                    return
+                if self.events is not None and len(self.events) >= _MAX_EVENTS:
+                    self.dropped_events += 1
+                    return
+        serialized_body = serialize_event_body(body)
         with mutex:
             if self.start_ns is None or self.end_ns is not None:
                 return

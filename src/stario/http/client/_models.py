@@ -10,7 +10,6 @@ from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Buffer
 from datetime import timedelta
 from functools import lru_cache
-from http import HTTPStatus
 from typing import Any, Protocol, Self
 from urllib.parse import urlsplit
 
@@ -510,9 +509,11 @@ class Response:
         return self._content
 
     async def _read(self, limit: int | None) -> bytes:
+        if self._content is not None:
+            return self._content
         parts: list[bytes] = []
         size = 0
-        async for piece in self.iter_bytes():
+        while (piece := await self._next_piece()) is not None:
             size += len(piece)
             if limit is not None and size > limit:
                 raise ResponseTooLarge(
@@ -522,7 +523,9 @@ class Response:
                     help_text="Raise max_response_bytes, or read it with client.stream().",
                 )
             parts.append(piece)
-        return b"".join(parts)
+        if not parts:
+            return b""
+        return parts[0] if len(parts) == 1 else b"".join(parts)
 
     async def iter_bytes(self) -> AsyncIterator[bytes]:
         """Yield the body as it arrives, decoded.
@@ -784,6 +787,8 @@ class Response:
 
     @property
     def reason_phrase(self) -> str:
+        from http import HTTPStatus
+
         try:
             return HTTPStatus(self.status_code).phrase
         except ValueError:

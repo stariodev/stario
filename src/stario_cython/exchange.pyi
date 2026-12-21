@@ -216,6 +216,9 @@ def bind_loop_connections(
 class RequestHandle:
     """The `c` / `w` object handlers receive — implements `Context` and `Writer`."""
 
+    _http_method: str | None
+    is_sse: bool
+    def mark_sse(self) -> None: ...
     req: Request
     state: dict[str, Any]
     disconnect: asyncio.Future[None]

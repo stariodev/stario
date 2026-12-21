@@ -78,7 +78,7 @@ def env_octal_mode(name: str, default: int) -> int:
     return value
 
 
-def env_path(name: str, default: str) -> "Path":
+def env_path(name: str, default: str) -> Path:
     """Unset → default; set but empty/whitespace → error (unlike other helpers)."""
     # Imported here: pathlib costs every process ~0.3 MB.
     from pathlib import Path

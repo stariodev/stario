@@ -127,7 +127,7 @@ def _fast_line(
     if span.attributes:
         try:
             attrs_json = encode_attrs(span.attributes)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             attrs_json = dumps_json(span.attributes)
         line += f',"attributes":{attrs_json}'
     return line + "}"

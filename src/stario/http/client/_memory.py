@@ -49,17 +49,22 @@ class _Pipe:
         server: asyncio.BaseProtocol,
     ) -> None:
         self.loop = loop
-        self.client = client
-        self.server = server
+        self.client: asyncio.BaseProtocol | None = client
+        self.server: asyncio.BaseProtocol | None = server
         self.closing = False
 
     def close(self) -> None:
         if self.closing:
             return
         self.closing = True
+        client, server = self.client, self.server
+        self.client = None
+        self.server = None
         # Like a socket: connection_lost runs on the next loop turn, both ends.
-        self.loop.call_soon(self.client.connection_lost, None)
-        self.loop.call_soon(self.server.connection_lost, None)
+        if client is not None:
+            self.loop.call_soon(client.connection_lost, None)
+        if server is not None:
+            self.loop.call_soon(server.connection_lost, None)
 
 
 class _End(asyncio.Transport):
@@ -73,7 +78,7 @@ class _End(asyncio.Transport):
         self._peer = peer
 
     def write(self, data: bytes | bytearray | memoryview[Any]) -> None:
-        if not self._pipe.closing:
+        if not self._pipe.closing and self._peer is not None:
             self._peer.data_received(bytes(data))
 
     def writelines(
@@ -84,9 +89,11 @@ class _End(asyncio.Transport):
 
     def close(self) -> None:
         self._pipe.close()
+        self._peer = None
 
     def abort(self) -> None:
         self._pipe.close()
+        self._peer = None
 
     def is_closing(self) -> bool:
         return self._pipe.closing

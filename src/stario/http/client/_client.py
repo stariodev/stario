@@ -600,20 +600,19 @@ class Client(metaclass=Shared):
         content in `history` is then empty. A read that fails (`ProtocolError`)
         is ignored the same way.
         """
-        pieces: Any = response.iter_bytes()  # an async generator
+        if response._content is not None:
+            await response._finish()
+            return
         parts: list[bytes] = []
         size = 0
         try:
-            try:
-                async for piece in pieces:
-                    size += len(piece)
-                    if size > HOP_BODY_BYTES:
-                        response._content = b""
-                        await response.aclose()
-                        return
-                    parts.append(piece)
-            finally:
-                await pieces.aclose()
+            while (piece := await response._next_piece()) is not None:
+                size += len(piece)
+                if size > HOP_BODY_BYTES:
+                    response._content = b""
+                    await response.aclose()
+                    return
+                parts.append(piece)
         except ProtocolError:
             # As in Go, a hop body that is corrupt, cut short or not closed
             # with close_notify does not fail the call; only its connection
@@ -621,7 +620,7 @@ class Client(metaclass=Shared):
             response._content = b""
             await response._abort()
             return
-        response._content = b"".join(parts)
+        response._content = parts[0] if len(parts) == 1 else b"".join(parts)
         await response._finish()
 
     def _hop_read(self, response: Response) -> None:

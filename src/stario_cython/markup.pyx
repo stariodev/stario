@@ -102,16 +102,7 @@ cdef extern from *:
        PyDict_GetItem returns a borrowed pointer, which another thread can
        free before the caller takes its own reference (free threading). */
     static int stario_dict_get_ref(PyObject* d, PyObject* key, PyObject** out) {
-    #if PY_VERSION_HEX >= 0x030d0000
         return PyDict_GetItemRef(d, key, out);
-    #else
-        *out = PyDict_GetItemWithError(d, key);
-        if (*out != NULL) {
-            Py_INCREF(*out);
-            return 1;
-        }
-        return PyErr_Occurred() ? -1 : 0;
-    #endif
     }
 
     /* Bytes that text escaping rewrites: & < > */
@@ -566,7 +557,7 @@ cdef inline str _as_str(object value, str owner):
     raise TypeError(f"{owner} takes a str, not {type(value).__name__}")
 
 
-cdef inline bint _is_html_space(Py_UCS4 c):
+cdef inline bint _is_html_space(Py_UCS4 c) noexcept:
     """The ASCII whitespace that HTML allows between attributes."""
     return c == 32 or c == 9 or c == 10 or c == 12 or c == 13
 
@@ -626,7 +617,7 @@ cdef class Attrs:
     cdef readonly str rendered
     __match_args__ = ("rendered",)
 
-    def __cinit__(self, rendered):
+    def __init__(self, rendered):
         cdef str text = _as_str(rendered, "Attrs")
         if PyUnicode_GET_LENGTH(text) and not _is_html_space(PyUnicode_READ_CHAR(text, 0)):
             raise StarioError(
@@ -653,6 +644,12 @@ cdef class Attrs:
 
     def __reduce__(self):
         return (Attrs, (self.rendered,))
+
+
+cdef inline Attrs _attrs_unchecked(str text):
+    cdef Attrs out = Attrs.__new__(Attrs)
+    out.rendered = text
+    return out
 
 
 cdef inline SafeString _safe(str s):
@@ -885,7 +882,7 @@ cdef object _safe_attr_text(object s):
     return _escape_wide(s, ESC_SAFE)
 
 
-cdef bint _is_url_key(object key):
+cdef bint _is_url_key(object key) noexcept:
     """``key`` is ``href``, ``src``, ``action``, ``formaction`` or
     ``xlink:href``, in any ASCII case. C compares only: this runs for every
     ``str`` attribute value."""
@@ -1024,7 +1021,7 @@ cdef inline void _copy_into(object out, Py_ssize_t* w, object s, bint one_byte):
     w[0] += n
 
 
-cdef inline void _put_char(object out, Py_ssize_t* w, Py_UCS4 c, bint one_byte):
+cdef inline void _put_char(object out, Py_ssize_t* w, Py_UCS4 c, bint one_byte) noexcept:
     if one_byte:
         (<char*>PyUnicode_DATA(out))[w[0]] = <char>c
     else:
@@ -1039,7 +1036,7 @@ cdef enum:
 
 
 cdef int _push(Pair* pairs, Py_ssize_t* count, Py_ssize_t* total, unsigned int* maxchar,
-               object key, object text):
+               object key, object text) noexcept:
     """Own ``key`` and ``text`` in the next pair; returns ``_PAIR_FULL`` when out of room."""
     cdef unsigned int m
     if count[0] >= _MAX_PAIRS:
@@ -2009,13 +2006,13 @@ def classes(*tokens):
         or len(_classes_cache) >= _CLASSES_CACHE_MAX
         or PyUnicode_GET_LENGTH(text) > _CLASSES_CACHE_MAX_LEN
     ):
-        return Attrs.__new__(Attrs, text)
+        return _attrs_unchecked(text)
     # Every thread gets the cached fragment, and each element built with it
     # holds its string: on free-threaded builds both are immortal (an
     # interned string; the Attrs is new, so uniquely referenced, until
     # setdefault publishes it). One that loses the insert race is never
     # freed; at most one per racing thread and key.
-    result = Attrs.__new__(Attrs, stario_shared_str(text))
+    result = _attrs_unchecked(stario_shared_str(text))
     stario_immortalize(result)
     return _classes_cache.setdefault(stario_shared_tuple(tokens), result)
 
@@ -2045,8 +2042,8 @@ def remember_attrs(dict cache not None, tuple key not None, str text not None):
     ):
         # Full, or a long text (rarely repeated, and it would stay forever):
         # build without storing.
-        return Attrs.__new__(Attrs, text)
-    result = Attrs.__new__(Attrs, stario_shared_str(text))
+        return _attrs_unchecked(text)
+    result = _attrs_unchecked(stario_shared_str(text))
     stario_immortalize(result)
     return cache.setdefault(stario_shared_tuple(key), result)
 
@@ -2128,8 +2125,8 @@ cdef Attrs _prefixed(object prefix, object attrs):
             if fragment is not None:
                 PyList_Append(parts, fragment)
     if PyList_GET_SIZE(parts) == 1:
-        return Attrs.__new__(Attrs, <object>PyList_GET_ITEM(parts, 0))
-    return Attrs.__new__(Attrs, "".join(parts))
+        return _attrs_unchecked(<str>PyList_GET_ITEM(parts, 0))
+    return _attrs_unchecked("".join(parts))
 
 
 def prefixed(prefix, attrs):
@@ -2154,7 +2151,7 @@ def aria(attrs):
 # ---------------------------------------------------------------------------
 # styles()
 
-cdef bint _css_breakout(object s, bint colon):
+cdef bint _css_breakout(object s, bint colon) noexcept:
     """True if ``s`` has ``; { } \\`` (and ``:`` when ``colon``): text that
     could end the declaration or open a block."""
     cdef int kind = PyUnicode_KIND(s)
@@ -2176,7 +2173,7 @@ for _c in (10, 12, 13, 34, 39, 40, 41, 47, 59, 91, 92, 93, 123, 125):
     _CSS_SPECIAL[_c] = 1
 
 
-cdef int _css_value_problem(object s):
+cdef int _css_value_problem(object s) noexcept:
     """0 when ``s`` stays inside its declaration, else a code for
     ``css_value_problem``.
 
@@ -2278,7 +2275,7 @@ def styles(declarations):
         else:
             return _styles_checked(declarations)
         PyList_Append(parts, f"{c_escape_attr(key)}:{rendered_value};")
-    return Attrs.__new__(Attrs, f' style="{"".join(parts)}"')
+    return _attrs_unchecked(f' style="{"".join(parts)}"')
 
 
 cdef object _styles_checked(object declarations):
@@ -2348,47 +2345,29 @@ cdef inline int _write(Buf* b, const char* s, Py_ssize_t n) except -1:
 cdef int _write_escaped(Buf* b, const unsigned char* p, Py_ssize_t n) except -1:
     """Copy UTF-8 (or ASCII) bytes, escaping ``& < >``.
 
-    The clean prefix is found eight bytes at a time; for most text that is
-    all of it, and it goes out in one copy. Otherwise the copy goes byte by
-    byte (from the start, unless the clean prefix is long enough to be
-    worth a copy of its own) in chunks of ``_TEXT_CHUNK`` bytes. Each chunk
-    reserves its worst case (every byte becomes ``&amp;``) once; the chunks
-    keep a long text from reserving five times its size.
+    Scans clean spans eight bytes at a time via ``stario_clean_run``, advances
+    to the exact special byte, copies the whole clean span in one ``_write``,
+    and emits the entity.
     """
-    cdef Py_ssize_t k, start, stop, w
+    cdef Py_ssize_t pos = 0, run, k
     cdef unsigned char c
-    cdef char* d
-    start = stario_clean_run(p, n)
-    if start == n:
-        return _write(b, <const char*>p, n)
-    if start < 32:
-        # A short prefix costs less in the loop than in a call of its own.
-        start = 0
-    else:
-        _write(b, <const char*>p, start)
-    # A while loop for the chunks: range() with a step is not a C loop here.
-    while start < n:
-        stop = n if n - start <= _TEXT_CHUNK else start + _TEXT_CHUNK
-        if b.len + (stop - start) * 5 > b.cap:
-            _grow(b, (stop - start) * 5)
-        d = b.data + b.len
-        w = 0
-        for k in range(start, stop):
-            c = p[k]
-            if not stario_text_escape[c]:
-                d[w] = <char>c
-                w += 1
-            elif c == 38:
-                d[w] = 38; d[w + 1] = 97; d[w + 2] = 109; d[w + 3] = 112; d[w + 4] = 59
-                w += 5
-            elif c == 60:
-                d[w] = 38; d[w + 1] = 108; d[w + 2] = 116; d[w + 3] = 59
-                w += 4
-            else:
-                d[w] = 38; d[w + 1] = 103; d[w + 2] = 116; d[w + 3] = 59
-                w += 4
-        b.len += w
-        start = stop
+    while pos < n:
+        run = stario_clean_run(p + pos, n - pos)
+        k = pos + run
+        while k < n and not stario_text_escape[p[k]]:
+            k += 1
+        if k > pos:
+            _write(b, <const char*>(p + pos), k - pos)
+        if k >= n:
+            break
+        c = p[k]
+        if c == 38:
+            _write(b, "&amp;", 5)
+        elif c == 60:
+            _write(b, "&lt;", 4)
+        else:
+            _write(b, "&gt;", 4)
+        pos = k + 1
     return 0
 
 

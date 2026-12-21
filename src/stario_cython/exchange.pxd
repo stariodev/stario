@@ -79,8 +79,8 @@ cdef class Headers:
         Py_ssize_t vlen,
     )
     cdef void c_remove(self, object name)
-    cdef void c_clear(self)
-    cdef bint c_empty(self)
+    cdef void c_clear(self) noexcept
+    cdef bint c_empty(self) noexcept
     cdef bint c_vary_contains(self, object token)
     cdef void c_merge_vary(self, object token)
     cdef int _add_ba(self, object buf, Py_ssize_t* length, const char* src, Py_ssize_t n) except -1
@@ -295,6 +295,7 @@ cdef class RequestExchange:
     # HttpConnection-owned writer targets (bound in reset(), live across keep-alive).
     cdef object _transport
     cdef object _t_is_closing
+    cdef object _t_write
     cdef object _t_writelines
     cdef object _compression
     # Request-scoped flags reused by dispatch, body, and the writer.
@@ -357,6 +358,7 @@ cdef class RequestExchange:
     cdef int _s_gzip_mem
     cdef Py_ssize_t _compress_min_size
     cdef bint _completed
+    cdef bint _is_sse
 
     cdef public object app
     cdef public object span
@@ -573,7 +575,7 @@ cdef class RequestExchange:
     cdef int _ensure_gzip(self) except -1
     cdef int _ensure_zstd_1s(self) except -1
     cdef int _ensure_gzip_1s(self) except -1
-    cdef void _free_compressors(self)
+    cdef void _free_compressors(self) noexcept
     cdef void _raise_abort(self)
     cdef void _wake(self)
     cdef void _cancel_stall_timer(self) noexcept
