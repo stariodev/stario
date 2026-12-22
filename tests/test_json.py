@@ -30,11 +30,9 @@ def _recorders():
 
 @pytest.fixture(autouse=True)
 def _restore_codec():
-    encode = stario_json._encode
-    decode = stario_json._decode
+    codec = stario_json._codec
     yield
-    stario_json._encode = encode
-    stario_json._decode = decode
+    stario_json._codec = codec
 
 
 def test_default_codec_uses_compact_utf8_bytes_and_accepts_text() -> None:

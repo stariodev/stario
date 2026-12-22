@@ -433,7 +433,6 @@ class Response:
         http_version: str = "HTTP/1.1",
         body: Body | None = None,
         content: bytes | None = None,
-        keep_encoding: bool = False,
     ) -> None:
         self.status_code = status_code
         self.headers = headers
@@ -447,7 +446,6 @@ class Response:
         # have a body (not HEAD, 204 or 304): the body is decoded, so the two
         # headers that described the encoded body go (as in Go). The decoder
         # itself is built at the first body byte, so an empty body never fails.
-        # `keep_encoding`: TestClient keeps the 5.9 headers.
         if (
             body is not None
             and request.method != "HEAD"
@@ -456,9 +454,8 @@ class Response:
             encoding = encoding_of(headers)
             if encoding is not None:
                 self.decoded_from = encoding
-                if not keep_encoding:
-                    headers.remove("content-encoding")
-                    headers.remove("content-length")
+                headers.remove("content-encoding")
+                headers.remove("content-length")
 
     def _start_body(
         self,

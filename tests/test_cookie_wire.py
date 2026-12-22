@@ -252,6 +252,12 @@ FIVE_NINE_LINES = [
         "sid",
         "x",
         {"samesite": "none"},
+        "error",
+    ),
+    (
+        "sid",
+        "x",
+        {"samesite": "none", "secure": True},
         "sid=x; HttpOnly; Path=/; SameSite=none; Secure",
     ),
     ("sid", "x", {"samesite": None, "httponly": False, "path": ""}, "sid=x"),

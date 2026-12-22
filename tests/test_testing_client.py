@@ -71,9 +71,10 @@ async def test_compression_is_real_and_decoded_for_buffered_calls() -> None:
     async with TestClient(app, compression=CompressionConfig(min_size=1)) as client:
         plain = await client.get("/")
         zipped = await client.get("/", headers={"accept-encoding": "gzip"})
-    assert plain.headers.get("content-encoding") is None
+    assert plain.decoded_from is None
     assert plain.text == body
-    assert zipped.headers.get("content-encoding") == "gzip"
+    assert zipped.decoded_from == "gzip"
+    assert zipped.headers.get("content-encoding") is None
     assert zipped.text == body  # decoded for you
     assert "accept-encoding" in (zipped.headers.get("vary") or "").lower()
 
@@ -389,7 +390,7 @@ async def test_head_runs_the_get_route_middleware() -> None:
         w.text("page")
 
     app = App()
-    app.use("/admin", track)
+    app.use(track)
     app.add(Route("GET /admin/page"), page)
     async with TestClient(app) as client:
         head = await client.head("/admin/page")

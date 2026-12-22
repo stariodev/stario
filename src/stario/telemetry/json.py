@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json as json_module
+import math
 import os
 import sys
 import threading
@@ -84,7 +85,7 @@ def _serialize_span(span: RecordingSpan) -> dict[str, Any]:
 
 def _stdlib_codec() -> bool:
     """True while `stario.json` encodes with its standard-library default."""
-    return _stario_json._encode is _stario_json._stdlib_encode
+    return _stario_json.is_stdlib_codec()
 
 
 def _fast_line(
@@ -185,8 +186,8 @@ class JsonTracer:
     ) -> None:
         if output is not None and path is not None:
             raise ValueError("JsonTracer takes output or path, not both")
-        if flush_interval <= 0:
-            raise ValueError("flush_interval must be greater than zero")
+        if not (math.isfinite(flush_interval) and flush_interval > 0):
+            raise ValueError("flush_interval must be a finite number greater than zero")
         if max_pending_spans <= 0:
             raise ValueError("max_pending_spans must be greater than zero")
         if max_batch_spans <= 0:
@@ -468,7 +469,18 @@ class JsonTracer:
             return
 
         payload = "\n".join(lines) + "\n"
-        self._output.write(payload)
+        try:
+            self._output.write(payload)
+        except UnicodeEncodeError:
+            # One lone surrogate in a span must not drop the whole batch.
+            for line in lines:
+                try:
+                    self._output.write(line + "\n")
+                except UnicodeEncodeError:
+                    safe = line.encode("utf-8", errors="backslashreplace").decode(
+                        "utf-8"
+                    )
+                    self._output.write(safe + "\n")
         if self._flush_each:
             self._output.flush()
 

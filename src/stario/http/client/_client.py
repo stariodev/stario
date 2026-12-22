@@ -258,9 +258,12 @@ class Client(metaclass=Shared):
         the bootstrap of a server with several worker loops), so a client
         derived per request is never made immortal.
         """
+        copied_headers = Headers()
+        for k, v in self._headers:
+            copied_headers.unsafe_add(k, v)
         settings: dict[str, Any] = {
             "base_url": self.base_url,
-            "headers": Headers({k: v for k, v in self._headers}),
+            "headers": copied_headers,
             "params": self.params,
             "timeout": self.timeout,
             "stall_timeout": self.stall_timeout,
@@ -380,10 +383,6 @@ class Client(metaclass=Shared):
     def _secure(self, url: str) -> bool:
         return self._memory or url.startswith("https:")
 
-    # A caller's own `cookie` header is sent, with the jar's and the call's
-    # cookies after it (as Go does). TestClient keeps 5.x: it is replaced.
-    _keep_caller_cookie = True
-
     async def _hop(
         self, request: Request, cookies: dict[str, str], caller_cookie: str | None
     ) -> Response:
@@ -408,7 +407,7 @@ class Client(metaclass=Shared):
             merged.update(self.cookies.cookies_for(host, path, secure))
         merged.update(cookies)
         value = serialize_cookie_header(merged) if merged else ""
-        if caller_cookie and (self._keep_caller_cookie or not value):
+        if caller_cookie:
             value = f"{caller_cookie}; {value}" if value else caller_cookie
         if value:
             request.headers.set("cookie", value)
@@ -555,10 +554,7 @@ class Client(metaclass=Shared):
                     response.elapsed = timedelta(seconds=loop.time() - started)
                     return response
                 # The hop is read before the limit is checked, as Go does.
-                if self._slurp_hops:
-                    await self._slurp(response)
-                else:
-                    await self._read_whole(response)
+                await self._slurp(response)
                 response.elapsed = timedelta(seconds=loop.time() - started)
                 self._hop_read(response)
                 if len(history) >= self.max_redirects:
@@ -588,10 +584,6 @@ class Client(metaclass=Shared):
             if response is not None:
                 await response._abort()
             raise
-
-    # A redirect hop's body is read up to 2 KiB, as Go does (client.go,
-    # maxBodySlurpSize). TestClient reads hops whole, as 5.9 did.
-    _slurp_hops = True
 
     async def _slurp(self, response: Response) -> None:
         """Read a hop's body if it ends within 2 KiB; else close the hop.

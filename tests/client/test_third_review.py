@@ -366,8 +366,8 @@ def _slow_cleanup_app(log: list[str]) -> App:
     return app
 
 
-async def test_leaving_a_testclient_stream_waits_for_the_handler_as_59_did() -> None:
-    """5.10.0 cancelled the handler 5 s after the block; 5.9 waited until the deadline."""
+async def test_leaving_a_testclient_stream_uses_default_close_grace() -> None:
+    """TestClient uses the same close grace as AppTransport."""
     log: list[str] = []
     loop = asyncio.get_running_loop()
     async with TestClient(_slow_cleanup_app(log)) as client:
@@ -375,8 +375,8 @@ async def test_leaving_a_testclient_stream_waits_for_the_handler_as_59_did() -> 
         async with client.stream("GET", "/s") as response:
             async for _ in response.iter_bytes():
                 break
-        assert log == ["cleanup done"]
-        assert 7 - TIMER_SLACK <= loop.time() - started < 8
+        assert log == ["cancelled"]
+        assert 5 - TIMER_SLACK <= loop.time() - started < 6
 
 
 async def test_leaving_a_testclient_stream_cancels_the_handler_at_the_deadline() -> (

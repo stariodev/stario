@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Self, cast
 from urllib.parse import urlencode
 
-from stario.exceptions import StarioError
+from stario.exceptions import StarioError, StarioRuntime
 from stario.http.app import App
 from stario.http.context import (
     EMPTY_MATCH,
@@ -65,7 +65,7 @@ def _w_html(w: Any, content: Any, status: int = 200) -> None:
     w.respond(body, b"text/html; charset=utf-8", status)
 
 
-def _w_redirect(w: Any, url: str, status: int = 307) -> None:
+def _w_redirect(w: Any, url: str, status: int = 303) -> None:
     from stario.http.redirect import normalized_location
 
     if not 300 <= status < 400:
@@ -177,7 +177,7 @@ class DummyWriter:
     def html(self, content: Any, status: int = 200) -> None:
         _w_html(self, content, status)
 
-    def redirect(self, url: str, status: int = 307) -> None:
+    def redirect(self, url: str, status: int = 303) -> None:
         _w_redirect(self, url, status)
 
     def empty(self, status: int = 204) -> None:
@@ -233,7 +233,6 @@ def make_context(
         req=make_request(method=method, path=path, host=host, query=query),
         span=tracer.create("request"),
         _disconnect=disconnect,
-        state={},
     )
 
 
@@ -427,7 +426,7 @@ class TestWriter:
     def html(self, content: Any, status: int = 200) -> None:
         _w_html(self, content, status)
 
-    def redirect(self, url: str, status: int = 307) -> None:
+    def redirect(self, url: str, status: int = 303) -> None:
         _w_redirect(self, url, status)
 
     def empty(self, status: int = 204) -> None:
@@ -444,8 +443,22 @@ class TestContext:
     req: Request
     span: Span
     _disconnect: asyncio.Future[Any] = field(repr=False)
-    state: dict[str, Any] = field(default_factory=dict[str, Any])
+    _state: dict[Any, Any] = field(default_factory=dict[Any, Any], repr=False)
     match: Match = field(default=EMPTY_MATCH)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._state.get(key, default)
+
+    def set(self, key: Any, value: Any) -> None:
+        self._state[key] = value
+
+    def require(self, key: Any) -> Any:
+        if key not in self._state:
+            raise StarioRuntime(f"StateKey {key!r} is not set on this request")
+        return self._state[key]
+
+    def delete(self, key: Any) -> None:
+        self._state.pop(key, None)
 
     @property
     def disconnect(self) -> asyncio.Future[Any]:

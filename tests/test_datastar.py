@@ -15,6 +15,7 @@ from stario.datastar import (
     at,
     data,
     literal,
+    pro,
 )
 from stario.datastar.attributes import DatastarAttributes
 from stario.datastar.format import (
@@ -643,19 +644,19 @@ class TestSignalNames:
             ),
             # match_media: key form spelled to round-trip through case conversion
             (
-                data.match_media("isDark", "$dark"),
+                pro.match_media("isDark", "$dark"),
                 Attrs(' data-match-media:is-dark="$dark"'),
             ),
             (
-                data.match_media("is_dark", "$dark"),
+                pro.match_media("is_dark", "$dark"),
                 Attrs(' data-match-media:is_dark__case.kebab="$dark"'),
             ),
             (
-                data.match_media("IsDark", "$dark"),
+                pro.match_media("IsDark", "$dark"),
                 Attrs(' data-match-media:is-dark__case.pascal="$dark"'),
             ),
             (
-                data.match_media("_menu_open", "$dark"),
+                pro.match_media("_menu_open", "$dark"),
                 Attrs(' data-match-media:_menu_open__case.kebab="$dark"'),
             ),
         ],
@@ -824,12 +825,12 @@ class TestDatastarAttributeMatrix:
                 {"data-on-intersect__viewtransition": "seen()"},
             ),
             (
-                data.persist(include=["draft", "settings"]),
+                pro.persist(include=["draft", "settings"]),
                 {"data-persist": "{'include':'^(?:draft|settings)(?:\\x5c.|$)'}"},
             ),
-            (data.persist(session=True), {"data-persist__session": True}),
+            (pro.persist(session=True), {"data-persist__session": True}),
             (
-                data.persist(storage_key="prefs", session=True),
+                pro.persist(storage_key="prefs", session=True),
                 {"data-persist:prefs__session": True},
             ),
             (
@@ -837,7 +838,7 @@ class TestDatastarAttributeMatrix:
                 {"data-star-text": "$title"},
             ),
             (
-                data.scroll_into_view(behavior="smooth", vertical="center", focus=True),
+                pro.scroll_into_view(behavior="smooth", vertical="center", focus=True),
                 {"data-scroll-into-view__smooth__vcenter__focus": True},
             ),
         ],
@@ -976,7 +977,7 @@ class TestDatastarActions:
         assert action == ("@query('/search?page=2', {filterSignals: {'include':'q'}})")
 
     def test_intl_basic(self):
-        action = at.intl("number", "$price", {"style": "currency", "currency": "USD"})
+        action = pro.intl("number", "$price", {"style": "currency", "currency": "USD"})
         assert (
             action == "@intl('number', $price, {'style':'currency','currency':'USD'})"
         )
@@ -1050,8 +1051,8 @@ class TestDurations:
             lambda t: data.on_interval("go()", duration=t),
             lambda t: data.on_intersect("go()", debounce=t),
             lambda t: data.on_signal_patch("go()", throttle=t),
-            lambda t: data.on_raf("go()", throttle=t),
-            lambda t: data.on_resize("go()", debounce=t),
+            lambda t: pro.on_raf("go()", throttle=t),
+            lambda t: pro.on_resize("go()", debounce=t),
         ],
     )
     @pytest.mark.parametrize("number", [300, 2, 0])
@@ -1390,11 +1391,12 @@ class TestSignalsTakeMappingsAndSequences:
             data.signals({"x": object()})  # type: ignore[dict-item]
 
 
-def test_string_literal_and_signal_value_are_exported_from_the_package() -> None:
+def test_literal_and_signal_value_are_exported_from_the_package() -> None:
     import stario.datastar as datastar
     from stario.datastar import format as fmt
 
-    assert datastar.string_literal is fmt.string_literal
+    assert datastar.literal is fmt.literal
     assert datastar.SignalValue is fmt.SignalValue
-    assert {"string_literal", "SignalValue"} <= set(datastar.__all__)
-    assert datastar.string_literal("O'Brien") == "'O\\'Brien'"
+    assert {"literal", "SignalValue", "pro"} <= set(datastar.__all__)
+    assert "string_literal" not in datastar.__all__
+    assert datastar.literal("O'Brien") == "'O\\'Brien'"

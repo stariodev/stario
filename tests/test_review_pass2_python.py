@@ -357,6 +357,7 @@ def test_set_cookie_writes_what_simplecookie_wrote(
         assert (
             any(_CONTROL.search(f) for f in fields)
             or name.lower().startswith(("__host-", "__secure-"))
+            or (samesite == "none" and not secure)
             or any(c in (path or "") for c in ";,")
             or any(c in (domain or "") for c in ";,")
             or ";" in (expires or "")

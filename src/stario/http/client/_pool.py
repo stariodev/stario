@@ -264,7 +264,8 @@ class LoopState:
                     if dialed is not None:
                         if self.dialing.get(key) is dialed:
                             del self.dialing[key]
-                        dialed.set_result(None)
+                        if not dialed.done():
+                            dialed.set_result(None)
                 if isinstance(conn, H2Connection):
                     self.kinds[key] = "h2"
                     if conn.can_take:
@@ -306,6 +307,12 @@ class LoopState:
             )
         finally:
             deadline.connect_at = 0.0
+        if self.closed:
+            if isinstance(conn, H2Connection):
+                conn.abort()
+            else:
+                conn.close()
+            raise ClientError("Transport is closed")
         conn.pool_key = key
         self.connections.watch(conn, loop)
         self.live.add(conn)

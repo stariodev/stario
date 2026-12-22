@@ -125,6 +125,7 @@ cdef class Request:
     cdef readonly RequestHeaders headers
     cdef public object protocol_version
     cdef public bint keep_alive
+    cdef public object peer
     cdef object _query_bytes
     cdef object _raw_path
     cdef RequestHeaders _view
@@ -159,6 +160,7 @@ cdef class HttpConnection:
     """``cdef`` hooks implemented by ``CHttpProtocol``. Per-request flags live on RequestExchange."""
     cdef public int timeout_cleanup
     cdef public object loop
+    cdef object _peer
     cdef Py_ssize_t _live_index
     # The app's shared flags (None for an app without one).
     cdef AppState _app_state

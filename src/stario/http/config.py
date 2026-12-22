@@ -6,6 +6,7 @@ this module re-exports them for env wiring.
 
 from __future__ import annotations
 
+import math
 import os
 import warnings
 from collections.abc import Callable
@@ -102,11 +103,11 @@ class RequestPolicy:
             ("keep_alive_timeout", keep_alive_timeout),
             ("write_timeout", write_timeout),
         ):
-            # `not >`: NaN compares false to every deadline, so a NaN
-            # timeout would never fire (no slow-client protection).
-            if not value > 0:
+            # `math.isfinite(value) and value > 0`: reject NaN and inf so
+            # slow-client deadlines are always bounded.
+            if not (math.isfinite(value) and value > 0):
                 raise StarioError(
-                    f"{field} must be greater than 0",
+                    f"{field} must be a finite number greater than 0",
                     help_text="Use a positive timeout in seconds.",
                 )
         if max_pipelined_requests < 1:
@@ -218,9 +219,11 @@ class ServerConfig:
                 "port must be between 1 and 65535",
                 help_text="Use a valid TCP port number.",
             )
-        if not graceful_shutdown_timeout >= 0:
+        if not (
+            math.isfinite(graceful_shutdown_timeout) and graceful_shutdown_timeout >= 0
+        ):
             raise StarioError(
-                "graceful_shutdown_timeout must be greater than or equal to 0",
+                "graceful_shutdown_timeout must be a finite number greater than or equal to 0",
                 help_text="Use zero for immediate shutdown or a positive drain window in seconds.",
             )
         if backlog < 1:
@@ -302,8 +305,35 @@ class ServerConfig:
 
     @classmethod
     def from_env(cls) -> ServerConfig:
-        """Read `STARIO_*` listen, limit, compression, and shutdown settings."""
-        return server_config_from_env()
+        """Read `STARIO_*` listen, limit, compression, and shutdown settings.
+
+        `PORT` is not read. When it is set to another port and `STARIO_PORT` is
+        not set, a `RuntimeWarning` names the fix.
+        """
+        _warn_unread_port()
+        return _config_from_env(
+            lambda: cls(
+                host=env_str("STARIO_HOST", DEFAULT_HOST),
+                port=env_int("STARIO_PORT", DEFAULT_PORT),
+                unix_socket=env_optional_str("STARIO_UNIX_SOCKET"),
+                unix_socket_mode=env_octal_mode(
+                    "STARIO_UNIX_SOCKET_MODE", DEFAULT_UNIX_SOCKET_MODE
+                ),
+                compression=compression_config_from_env(),
+                requests=request_policy_from_env(),
+                graceful_shutdown_timeout=env_float(
+                    "STARIO_GRACEFUL_SHUTDOWN_TIMEOUT",
+                    DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
+                ),
+                backlog=env_int("STARIO_BACKLOG", DEFAULT_BACKLOG),
+                reuse_addr=env_bool("STARIO_REUSE_ADDR", DEFAULT_REUSE_ADDR),
+                threads=env_int("STARIO_THREADS", DEFAULT_THREADS),
+                pin_threads=env_bool("STARIO_PIN_THREADS", DEFAULT_PIN_THREADS),
+                max_connections=env_optional_int("STARIO_MAX_CONNECTIONS"),
+                ssl_certfile=env_optional_str("STARIO_SSL_CERTFILE"),
+                ssl_keyfile=env_optional_str("STARIO_SSL_KEYFILE"),
+            )
+        )
 
 
 def _warn_unread_port() -> None:
@@ -320,34 +350,3 @@ def _warn_unread_port() -> None:
             RuntimeWarning,
             stacklevel=3,
         )
-
-
-def server_config_from_env() -> ServerConfig:
-    """Read `STARIO_*` listen, limit, compression, and shutdown settings.
-
-    `PORT` is not read. When it is set to another port and `STARIO_PORT` is
-    not set, a `RuntimeWarning` names the fix.
-    """
-    _warn_unread_port()
-    return _config_from_env(
-        lambda: ServerConfig(
-            host=env_str("STARIO_HOST", DEFAULT_HOST),
-            port=env_int("STARIO_PORT", DEFAULT_PORT),
-            unix_socket=env_optional_str("STARIO_UNIX_SOCKET"),
-            unix_socket_mode=env_octal_mode(
-                "STARIO_UNIX_SOCKET_MODE", DEFAULT_UNIX_SOCKET_MODE
-            ),
-            compression=compression_config_from_env(),
-            requests=request_policy_from_env(),
-            graceful_shutdown_timeout=env_float(
-                "STARIO_GRACEFUL_SHUTDOWN_TIMEOUT", DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
-            ),
-            backlog=env_int("STARIO_BACKLOG", DEFAULT_BACKLOG),
-            reuse_addr=env_bool("STARIO_REUSE_ADDR", DEFAULT_REUSE_ADDR),
-            threads=env_int("STARIO_THREADS", DEFAULT_THREADS),
-            pin_threads=env_bool("STARIO_PIN_THREADS", DEFAULT_PIN_THREADS),
-            max_connections=env_optional_int("STARIO_MAX_CONNECTIONS"),
-            ssl_certfile=env_optional_str("STARIO_SSL_CERTFILE"),
-            ssl_keyfile=env_optional_str("STARIO_SSL_KEYFILE"),
-        )
-    )

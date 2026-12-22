@@ -115,16 +115,11 @@ def test_parse_cookie_headers_later_header_wins() -> None:
     assert parsed == {"a": "2", "b": "3"}
 
 
-@pytest.mark.parametrize("explicit_secure", [False, True])
-def test_samesite_none_sets_secure(explicit_secure: bool) -> None:
+def test_samesite_none_requires_explicit_secure() -> None:
     w = make_writer()
-    cookies.set_cookie(
-        w,
-        "sid",
-        "v",
-        samesite="none",
-        secure=explicit_secure,
-    )
+    with pytest.raises(StarioError, match="SameSite=None cookies require secure=True"):
+        cookies.set_cookie(w, "sid", "v", samesite="none", secure=False)
+    cookies.set_cookie(w, "sid", "v", samesite="none", secure=True)
     lines = w.headers.unsafe_getlist(b"set-cookie")
     assert lines
     combined = b";".join(lines).decode("latin-1").lower()
@@ -318,7 +313,7 @@ def test_set_cookie_prefix_needs_its_flags(name: str, kwargs: dict) -> None:
 def test_set_cookie_prefix_with_its_flags() -> None:
     w = make_writer()
     cookies.set_cookie(w, "__Host-sid", "v", secure=True)
-    cookies.set_cookie(w, "__Secure-sid", "v", samesite="none")
+    cookies.set_cookie(w, "__Secure-sid", "v", samesite="none", secure=True)
     assert len(w.headers.unsafe_getlist(b"set-cookie")) == 2
 
 

@@ -60,6 +60,7 @@ class TestResponse(Response):
         )
         new.http_version = response.http_version
         new.elapsed = response.elapsed
+        new.decoded_from = response.decoded_from
         return new
 
     def raise_for_status(self) -> Self:

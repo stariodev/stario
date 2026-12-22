@@ -14,6 +14,7 @@ import socket
 import stat
 import sys
 import threading
+import time
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import Token
@@ -467,6 +468,7 @@ class Server:
             tls = {
                 "ssl": self.config.ssl,
                 "ssl_handshake_timeout": self.config.requests.header_timeout,
+                "ssl_shutdown_timeout": min(self.config.requests.header_timeout, 5.0),
             }
         if listen_sock is not None:
             if listen_sock.family == socket.AF_UNIX:
@@ -575,6 +577,7 @@ class Server:
                     "server.shutdown.force_closed": force_closed,
                     "server.shutdown.aborted": aborted,
                     "server.shutdown.stale_connections": stale_connections,
+                    "server.shutdown.rejected_connections": connections.rejected,
                     "server.shutdown.cancelled_tasks": len(cancelled),
                 }
             )
@@ -634,14 +637,17 @@ class Server:
         return self.config.reuse_addr and not WINDOWS
 
     def _effective_threads(self) -> int:
-        """`STARIO_THREADS` if SO_REUSEPORT can share the listen address, else 1."""
+        """`STARIO_THREADS` if SO_REUSEPORT can share the listen address; fail fast otherwise."""
         requested = self.config.threads
         if requested <= 1:
             return 1
         unix = self.config.unix_socket is not None
         if reuseport_supported(unix=unix):
             return requested
-        return 1
+        raise StarioError(
+            f"threads={requested} requires SO_REUSEPORT, which is not available on this platform",
+            help_text="Set threads=1 (or STARIO_THREADS=1), or run on a platform that supports SO_REUSEPORT.",
+        )
 
     def _remove_stale_unix_socket(self, path: str) -> None:
         if not os.path.exists(path):
@@ -871,10 +877,11 @@ class Server:
             )
             self._leader_sock = sock
             sock = None
-            for worker in extras:
-                worker.start()
-                started_workers.append(worker)
+            drained = False
             try:
+                for worker in extras:
+                    worker.start()
+                    started_workers.append(worker)
                 for worker in started_workers:
                     started = await asyncio.to_thread(worker.ready.wait, 5.0)
                     if not started:
@@ -895,15 +902,26 @@ class Server:
                 else:
                     run.begin_shutdown("expected_stop")
                 finally:
+                    drained = True
                     cancelled = await self._drain_listener(
                         listener, app, connections, run.span
                     )
             finally:
                 app.signal_shutdown()
+                if not drained:
+                    cancelled = await self._drain_listener(
+                        listener, app, connections, run.span
+                    )
                 joined = True
+                join_deadline = time.monotonic() + join_timeout
                 for worker in started_workers:
-                    await asyncio.to_thread(worker.join, join_timeout)
+                    remaining = max(0.0, join_deadline - time.monotonic())
+                    await asyncio.to_thread(worker.join, remaining)
                 # Workers drain on their own loops; thread 0 owns the span.
+                total_rejected = connections.rejected + sum(
+                    worker.connections.rejected for worker in started_workers
+                )
+                span.attr("server.shutdown.rejected_connections", total_rejected)
                 if any(worker.cancelled for worker in started_workers):
                     for worker in started_workers:
                         record_cancelled(

@@ -27,7 +27,7 @@ from stario.http.server import (
     reuseport_supported,
 )
 from stario.telemetry.json import JsonTracer
-from tests.test_server import _connect_with_retry, _read_http_response, _serve
+from tests.test_server import _read_http_response, _serve
 
 
 def _free_tcp_port() -> int:
@@ -194,25 +194,8 @@ async def test_unix_threads_fall_back_to_one(
         ),
     )
 
-    run_task = asyncio.create_task(_serve(server))
-    try:
-        reader, writer = await _connect_with_retry(short_socket_path)
-        writer.write(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
-        await writer.drain()
-        status, body = await _read_http_response(reader)
-        writer.close()
-        assert status == 200
-        assert body == b"one-thread"
-    finally:
-        apps[0].signal_shutdown()
-        async with asyncio.timeout(5.0):
-            await run_task
-
-    spans = [json.loads(line) for line in output.getvalue().splitlines()]
-    startup = next(s for s in spans if s["name"] == "server.startup")
-    assert startup["attributes"]["server.threads"] == 1
-    assert startup["attributes"]["server.threads_requested"] == 4
-    assert "server.listen_balance" not in startup["attributes"]
+    with pytest.raises(StarioError, match="requires SO_REUSEPORT"):
+        await _serve(server)
 
 
 @pytest.mark.asyncio
@@ -543,11 +526,9 @@ def test_pin_worker_cpu_is_a_no_op_without_sched_setaffinity(monkeypatch) -> Non
 
 
 def test_pin_threads_config_from_env(monkeypatch) -> None:
-    from stario.http.config import server_config_from_env
-
     assert ServerConfig().pin_threads is False
     monkeypatch.setenv("STARIO_PIN_THREADS", "1")
-    assert server_config_from_env().pin_threads is True
+    assert ServerConfig.from_env().pin_threads is True
 
 
 @pytest.mark.asyncio

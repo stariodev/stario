@@ -24,11 +24,11 @@ from stario.markup import (
     VoidTag,
     baked,
     classes,
-    data,
     render,
     render_bytes,
 )
 from stario.markup import html as h
+from stario.markup.attributes import prefixed
 
 
 class TestElementIsSealed:
@@ -330,7 +330,7 @@ class TestThreads:
                     [
                         h.Li(
                             classes("row", None, {"odd": i % 2 == 1}),
-                            data({"i": i, "seed": seed}),
+                            prefixed("data", {"i": i, "seed": seed}),
                             h.Span({"title": f't{i} & "q"'}, f"item {i} <{seed}>"),
                         )
                         for i in range(40)
@@ -470,7 +470,9 @@ class TestSharedObjectsAreImmortal:
         assert _is_immortal is not None
         key = "".join(["data-", uuid.uuid4().hex])
         assert render(h.Div({key: "v"})) == f'<div {key}="v"></div>'
-        assert render(h.Div(data({key: 1}))) == f'<div data-{key}="1"></div>'
+        assert (
+            render(h.Div(prefixed("data", {key: 1}))) == f'<div data-{key}="1"></div>'
+        )
         assert not _is_immortal(key)
 
     def test_a_static_baked_result_is_one_shared_object(self):
@@ -673,7 +675,7 @@ class TestMappingsChangedDuringACall:
         target[key] = "".join(["value-", "x" * 40])
         assert render(h.Div(target)) == f'<div {key}="value-{"x" * 40}"></div>'
 
-    @pytest.mark.parametrize("build", [h.Div, lambda d: h.Div(data(d))])
+    @pytest.mark.parametrize("build", [h.Div, lambda d: h.Div(prefixed("data", d))])
     def test_more_pairs_raise_cleanly(self, target, build):
         target[f"a{uuid.uuid4().hex}"] = "x"
         target[f"k{uuid.uuid4().hex}"] = "".join(["value-", "x" * 40])

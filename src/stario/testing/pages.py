@@ -38,10 +38,7 @@ from html.parser import HTMLParser
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from stario.http.route import Route
-
 if TYPE_CHECKING:
-    from stario.http.dispatch import Node
     from stario.testing.client import TestClient
     from stario.testing.response import TestStreamResponse
 
@@ -130,21 +127,17 @@ def _app_url(href: str) -> str | None:
     return parts.path + (f"?{parts.query}" if parts.query else "")
 
 
-def _get_routes(node: Node, out: list[Route]) -> None:
-    for method, endpoint in (node.endpoints or {}).items():
-        if method == "GET":
-            out.append(endpoint.route)
-    for child in node.exact.values():
-        _get_routes(child, out)
-
-
 def _route_urls(client: TestClient) -> list[str]:
-    """`href()` of each GET route without a path parameter."""
-    routes: list[Route] = []
-    _get_routes(client.app._path, routes)
+    """`href()` of each hostless GET route without a path parameter."""
     # A path parameter needs a value the checker cannot guess: start at a
     # page that links to such routes, or check one with check_page().
-    return [route.href() for route in routes if "{" not in route.target]
+    return [
+        entry.route.href()
+        for entry in client.app.routes()
+        if entry.route.method == "GET"
+        and not entry.route.host
+        and "{" not in entry.route.target
+    ]
 
 
 class _Checker:

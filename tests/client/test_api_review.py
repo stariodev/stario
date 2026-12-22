@@ -183,7 +183,8 @@ async def test_testclient_keeps_content_encoding_on_an_empty_body() -> None:
     app.add(Route("GET /"), empty)
     async with TestClient(app) as client:
         r = await client.get("/")
-    assert r.headers.get("content-encoding") == "gzip"
+    assert r.decoded_from == "gzip"
+    assert r.headers.get("content-encoding") is None
 
 
 # -- 5. and 6. the public names -----------------------------------------------------------

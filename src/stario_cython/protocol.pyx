@@ -407,15 +407,17 @@ cdef object METH_DELETE = "DELETE"
 cdef object METH_GET = "GET"
 cdef object METH_HEAD = "HEAD"
 cdef object METH_POST = "POST"
-cdef object METH_PUT = "PUT"
-cdef object METH_CONNECT = "CONNECT"
-cdef object METH_OPTIONS = "OPTIONS"
-cdef object METH_TRACE = "TRACE"
-cdef object METH_PATCH = "PATCH"
-cdef object METH_QUERY = "QUERY"
-cdef object VER_10 = "1.0"
-cdef object VER_11 = "1.1"
-cdef object VER_20 = "2"
+from sys import intern as _intern
+
+cdef object METH_PUT = _intern("PUT")
+cdef object METH_CONNECT = _intern("CONNECT")
+cdef object METH_OPTIONS = _intern("OPTIONS")
+cdef object METH_TRACE = _intern("TRACE")
+cdef object METH_PATCH = _intern("PATCH")
+cdef object METH_QUERY = _intern("QUERY")
+cdef object VER_10 = _intern("1.0")
+cdef object VER_11 = _intern("1.1")
+cdef object VER_20 = _intern("2")
 
 cdef llhttp_settings_t* _SETTINGS = NULL
 
@@ -952,6 +954,7 @@ cdef class CHttpProtocol(HttpConnection):
         self.last_task = None
         self._in_buf = None
         self._in_view = None
+        self._peer = ""
 
     def __dealloc__(self):
         if self.parser != NULL:
@@ -1042,6 +1045,7 @@ cdef class CHttpProtocol(HttpConnection):
     def connection_made(self, transport):
         cdef object ssl_object
         cdef object selected
+        cdef object peername
         cdef Connections conns = self.connections
         if (
             conns.max_connections > 0
@@ -1050,12 +1054,22 @@ cdef class CHttpProtocol(HttpConnection):
             # Refuse before registering: nothing tracks this socket.
             conns.rejected += 1
             self.rejected = True
-            if transport.get_extra_info("ssl_object") is None:
+            ssl_object = transport.get_extra_info("ssl_object")
+            if ssl_object is None:
                 transport.write(H1_OVERLOADED)
-            transport.close()
+                transport.close()
+            else:
+                transport.abort()
             return
         self.transport = transport
         self._t_is_closing = transport.is_closing
+        peername = transport.get_extra_info("peername")
+        if isinstance(peername, tuple) and len(peername) >= 1 and isinstance(peername[0], str):
+            self._peer = peername[0]
+        elif isinstance(peername, str):
+            self._peer = peername
+        else:
+            self._peer = ""
         self.closed = False
         self.disconnect = None
         self.pause_reasons = 0
@@ -1529,24 +1543,28 @@ cdef class CHttpProtocol(HttpConnection):
         """Reset a stream whose unsent DATA has made no progress.
 
         Flow-control-blocked bytes live on the exchange, not the transport
-        buffer, so ``_check_write_stall`` cannot see them. Sent progress
-        re-arms the deadline; a window that never opens gets CANCEL.
+        buffer, so ``_check_write_stall`` cannot see them. Shrinking backlog
+        re-arms the deadline; a stalled window gets CANCEL.
         """
+        cdef Py_ssize_t unsent
         if ex is None:
             return
+        unsent = _h2_unsent(ex)
         if (
             ex._h2_end_sent
             or self.write_timeout <= 0.0
             or self.timeout_cleanup == CLEANUP_OFF
-            or _h2_unsent(ex) <= 0
+            or unsent <= 0
         ):
             ex._h2_send_deadline = 0.0
-            return
-        if ex._h2_sent_total != ex._h2_send_mark:
-            ex._h2_send_mark = ex._h2_sent_total
-            ex._h2_send_deadline = now + self.write_timeout
+            ex._h2_send_mark = 0
             return
         if ex._h2_send_deadline <= 0.0:
+            ex._h2_send_mark = unsent
+            ex._h2_send_deadline = now + self.write_timeout
+            return
+        if unsent < ex._h2_send_mark or ex._h2_sent_total > 0 and unsent <= H2_DRAIN_LOW:
+            ex._h2_send_mark = unsent
             ex._h2_send_deadline = now + self.write_timeout
             return
         if now >= ex._h2_send_deadline:

@@ -1,6 +1,7 @@
 """``ParsedCookies``: scan ``Cookie`` headers, decode only what is asked for. Included into ``exchange.pyx``."""
 
 cdef object _COOKIE_MISSING = object()
+stario_immortalize(<PyObject*>_COOKIE_MISSING)
 
 
 cdef inline bint _is_ows(char c) noexcept:

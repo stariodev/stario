@@ -29,36 +29,71 @@ speeds up server, SSE, and HTTP client hot paths.
   raise `StarioError` instead of warning. Pass an element, `SafeString`, or
   `bytes`.
 - **Removed 5.9 `stario.testing` shim modules** (`cookies`, `encode`, `request`,
-  `types`, `wire`, `_events59`) and `stario_cython.xxh64` (use
-  `stario_cython.codecs.xxh64`). `TestClient` uses WHATWG `iter_events()`,
-  RFC 6265 `Set-Cookie` parsing, and the same framing header rules as `Client`
-  (raising `ValueError` on conflicting `content-length` / `transfer-encoding`).
+  `types`, `wire`, `_events59`), `stario_cython.xxh64` (use
+  `stario_cython.codecs.xxh64`), and 5.x `TestClient` compatibility hooks in
+  production `Client`/`Response`/`AppTransport`. `TestClient` now matches
+  `Client` on decoded headers (`response.decoded_from` carries the codec while
+  `Content-Encoding`/`Content-Length` are removed), redirect hop slurping,
+  close grace, and `timeout=None` meaning no timeout.
+- **Explicit middleware grouping (`app.use(*mw)` + `with app.group(*mw):`)**:
+  `app.use()` is now global-only (no path prefix parameter) and returns `self`;
+  use `with app.group(*mw):` to apply middleware to explicit route blocks.
+  Added `app.routes() -> tuple[RouteEntry, ...]` for route introspection.
+- **Typed per-request state (`StateKey[T]`)**: removed untyped
+  `c.state: dict[str, Any]` in favor of identity-keyed `c.get(key, default)`,
+  `c.set(key, value)`, `c.require(key)`, and `c.delete(key)`.
+- **Strict RFC 8259 JSON & `read_json(c.req, Schema)`**: default `loads()`
+  rejects `NaN`, `Infinity`, and `-Infinity` with `ValueError`. Added
+  `read_json(req, schema=None, *, max_size=None)` raising `RequestBodyError`
+  (415/413/408/400), and added `Literal[...]` + finite `float` validation to
+  both `read_json` and `read_signals`.
+- **Direct peer IP (`c.req.peer: str`)**: added normalized peer IP string on
+  `Request` (`""` on Unix sockets and in-memory transports; never rewritten
+  from `X-Forwarded-*`).
+- **Fail-fast cookies and threaded server config**: `set_cookie()` and
+  `SignedCookie` raise `StarioError` when `samesite="none"` without explicit
+  `secure=True` and reject `bool` for `max_age`; `Server` raises `StarioError`
+  when `threads > 1` lacks `SO_REUSEPORT` instead of silently falling back to 1.
+- **Collapsed duplicate API paths**: removed `RedirectException` (use
+  `w.redirect()`), changed `w.redirect(url, status=303)` default from `307` to
+  `303`, removed `stario.markup.data` (use `stario.markup.attributes.prefixed`
+  or `stario.datastar.data`), dropped `string_literal` from
+  `stario.datastar.__all__` (`literal()` is the public name), removed
+  `TimeValue`, `render_nodes_to_string`, and `server_config_from_env` (use
+  `ServerConfig.from_env()`), and moved Datastar Pro-only helpers into
+  `stario.datastar.pro`.
 
 ### Security
 
 - **Datastar attribute & modifier validation**: `signal_attr_key()` now runs
   `validate_attribute_key()` and rejects `"__"`; Datastar modifier helpers
   reject `"__"` in modifier values.
-- **Native buffer overflow checks**: added overflow guards in Cython
-  `Headers._add_ba` and `markup.Buf._grow`.
-- **Safe JSON & TTY formatting**: `dumps_json` handles cyclic structures and
-  non-string dict keys without crashing; `TTYRenderer` escapes `\u2028`/`\u2029`
-  line separators and accounts for zero-width `Cf`/`Mn`/`Me` code points.
-- **Form cancellation & limit safety**: `forms.in_thread()` loops until the
-  worker thread completes even under repeated cancellation so spool files are
-  never closed while a write is in flight; multipart `empty_parts` and
-  `max_fields` share one unified limit check.
-- **Origin, compression, CSS, and Cython hardening**: `same_origin()` matches
-  default ports against the scheme of `Origin` and rejects empty authorities;
-  `Accept-Encoding` rejects `q=nan`/`q=inf` as `0.0`; `styles()` rejects empty
-  CSS property names; `@baked` preserves dynamic leading newlines inside
-  `<textarea>`, `<pre>`, and `<listing>`; `stario_cython.client` checks
-  `PyByteArray_Resize` and propagates `MemoryError` out of llhttp callbacks;
-  bounded Brotli/zstd decoders grow buffers on demand instead of eagerly
-  allocating `max_length`; `set_cookie(expires=...)` and
-  `data.on_intersect(threshold=...)` reject `bool`; `RequestHeaders.__contains__`
-  returns `False` for non-string/bytes keys; `INTERN_MAX` bumped to 48 so
-  `idempotency-key` interns properly.
+- **Native buffer overflow & parser hardening**: added `PY_SSIZE_T_MAX`
+  overflow guards in `Headers._add_ba`, `markup.Buf._grow`,
+  `RequestExchange._buf_add`, `_reserve_request_arena`,
+  `_reserve_request_headers`, `_ba_append_raw`, and `EventReader._keep`;
+  guarded `stario_brotli_decoder_push_bounded` and
+  `stario_zstd_decoder_push_bounded` against zero-progress stalls; skipped
+  copying HTTP/1.1 trailer bytes in `client.pyx`; fixed H2 send-stall detection
+  to track actual unsent-byte drainage (closes 1-byte `WINDOW_UPDATE` bypass);
+  aborted rejected TLS connections at `max_connections`.
+- **Origin, cookie, config, and shutdown hardening**: `same_origin()` rejects
+  `Origin` values containing `/`, `@`, `?`, `#`, or whitespace and matches
+  default ports against the scheme of `Origin`; `Accept-Encoding` rejects
+  `q=nan`/`q=inf` as `0.0`; `styles()` rejects empty CSS property names;
+  `@baked` preserves dynamic leading newlines inside `<textarea>`, `<pre>`,
+  and `<listing>`; `JsonTracer` rejects non-finite `flush_interval` and handles
+  lone surrogates per-line without dropping the batch; `ServerConfig` /
+  `RequestPolicy` / `Transport` reject non-finite timeouts; TLS listeners set
+  `ssl_shutdown_timeout`; `cancel_pending()` bounds shutdown wait;
+  `_serve_reuseport` drains the leader listener on startup errors and shares
+  one monotonic join deadline across worker threads; `filesystem._stream`
+  checks `writer.disconnected` and aborts if a file shrinks mid-stream;
+  `Relay.receive()` re-queues messages on cancel/deliver races and
+  `invalidate_inbox()` clears buffered items thread-safely; `LoopState._open()`
+  aborts connections opened concurrently with `close()`; `Client.derive()`
+  preserves duplicate headers; `Attrs` enforces immutability via `__cinit__`
+  and free-threaded safe `_bind()`/`_styles_checked()` flags.
 
 ### Performance & footprint
 

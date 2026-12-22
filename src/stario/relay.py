@@ -26,6 +26,7 @@ from __future__ import annotations
 from asyncio import AbstractEventLoop, Future, get_running_loop
 from collections import deque
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from threading import Lock
 from types import TracebackType
 from typing import Self
@@ -191,6 +192,7 @@ class RelaySubscription[T]:
         with self._inbox_lock:
             self.active = False
             self.generation += 1
+            self._items.clear()
             waiter = self._waiter
             self._waiter = None
             loop = self.loop
@@ -204,7 +206,15 @@ class RelaySubscription[T]:
             and loop is not None
             and not loop.is_closed()
         ):
-            waiter.cancel()
+            try:
+                running = get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                waiter.cancel()
+            else:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(waiter.cancel)
 
     async def receive(self) -> Msg[T]:
         """Wait for the next message on an active subscription."""
@@ -228,10 +238,21 @@ class RelaySubscription[T]:
             return await waiter
         except BaseException:
             # Clear our slot unless deliver already consumed it (or a newer receive
-            # replaced it after a cancellation woke us).
+            # replaced it after a cancellation woke us). If a message was delivered
+            # into our waiter right as this task was cancelled, put it back at the
+            # front of the inbox so the next receive() does not lose it.
             with self._inbox_lock:
                 if self._waiter is waiter:
                     self._waiter = None
+                elif waiter.done() and not waiter.cancelled() and self.active:
+                    msg = waiter.result()
+                    items = self._items
+                    if isinstance(items, dict):
+                        subject = msg[0]
+                        if subject not in items:
+                            self._items = {subject: msg, **items}
+                    else:
+                        items.appendleft(msg)
             raise
 
     def _append_locked(self, msg: Msg[T]) -> None:

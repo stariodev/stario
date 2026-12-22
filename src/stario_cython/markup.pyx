@@ -285,6 +285,12 @@ cdef extern from *:
 # ---------------------------------------------------------------------------
 # Python symbols, bound on first use (see the module docstring).
 
+from threading import Lock as _Lock
+
+cdef extern from "stario_atomic.h":
+    int stario_flag_get(int* flag) noexcept nogil
+    void stario_flag_set(int* flag, int value) noexcept nogil
+
 cdef object _BakeSlot = None
 cdef object _AttrSlot = None
 cdef object _RawSlot = None
@@ -292,7 +298,9 @@ cdef object _slot_name = None
 cdef object _validate_attribute_key = None
 cdef object _styles_checked_fn = None
 cdef object _Mapping = None
+cdef object _bind_lock = _Lock()
 cdef int _bound = 0
+cdef int _styles_bound = 0
 
 # Validated attribute names: str -> str, so the hot path is one dict lookup.
 # Bounded by refusing new entries past the cap, never by clearing: a clear
@@ -330,27 +338,24 @@ cdef enum:
     _TEXT_CHUNK = 8192
 
 cdef void _bind():
-    """Bind the Python symbols once.
-
-    The first call happens while ``stario.markup.html`` builds its tags at
-    import, under the import lock, so every later caller (any thread) sees
-    the symbols already set. The imports are idempotent and ``_bound`` is
-    written last, so a repeated call can only rewrite the same values.
-    """
+    """Bind the Python symbols once (thread-safe on free-threaded builds)."""
     global _BakeSlot, _AttrSlot, _RawSlot, _slot_name
-    global _validate_attribute_key, _styles_checked_fn, _Mapping, _bound
-    if _bound:
+    global _validate_attribute_key, _Mapping, _bound
+    if stario_flag_get(&_bound):
         return
-    from collections.abc import Mapping
-    from stario.markup.escape import _validate_attribute_key as validate_attribute_key
-    from stario.markup.slots import AttrSlot, BakeSlot, RawSlot, slot_name
-    _BakeSlot = BakeSlot
-    _AttrSlot = AttrSlot
-    _RawSlot = RawSlot
-    _slot_name = slot_name
-    _validate_attribute_key = validate_attribute_key
-    _Mapping = Mapping
-    _bound = 1
+    with _bind_lock:
+        if stario_flag_get(&_bound):
+            return
+        from collections.abc import Mapping
+        from stario.markup.escape import _validate_attribute_key as validate_attribute_key
+        from stario.markup.slots import AttrSlot, BakeSlot, RawSlot, slot_name
+        _BakeSlot = BakeSlot
+        _AttrSlot = AttrSlot
+        _RawSlot = RawSlot
+        _slot_name = slot_name
+        _validate_attribute_key = validate_attribute_key
+        _Mapping = Mapping
+        stario_flag_set(&_bound, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +605,10 @@ cdef class SafeString:
         return (SafeString, (self.rendered,))
 
 
+cdef object _UNCHECKED_ATTRS = object()
+stario_immortalize(_UNCHECKED_ATTRS)
+
+
 @cython.final
 @cython.no_gc
 @cython.freelist(256)
@@ -617,7 +626,9 @@ cdef class Attrs:
     cdef readonly str rendered
     __match_args__ = ("rendered",)
 
-    def __init__(self, rendered):
+    def __cinit__(self, rendered):
+        if rendered is _UNCHECKED_ATTRS:
+            return
         cdef str text = _as_str(rendered, "Attrs")
         if PyUnicode_GET_LENGTH(text) and not _is_html_space(PyUnicode_READ_CHAR(text, 0)):
             raise StarioError(
@@ -647,7 +658,7 @@ cdef class Attrs:
 
 
 cdef inline Attrs _attrs_unchecked(str text):
-    cdef Attrs out = Attrs.__new__(Attrs)
+    cdef Attrs out = Attrs.__new__(Attrs, _UNCHECKED_ATTRS)
     out.rendered = text
     return out
 
@@ -2279,11 +2290,14 @@ def styles(declarations):
 
 
 cdef object _styles_checked(object declarations):
-    global _styles_checked_fn
-    if _styles_checked_fn is None:
-        from stario.markup.attributes import _styles_checked as checked
+    global _styles_checked_fn, _styles_bound
+    if not stario_flag_get(&_styles_bound):
+        with _bind_lock:
+            if not stario_flag_get(&_styles_bound):
+                from stario.markup.attributes import _styles_checked as checked
 
-        _styles_checked_fn = checked
+                _styles_checked_fn = checked
+                stario_flag_set(&_styles_bound, 1)
     return _styles_checked_fn(declarations)
 
 
@@ -2345,29 +2359,42 @@ cdef inline int _write(Buf* b, const char* s, Py_ssize_t n) except -1:
 cdef int _write_escaped(Buf* b, const unsigned char* p, Py_ssize_t n) except -1:
     """Copy UTF-8 (or ASCII) bytes, escaping ``& < >``.
 
-    Scans clean spans eight bytes at a time via ``stario_clean_run``, advances
-    to the exact special byte, copies the whole clean span in one ``_write``,
-    and emits the entity.
+    The clean prefix is found eight bytes at a time; for most text that is
+    all of it, and it goes out in one copy. Otherwise the copy runs in chunks
+    of ``_TEXT_CHUNK`` bytes with one worst-case reserve per chunk.
     """
-    cdef Py_ssize_t pos = 0, run, k
+    cdef Py_ssize_t k, start, stop, w
     cdef unsigned char c
-    while pos < n:
-        run = stario_clean_run(p + pos, n - pos)
-        k = pos + run
-        while k < n and not stario_text_escape[p[k]]:
-            k += 1
-        if k > pos:
-            _write(b, <const char*>(p + pos), k - pos)
-        if k >= n:
-            break
-        c = p[k]
-        if c == 38:
-            _write(b, "&amp;", 5)
-        elif c == 60:
-            _write(b, "&lt;", 4)
-        else:
-            _write(b, "&gt;", 4)
-        pos = k + 1
+    cdef char* d
+    start = stario_clean_run(p, n)
+    if start == n:
+        return _write(b, <const char*>p, n)
+    if start < 32:
+        start = 0
+    else:
+        _write(b, <const char*>p, start)
+    while start < n:
+        stop = n if n - start <= _TEXT_CHUNK else start + _TEXT_CHUNK
+        if b.len + (stop - start) * 5 > b.cap:
+            _grow(b, (stop - start) * 5)
+        d = b.data + b.len
+        w = 0
+        for k in range(start, stop):
+            c = p[k]
+            if not stario_text_escape[c]:
+                d[w] = <char>c
+                w += 1
+            elif c == 38:
+                d[w] = 38; d[w + 1] = 97; d[w + 2] = 109; d[w + 3] = 112; d[w + 4] = 59
+                w += 5
+            elif c == 60:
+                d[w] = 38; d[w + 1] = 108; d[w + 2] = 116; d[w + 3] = 59
+                w += 4
+            else:
+                d[w] = 38; d[w + 1] = 103; d[w + 2] = 116; d[w + 3] = 59
+                w += 4
+        b.len += w
+        start = stop
     return 0
 
 

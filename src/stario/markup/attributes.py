@@ -12,7 +12,6 @@ from stario_cython.markup import aria as aria
 from stario_cython.markup import classes as classes
 from stario_cython.markup import classes_cache as _classes_cache
 from stario_cython.markup import css_value_problem
-from stario_cython.markup import data as data
 from stario_cython.markup import prefixed as prefixed
 from stario_cython.markup import styles as styles
 

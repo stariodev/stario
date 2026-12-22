@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import itertools
+import math
 import os
 import re
 import ssl
@@ -392,6 +393,16 @@ class Transport(metaclass=Shared):
             )
         if max_header_bytes < 1024:
             raise ValueError("max_header_bytes must be at least 1024.")
+        for name, value in (
+            ("connect_timeout", connect_timeout),
+            ("idle_connection_timeout", idle_connection_timeout),
+            ("ping_after", ping_after),
+            ("ping_timeout", ping_timeout),
+        ):
+            if value is not None and not (math.isfinite(value) and value > 0):
+                raise ValueError(
+                    f"{name} must be a finite number greater than 0, or None."
+                )
         # A caller's context is used exactly as given, never changed.
         self.tls = tls if tls is not None else _context(ALPN if http2 else ALPN[1:])
         self.http2 = http2

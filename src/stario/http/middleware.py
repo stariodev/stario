@@ -58,9 +58,14 @@ def _strip_default_port(authority: str, scheme: str) -> str:
 def _origin_scheme_and_authority(value: str) -> tuple[str, str]:
     """`(scheme, host[:port])` lowercased with default port stripped; `('', '')` if invalid."""
     scheme, sep, rest = value.strip().lower().partition("://")
-    if not sep or scheme not in ("http", "https") or not rest or "/" in rest:
+    if (
+        not sep
+        or scheme not in ("http", "https")
+        or not rest
+        or any(ch in rest for ch in "/@?# \t")
+    ):
         return "", ""
-    authority = _strip_default_port(rest.rsplit("@", 1)[-1], scheme)
+    authority = _strip_default_port(rest, scheme)
     return (scheme, authority) if authority else ("", "")
 
 

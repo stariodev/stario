@@ -3,7 +3,6 @@
 import pytest
 
 from stario.exceptions import (
-    RedirectException,
     RequestBodyError,
     StarioError,
 )
@@ -28,9 +27,3 @@ class TestRequestBodyError:
         RequestBodyError(413, "too large")
         RequestBodyError(408, "stalled")
         RequestBodyError(415, "not a form")
-
-
-class TestRedirectException:
-    def test_rejects_non_3xx_status_at_construction(self):
-        with pytest.raises(StarioError, match="requires a 3xx"):
-            RedirectException(404, "/nope")

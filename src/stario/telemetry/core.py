@@ -24,7 +24,7 @@ type Attributes = Mapping[str, Any]
 class TelemetryStats:
     """Snapshot of tracer self-observation counters.
 
-    Json and SQLite sinks increment these when spans are dropped, serialization
+    Json sinks increment these when spans are dropped, serialization
     fails, or the writer raises. Dev (`TTYTracer`) and noop tracers always
     return zeros.
     """
@@ -129,9 +129,8 @@ class Tracer(Protocol):
 
     ## Lifecycle
 
-    Enter the tracer before `create()` so async writers and database handles
-    are running. Exit drains pending spans (Json/SQLite) or flushes the TTY
-    view.
+    Enter the tracer before `create()` so async writers are running.
+    Exit drains pending spans (`JsonTracer`) or flushes the TTY view.
 
     Custom factories registered via `STARIO_TRACER=module` (`make_tracer`) or
     `STARIO_TRACER=module:callable` must return an object implementing this

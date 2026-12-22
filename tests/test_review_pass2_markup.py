@@ -7,11 +7,11 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from stario.datastar import DatastarAttributes, at, data
+from stario.datastar import DatastarAttributes, at, data, pro
 from stario.exceptions import StarioError
 from stario.markup import Attrs, SafeString, render, render_bytes
-from stario.markup import data as mdata
 from stario.markup import html as h
+from stario.markup.attributes import prefixed
 from stario.markup.escape import escape_attribute_value
 
 
@@ -47,9 +47,9 @@ INJECT = "x onfocus=alert(1) autofocus"
     [
         lambda: data.on("click", "go()", case=INJECT),  # type: ignore[arg-type]
         lambda: data.on_intersect("go()", threshold=INJECT),
-        lambda: data.scroll_into_view(behavior=INJECT),  # type: ignore[arg-type]
-        lambda: data.scroll_into_view(horizontal=INJECT),  # type: ignore[arg-type]
-        lambda: data.scroll_into_view(vertical=INJECT),  # type: ignore[arg-type]
+        lambda: pro.scroll_into_view(behavior=INJECT),  # type: ignore[arg-type]
+        lambda: pro.scroll_into_view(horizontal=INJECT),  # type: ignore[arg-type]
+        lambda: pro.scroll_into_view(vertical=INJECT),  # type: ignore[arg-type]
         lambda: DatastarAttributes("data- onfocus=alert(1) x-").text("$x"),
     ],
 )
@@ -72,7 +72,7 @@ def test_datastar_attribute_name_parts_still_accept_documented_values():
         "data-on-intersect__threshold.25"
     ]
     assert _attr_names(
-        data.scroll_into_view(behavior="smooth", horizontal="start", vertical="end")
+        pro.scroll_into_view(behavior="smooth", horizontal="start", vertical="end")
     ) == ["data-scroll-into-view__smooth__hstart__vend"]
     assert _attr_names(DatastarAttributes("data-star").text("$x")) == ["data-star-text"]
 
@@ -122,8 +122,8 @@ def test_fetch_open_when_hidden_is_a_boolean_literal():
 
 def test_fit_rejects_non_number_bounds():
     with pytest.raises(StarioError):
-        at.fit("$x", "0); alert(1); (0", 1, 0, 1)  # type: ignore[arg-type]
-    assert at.fit("$x", 0, 1.5, 0, 100) == "@fit($x, 0, 1.5, 0, 100, false, false)"
+        pro.fit("$x", "0); alert(1); (0", 1, 0, 1)  # type: ignore[arg-type]
+    assert pro.fit("$x", 0, 1.5, 0, 100) == "@fit($x, 0, 1.5, 0, 100, false, false)"
 
 
 # ---------------------------------------------------------------------------
@@ -132,7 +132,7 @@ def test_fit_rejects_non_number_bounds():
 
 
 def test_intl_nested_option_strings_are_literals():
-    action = at.intl("number", "$x", {"a": {"b": "alert(1)"}, "c": ["alert(2)"]})
+    action = pro.intl("number", "$x", {"a": {"b": "alert(1)"}, "c": ["alert(2)"]})
     assert action == "@intl('number', $x, {'a':{'b':'alert(1)'},'c':['alert(2)']})"
 
 
@@ -163,10 +163,12 @@ def test_long_attribute_names_are_not_cached_forever():
     from stario_cython.markup import _valid_key_cache_size
 
     key = "data-" + "k" * 5000
-    mdata({"warm": "v"})  # caches the short prefix name itself
+    prefixed("data", {"warm": "v"})  # caches the short prefix name itself
     size = _valid_key_cache_size()
     assert render(h.Div({key: "v"})) == f'<div {key}="v"></div>'
-    assert render(h.Div(mdata({"k" * 5000: "v"}))) == f'<div {key}="v"></div>'
+    assert (
+        render(h.Div(prefixed("data", {"k" * 5000: "v"}))) == f'<div {key}="v"></div>'
+    )
     assert _valid_key_cache_size() == size
     with pytest.raises(StarioError, match="Invalid attribute name"):
         h.Div({key + " x": "v"})

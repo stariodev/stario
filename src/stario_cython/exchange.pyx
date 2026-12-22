@@ -39,7 +39,7 @@ from cpython.buffer cimport PyBUF_SIMPLE, PyBuffer_Release, PyObject_GetBuffer
 from cpython.exc cimport PyErr_Clear
 from cpython.mem cimport PyMem_Free, PyMem_Malloc, PyMem_Realloc
 from cpython.pycapsule cimport PyCapsule_Import
-from cpython.ref cimport PyObject
+from cpython.ref cimport PyObject, Py_DECREF
 from cpython.unicode cimport (
     PyUnicode_AsUTF8AndSize,
     PyUnicode_AsUTF8String,
@@ -457,6 +457,7 @@ cdef object _POOL_DICT_KEY = stario_shared_str("stario_cython.exchange._pool")
 
 
 @cython.final
+@cython.no_gc
 cdef class _PoolAnchor:
     cdef list pool
 
@@ -886,6 +887,7 @@ cdef void _raise_readonly_request_headers() except *:
 
 
 cdef object _BODY_GONE = object()
+stario_immortalize(<PyObject*>_BODY_GONE)
 cdef object BODY_GONE_ERROR = (
     "Request body is no longer available after its handler finished."
 )
@@ -942,6 +944,7 @@ cdef class Request:
         self.headers = None
         self.protocol_version = None
         self.keep_alive = True
+        self.peer = ""
         self._query_bytes = None
         self._raw_path = None
         self._view = None
@@ -966,6 +969,7 @@ cdef class Request:
         headers=None,
         body=None,
         raw_path=None,
+        peer="",
     ):
         self.method = method
         self.path = path
@@ -976,6 +980,7 @@ cdef class Request:
         )
         self.protocol_version = protocol_version
         self.keep_alive = keep_alive
+        self.peer = peer
         self._query_bytes = query_bytes
         self._raw_path = (
             _quote_path(path) if raw_path is None else bytes(raw_path)
@@ -1434,13 +1439,20 @@ cdef class RequestExchange:
         cdef Py_ssize_t next_cap
         if n <= 0:
             return 0
+        if n > PY_SSIZE_T_MAX - self._out_len:
+            raise MemoryError()
         if self._out_buf is None:
             self._out_buf = bytearray(256)
         buf = self._out_buf
         need = self._out_len + n
         cap = PyByteArray_GET_SIZE(buf)
         if need > cap:
-            next_cap = cap * 2 if cap else 256
+            if cap == 0:
+                next_cap = 256
+            elif cap > PY_SSIZE_T_MAX // 2:
+                next_cap = need
+            else:
+                next_cap = cap * 2
             if next_cap < need:
                 next_cap = need
             if PyByteArray_Resize(buf, next_cap) < 0:
@@ -1502,12 +1514,20 @@ cdef class RequestExchange:
         self,
         Py_ssize_t bytes_needed,
     ) noexcept:
-        cdef Py_ssize_t needed = self._req_arena_len + bytes_needed
+        cdef Py_ssize_t needed
         cdef Py_ssize_t cap
         cdef char* arena
+        if bytes_needed < 0 or bytes_needed > PY_SSIZE_T_MAX - self._req_arena_len:
+            return -1
+        needed = self._req_arena_len + bytes_needed
         if needed <= self._req_arena_cap:
             return 0
-        cap = 256 if self._req_arena_cap == 0 else self._req_arena_cap * 2
+        if self._req_arena_cap == 0:
+            cap = 256
+        elif self._req_arena_cap > PY_SSIZE_T_MAX // 2:
+            cap = needed
+        else:
+            cap = self._req_arena_cap * 2
         if cap < needed:
             cap = needed
         arena = <char*>realloc(self._req_arena, <size_t>cap)
@@ -1522,11 +1542,14 @@ cdef class RequestExchange:
         cdef RawHeader* headers
         if self._req_raw_count < self._req_raw_headers_cap:
             return 0
-        cap = (
-            16
-            if self._req_raw_headers_cap == 0
-            else self._req_raw_headers_cap * 2
-        )
+        if self._req_raw_headers_cap == 0:
+            cap = 16
+        else:
+            if self._req_raw_headers_cap > (
+                PY_SSIZE_T_MAX // <Py_ssize_t>(2 * sizeof(RawHeader))
+            ):
+                return -1
+            cap = self._req_raw_headers_cap * 2
         headers = <RawHeader*>realloc(
             self._req_raw_headers,
             <size_t>cap * sizeof(RawHeader),
@@ -2106,6 +2129,11 @@ cdef class RequestExchange:
             request._q_len = self._query_len
         if self._target_host is not None:
             request._host = self._target_host
+        request.peer = (
+            self._connection._peer
+            if self._connection is not None and self._connection._peer is not None
+            else ""
+        )
         self._req = request
         return request
 
@@ -2194,11 +2222,13 @@ cdef class RequestExchange:
         if task is not self._handler_task:
             # Done-callback from a request this exchange no longer serves.
             return
-        if handle is not None:
-            on_handler_done(handle, handle, task)
-            # Drop our reference before recycle counts who still holds ``c``.
-            handle = None
-        self.handler_finished()
+        try:
+            if handle is not None:
+                on_handler_done(handle, handle, task)
+                # Drop our reference before recycle counts who still holds ``c``.
+                handle = None
+        finally:
+            self.handler_finished()
 
     cdef void handler_finished(self):
         self.handler_done = True
@@ -4289,15 +4319,29 @@ cdef class RequestHandle:
             return self._req
         return ex.ensure_request()
 
-    @property
-    def state(self):
+    def get(self, key, default=None):
         if self._state is None:
-            self._state = {}
-        return self._state
+            return default
+        return self._state.get(key, default)
 
-    @state.setter
-    def state(self, value):
-        self._state = value
+    def set(self, key, value):
+        if self._state is None:
+            self._state = {key: value}
+        else:
+            self._state[key] = value
+
+    def require(self, key):
+        cdef object state = self._state
+        if state is None or key not in state:
+            raise StarioRuntime(
+                f"Request context key {getattr(key, 'name', key)!r} is not set",
+                help_text="Set this StateKey in middleware before the handler runs.",
+            )
+        return state[key]
+
+    def delete(self, key):
+        if self._state is not None:
+            self._state.pop(key, None)
 
     @property
     def disconnect(self):
@@ -4456,7 +4500,7 @@ cdef class RequestHandle:
             body = _markup_render(content)
         self.respond(body, CT_HTML_UTF8, status)
 
-    def redirect(self, url, status=307):
+    def redirect(self, url, status=303):
         """Send a redirect with an empty body and a `Location` header."""
         if not 300 <= status < 400:
             raise StarioError(

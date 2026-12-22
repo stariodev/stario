@@ -140,10 +140,27 @@ def set_cookie(
     drop such a cookie otherwise, so this raises `StarioError`.
     """
     samesite_lower = samesite.lower() if samesite is not None else None
-    effective_secure = secure or samesite_lower == "none"
+    if samesite_lower is not None and samesite_lower not in _SAMESITE:
+        raise StarioError(
+            "Invalid cookie samesite",
+            context={"samesite": samesite},
+            help_text="SameSite must be 'lax', 'strict', 'none', or None.",
+        )
+    if samesite_lower == "none" and not secure:
+        raise StarioError(
+            "SameSite=None cookies require secure=True",
+            context={"name": name},
+            help_text="Pass secure=True explicitly; browsers reject SameSite=None without Secure.",
+        )
+    if isinstance(max_age, bool):
+        raise StarioError(
+            "Invalid cookie max_age",
+            context={"max_age": max_age},
+            help_text="Cookie max_age must be an int or None, not a bool.",
+        )
     _check_prefix(
         name,
-        secure=effective_secure,
+        secure=secure,
         path=path,
         domain=domain,
     )
@@ -158,12 +175,6 @@ def set_cookie(
             "Invalid cookie domain",
             context={"domain": domain},
             help_text="Cookie Domain must not contain ';' or ','.",
-        )
-    if samesite_lower is not None and samesite_lower not in _SAMESITE:
-        raise StarioError(
-            "Invalid cookie samesite",
-            context={"samesite": samesite},
-            help_text="SameSite must be 'lax', 'strict', 'none', or None.",
         )
     if isinstance(expires, bool):
         raise StarioError(
@@ -200,7 +211,7 @@ def set_cookie(
             domain,
             httponly,
             samesite,
-            effective_secure,
+            secure,
         )
         w.headers.add("set-cookie", line)
     except (CookieError, ValueError) as exc:
@@ -366,8 +377,14 @@ class SignedCookie:
                 context={"samesite": samesite},
                 help_text="SameSite must be 'lax', 'strict', 'none', or None.",
             )
+        if samesite is not None and samesite.lower() == "none" and not secure:
+            raise StarioError(
+                "SameSite=None cookies require secure=True",
+                context={"name": name},
+                help_text="Pass secure=True explicitly; browsers reject SameSite=None without Secure.",
+            )
         _check_prefix(name, secure=secure, path=path, domain=domain)
-        if max_age <= 0:
+        if isinstance(max_age, bool) or max_age <= 0:
             raise StarioError(
                 "SignedCookie max_age must be greater than 0",
                 context={"max_age": max_age},

@@ -57,7 +57,6 @@ type SignalValue = (
 # or "2s". Datastar reads a bare number as milliseconds, Python code as
 # seconds, and a reader cannot tell which one was meant.
 type Duration = str
-type TimeValue = Duration
 
 # Validated durations (str -> int milliseconds), bounded by refusing new
 # entries past the cap, never by clearing (another thread may be reading).

@@ -21,9 +21,6 @@ Failure types:
   body helpers such as `read_signals`. Uncaught in a handler with
   nothing sent, the protocol answers with that status and `detail` as the body.
 
-- `RedirectException` — optional handler shortcut for 3xx redirects. Uncaught
-  in a handler with nothing sent, the protocol answers with the redirect.
-
 - `ClientDisconnected` — a request body read found the client gone (an
   HTTP/1.1 disconnect, an HTTP/2 reset or a lost connection). Writes never
   raise it. A handler that ends with it is a quiet end: the protocol aborts
@@ -32,12 +29,8 @@ Failure types:
 Uncaught handler exceptions are logged. If nothing was sent, the framework
 writes **500**; bytes already on the wire are not rewritten.
 
-`RedirectException` is re-exported from the `stario` package root. Import
-`RequestBodyError` from `stario.exceptions` when catching body read failures.
-
-Wrong status codes on redirect constructors raise `StarioError` (a usage
-mistake), not an HTTP response. `RedirectException` validates `location` when
-`w.redirect()` runs, not at construction.
+Import `RequestBodyError` from `stario.exceptions` when catching body read
+failures.
 
 On `StarioError`, `message` is the short summary; `str(exc)` adds context, help, and
 example lines for logs and telemetry.
@@ -121,28 +114,6 @@ class RequestBodyError(StarioRuntime):
         self.status_code = status_code
         self.detail = detail
         super().__init__(detail)
-
-
-class RedirectException(Exception):
-    """
-    Intentional HTTP redirect (3xx).
-
-    `location` is the `Location` URL or path. URL safety is checked when
-    `w.redirect()` runs, not at construction. A non-3xx `status_code`
-    raises `StarioError` at construction time.
-    """
-
-    __slots__ = ("location", "status_code")
-
-    def __init__(self, status_code: int, location: str) -> None:
-        if not (300 <= status_code < 400):
-            raise StarioError(
-                f"RedirectException requires a 3xx status_code, got {status_code}",
-                help_text="Use w.text/w.json/w.html for response bodies (4xx/5xx).",
-            )
-        self.status_code = status_code
-        self.location = location
-        super().__init__(location)
 
 
 class ClientDisconnected(Exception):

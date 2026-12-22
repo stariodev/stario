@@ -41,6 +41,9 @@ cimport cython
 from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc
 from libc.string cimport memchr, memcmp, memcpy, strlen
+
+cdef extern from "Python.h":
+    Py_ssize_t PY_SSIZE_T_MAX
 from cpython.bytearray cimport (
     PyByteArray_AS_STRING,
     PyByteArray_FromStringAndSize,
@@ -319,6 +322,8 @@ cdef inline int _ba_append_raw(bytearray buf, const char* at, Py_ssize_t n) exce
     cdef Py_ssize_t cur = PyByteArray_GET_SIZE(buf)
     if n <= 0:
         return 0
+    if n > PY_SSIZE_T_MAX - cur:
+        raise MemoryError()
     if PyByteArray_Resize(buf, cur + n) < 0:
         raise MemoryError()
     memcpy(PyByteArray_AS_STRING(buf) + cur, at, <size_t>n)
@@ -1116,9 +1121,11 @@ cdef class ClientProtocol(Ticked):
     cdef int _on_header_field(self, const char* at, size_t n) noexcept:
         if self._over_limit(n + 4):
             return -1
-        if self._in_value:
-            self._commit_pair()
+        if self._state != ST_HEAD:
+            return 0
         try:
+            if self._in_value:
+                self._commit_pair()
             _ba_append_raw(self._field, at, <Py_ssize_t>n)
         except MemoryError:
             self.failure = "Out of memory while reading response headers"
@@ -1128,6 +1135,8 @@ cdef class ClientProtocol(Ticked):
     cdef int _on_header_value(self, const char* at, size_t n) noexcept:
         if self._over_limit(n):
             return -1
+        if self._state != ST_HEAD:
+            return 0
         self._in_value = True
         try:
             _ba_append_raw(self._value, at, <Py_ssize_t>n)
@@ -1137,7 +1146,13 @@ cdef class ClientProtocol(Ticked):
         return 0
 
     cdef int _on_header_value_complete(self) noexcept:
-        self._commit_pair()
+        if self._state != ST_HEAD:
+            return 0
+        try:
+            self._commit_pair()
+        except MemoryError:
+            self.failure = "Out of memory while reading response headers"
+            return -1
         return 0
 
     cdef void _commit_pair(self):
@@ -2397,7 +2412,7 @@ cdef class H2Connection(Ticked):
             if out_len:
                 chunk = PyBytes_FromStringAndSize(PyByteArray_AS_STRING(out), out_len)
                 PyByteArray_Resize(out, 0)
-                if out_len > 65536:
+                if out_len > 2 * H2_FLUSH_PIECE:
                     self._send_buf = out = bytearray()
                 self._write(chunk)
             if self._session == NULL or self._writing_paused or transport.is_closing():
@@ -2572,7 +2587,7 @@ cdef class H2Connection(Ticked):
         for i in range(headers._n):
             wire = <bytes>headers._names[i]
             line = <bytes>headers._values[i]
-            name = wire[:PyBytes_GET_SIZE(wire) - 2].lower()
+            name = wire[:PyBytes_GET_SIZE(wire) - 2]
             value = line[:PyBytes_GET_SIZE(line) - 2]
             if _h2_dropped(name, value):
                 continue
@@ -2951,9 +2966,14 @@ cdef class EventReader:
         if n <= 0:
             return 0
         self._check(n)
+        if n > PY_SSIZE_T_MAX - self._line_len:
+            raise MemoryError()
         if self._line_len + n > self._line_cap:
             cap = self._line_cap * 2 if self._line_cap else 64
             while cap < self._line_len + n:
+                if cap > PY_SSIZE_T_MAX // 2:
+                    cap = self._line_len + n
+                    break
                 cap *= 2
             grown = <char*>PyMem_Realloc(self._line, <size_t>cap)
             if grown == NULL:

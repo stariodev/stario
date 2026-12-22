@@ -207,7 +207,7 @@ async def test_a_large_redirect_body_is_not_read_past_2_kib_http2() -> None:
         await transport.aclose()
 
 
-async def test_testclient_reads_every_hop_whole() -> None:
+async def test_testclient_slurps_redirect_hops_like_client() -> None:
     app = App()
 
     async def go(c: Context, w: Writer) -> None:
@@ -225,7 +225,7 @@ async def test_testclient_reads_every_hop_whole() -> None:
     async with TestClient(app) as client:
         response = await client.get("/go")
     assert response.text == "final"
-    assert response.history[0].content == b"m" * 50_000
+    assert response.history[0].content == b""
 
 
 # -- 3. 301 and 302 --------------------------------------------------------------------
@@ -717,14 +717,16 @@ async def test_testclient_keeps_the_5_9_headers_of_a_decoded_response() -> None:
     ) as client:
         r = await client.get("/big", headers={"accept-encoding": "br"})
         assert r.content == b"x" * 50_000
-        assert r.headers.get("content-encoding") == "br"
-        assert r.headers.get("content-length") is not None
+        assert r.decoded_from == "br"
+        assert r.headers.get("content-encoding") is None
+        assert r.headers.get("content-length") is None
         async with client.stream(
             "GET", "/big", headers={"accept-encoding": "gzip"}
         ) as s:
             assert b"".join([p async for p in s.iter_bytes()]) == b"x" * 50_000
-            assert s.headers.get("content-encoding") == "gzip"
-            assert s.headers.get("content-length") is not None
+            assert s.decoded_from == "gzip"
+            assert s.headers.get("content-encoding") is None
+            assert s.headers.get("content-length") is None
 
 
 # -- 7. the public-suffix hook ---------------------------------------------------------------

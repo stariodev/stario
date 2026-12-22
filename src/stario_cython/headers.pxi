@@ -78,6 +78,10 @@ cdef extern from *:
         return 0;
     }
 
+    static int stario_dict_get_ref(PyObject* d, PyObject* key, PyObject** out) {
+        return PyDict_GetItemRef(d, key, out);
+    }
+
     static int stario_header_value_ok(const unsigned char* p, Py_ssize_t n) {
         Py_ssize_t i;
         stario_hdr_lower_init();
@@ -95,6 +99,7 @@ cdef extern from *:
         Py_ssize_t cap,
         Py_ssize_t* out_n,
     ) except -1
+    int stario_dict_get_ref(object d, object key, PyObject** out) except -1
     int stario_header_value_ok(const unsigned char* p, Py_ssize_t n) noexcept
     void stario_hdr_lower_init() noexcept
     const uint8_t stario_hdr_lower[256]
@@ -380,6 +385,7 @@ cdef object _content_type_checked(object value):
 
 cdef inline object _content_type_bytes(object value):
     """``respond()``'s Content-Type as wire bytes; StarioError if invalid."""
+    cdef PyObject* hit = NULL
     cdef object cached
     cdef object frozen
     if (
@@ -392,8 +398,9 @@ cdef inline object _content_type_bytes(object value):
     ):
         return value
     if type(value) is bytes:
-        cached = _CT_CACHE.get(value)
-        if cached is not None:
+        if stario_dict_get_ref(_CT_CACHE, value, &hit) > 0:
+            cached = <object>hit
+            Py_DECREF(cached)
             return cached
     value = _content_type_checked(value)
     if type(value) is bytes and PyBytes_GET_SIZE(value) <= 256 and len(_CT_CACHE) < 64:

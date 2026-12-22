@@ -271,12 +271,6 @@ class AppTransport:
             "write_timeout": p.write_timeout,
         }
 
-    # `TestClient` keeps the 5.9 headers of a decoded response.
-    _keep_encoding = False
-    # How long closing a response early waits for its handler before it is
-    # cancelled; `TestClient` waits until the deadline (None), as 5.9 did.
-    _close_grace: float | None = DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
-
     def _host(self, request: Request) -> str | None:
         """Hook: a `Host` line other than the URL's authority (None: the URL's)."""
         return None
@@ -314,7 +308,7 @@ class AppTransport:
         client_end = _End(pipe, server)
         server.connection_made(_End(pipe, client))
         client.connection_made(client_end)
-        body = AppH1Body(client, client_end, self._close_grace)
+        body = AppH1Body(client, client_end, DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT)
         try:
             self._before_send()
             # The app parses synchronously: the request span and the handler
@@ -338,7 +332,6 @@ class AppTransport:
             request=request,
             http_version=client.http_version or "HTTP/1.1",
             body=body,
-            keep_encoding=self._keep_encoding,
         )
 
     async def _call_h2(self, request: Request) -> Response:
@@ -356,7 +349,7 @@ class AppTransport:
             # The app parses synchronously: the request span and the handler
             # task exist (or have already finished) when this returns.
             stream, upload = start_h2_request(conn, request, host=self._host(request))
-            body = AppH2Body(stream, client_end, self._close_grace)
+            body = AppH2Body(stream, client_end, DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT)
             body.task = server.last_task
             self._after_send(body)
             if upload is not None:
@@ -378,7 +371,6 @@ class AppTransport:
             request=request,
             http_version="HTTP/2",
             body=body,
-            keep_encoding=self._keep_encoding,
         )
 
     async def aclose(self) -> None:

@@ -1,22 +1,17 @@
 """Read Datastar request signals, and tell a Datastar request from a page load."""
 
-from types import NoneType, UnionType
 from typing import (
     Any,
     TypedDict,
-    Union,
     cast,
-    get_args,
-    get_origin,
-    get_type_hints,
     is_typeddict,
     overload,
 )
 
 from stario.exceptions import RequestBodyError
 from stario.http.request import Request
+from stario.json import check_typeddict_schema
 from stario.json import loads as json_loads
-from stario_cython.markup import fragment_cache
 
 
 class FileSignal(TypedDict):
@@ -97,7 +92,7 @@ async def read_signals(
         SSE(w).patch_signals({"n": sig["n"] + sig.get("step", 1)})
     ```
     """
-    if schema is not None and schema not in _RULES and not is_typeddict(schema):
+    if schema is not None and not is_typeddict(schema):
         raise TypeError(
             f"read_signals() schema must be a TypedDict class, not {schema!r}"
         )
@@ -119,51 +114,13 @@ async def read_signals(
         signals = cast(dict[str, Any], value)
 
     if schema is not None:
-        _check(signals, schema)
-    return signals
-
-
-_SCALARS = (str, int, float, bool, NoneType)
-# The required keys of a schema, and the JSON types each scalar key accepts.
-type _Rules = tuple[frozenset[str], tuple[tuple[str, tuple[type, ...]], ...]]
-_RULES: dict[type, _Rules] = fragment_cache()
-_RULES_CACHE_MAX = 512
-
-
-def _rules(schema: type) -> _Rules:
-    """Required keys and `(key, JSON types)` per scalar key, once per class."""
-    if (rules := _RULES.get(schema)) is not None:
-        return rules
-    typed: list[tuple[str, tuple[type, ...]]] = []
-    for key, hint in get_type_hints(schema).items():
-        origin = get_origin(hint)
-        members = get_args(hint) if origin in (Union, UnionType) else (hint,)
-        if not all(m in _SCALARS for m in members):
-            continue  # a list, a nested object, Any: not checked
-        allowed = set(members)
-        if float in allowed:
-            allowed.add(int)  # JSON `5` is a valid float
-        typed.append((key, tuple(allowed)))
-    rules = (cast(frozenset[str], schema.__required_keys__), tuple(typed))
-    if len(_RULES) < _RULES_CACHE_MAX:
-        _RULES.setdefault(schema, rules)
-    return rules
-
-
-def _check(signals: dict[str, Any], schema: type) -> None:
-    required, typed = _rules(schema)
-    if not (required <= signals.keys()):
-        missing = required - signals.keys()
-        raise RequestBodyError(
-            400, f"Missing Datastar signals: {', '.join(sorted(missing))}"
+        check_typeddict_schema(
+            signals,
+            schema,
+            missing_label="Datastar signals",
+            invalid_label="Datastar signal",
         )
-    for key, allowed in typed:
-        if key not in signals:
-            continue
-        # JSON decoders yield exact scalar types; checking `type(value) not in
-        # allowed` also rejects `bool` for an `int` key in one check.
-        if type(signals[key]) not in allowed:
-            raise RequestBodyError(400, f"Invalid Datastar signal: {key}")
+    return signals
 
 
 def is_datastar(req: Request) -> bool:

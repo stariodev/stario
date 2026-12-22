@@ -13,8 +13,33 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, overload
 
 from stario.telemetry.core import Span
+from stario_cython.exchange import freeze
 
 _NO_PARAMS: MappingProxyType[str, str] = MappingProxyType({})
+
+
+class StateKey[T]:
+    """Typed identity key for per-request state (`c.get`, `c.set`, `c.require`, `c.delete`).
+
+    Define keys at module scope:
+
+    ```python
+    USER: StateKey[User] = StateKey("user")
+    ```
+
+    Keys compare by object identity, so two modules defining `StateKey("user")`
+    never collide.
+    """
+
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        if not isinstance(name, str) or not name:
+            raise ValueError("StateKey name must be a non-empty string")
+        self.name = name
+
+    def __repr__(self) -> str:
+        return f"StateKey({self.name!r})"
 
 
 class Match:
@@ -56,6 +81,7 @@ class Match:
 EMPTY_MATCH = Match.__new__(Match)
 object.__setattr__(EMPTY_MATCH, "pattern", "")
 object.__setattr__(EMPTY_MATCH, "params", _NO_PARAMS)
+freeze(EMPTY_MATCH)
 
 if TYPE_CHECKING:
     from stario.http.app import App
@@ -69,8 +95,29 @@ class Context(Protocol):
     app: App
     req: Request
     span: Span
-    state: dict[str, Any]
     match: Match
+
+    @overload
+    def get[T](self, key: StateKey[T]) -> T | None: ...
+
+    @overload
+    def get[T, D](self, key: StateKey[T], default: D) -> T | D: ...
+
+    def get[T, D](self, key: StateKey[T], default: D | None = None) -> T | D | None:
+        """Return the value stored for `key`, or `default` when absent."""
+        ...
+
+    def set[T](self, key: StateKey[T], value: T) -> None:
+        """Store `value` under `key` for the remainder of this request."""
+        ...
+
+    def require[T](self, key: StateKey[T]) -> T:
+        """Return the value stored for `key`, or raise `StarioRuntime` if absent."""
+        ...
+
+    def delete(self, key: StateKey[Any]) -> None:
+        """Remove `key` from request state if present (no-op when absent)."""
+        ...
 
     @property
     def disconnect(self) -> asyncio.Future[None]:

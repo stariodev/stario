@@ -600,7 +600,7 @@ class TestServing:
             )
 
         assert response.content == payload
-        assert response.headers.get("content-encoding") == "br"
+        assert response.decoded_from == "br"
         assert "accept-encoding" in (response.headers.get("vary") or "").lower()
         assert files.stats["cached_files"] == 1
         assert files.stats["compressed_files"] == 1
@@ -623,7 +623,7 @@ class TestServing:
                 "/data/app.css", headers={"Accept-Encoding": "br, zstd"}
             )
 
-        assert response.headers.get("content-encoding") == "br"
+        assert response.decoded_from == "br"
 
     async def test_svg_is_precompressed(self, tmp_path: Path) -> None:
         payload = b'<svg xmlns="http://www.w3.org/2000/svg">' + b"<g/>" * 80 + b"</svg>"
@@ -642,7 +642,7 @@ class TestServing:
             )
 
         assert response.content == payload
-        assert response.headers.get("content-encoding") == "br"
+        assert response.decoded_from == "br"
         assert files.stats["compressed_files"] == 1
 
     async def test_compressed_304_varies_on_accept_encoding(
@@ -687,9 +687,9 @@ class TestServing:
         identity_etag = identity.headers.get("etag")
         br_etag = br.headers.get("etag")
         gzip_etag = gzip_resp.headers.get("etag")
-        assert identity.headers.get("content-encoding") is None
-        assert br.headers.get("content-encoding") == "br"
-        assert gzip_resp.headers.get("content-encoding") == "gzip"
+        assert identity.decoded_from is None
+        assert br.decoded_from == "br"
+        assert gzip_resp.decoded_from == "gzip"
         assert len({identity_etag, br_etag, gzip_etag}) == 3
         for etag in (identity_etag, br_etag, gzip_etag):
             assert etag is not None
@@ -1144,7 +1144,7 @@ class TestAssets:
         async with TestClient(app) as client:
             for codec in ("br", "zstd", "gzip"):
                 response = await client.get(href, headers={"Accept-Encoding": codec})
-                assert response.headers.get("content-encoding") == codec
+                assert response.decoded_from == codec
                 assert response.content == payload
 
     @pytest.mark.asyncio

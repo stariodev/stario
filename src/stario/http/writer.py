@@ -139,8 +139,8 @@ class Writer(Protocol):
         """
         ...
 
-    def redirect(self, url: str, status: int = 307) -> None:
-        """Send a redirect with an empty body and a ``Location`` header."""
+    def redirect(self, url: str, status: int = 303) -> None:
+        """Send a redirect with an empty body and a ``Location`` header (default ``303 See Other``)."""
         ...
 
     def empty(self, status: int = 204) -> None:

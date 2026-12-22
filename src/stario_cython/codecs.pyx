@@ -68,8 +68,14 @@ def brotli_compress(bytes data, int level=4, int window=0) -> bytes:
     cdef size_t out_len = 0
     cdef const unsigned char* ptr
     cdef size_t n
+    cdef int rc
     ptr = _bytes_ptr(data, &n)
-    if stario_brotli_compress_borrowed(level, window, ptr, n, &out, &out_len) != 0:
+    if n >= 4096:
+        with nogil:
+            rc = stario_brotli_compress_borrowed(level, window, ptr, n, &out, &out_len)
+    else:
+        rc = stario_brotli_compress_borrowed(level, window, ptr, n, &out, &out_len)
+    if rc != 0:
         raise StarioError("brotli compression failed")
     return _owned_bytes(out, out_len)
 
@@ -92,8 +98,14 @@ def brotli_decompress(bytes data) -> bytes:
     cdef size_t out_len = 0
     cdef const unsigned char* ptr
     cdef size_t n
+    cdef int rc
     ptr = _bytes_ptr(data, &n)
-    if stario_brotli_decompress_borrowed(ptr, n, &out, &out_len) != 0:
+    if n >= 4096:
+        with nogil:
+            rc = stario_brotli_decompress_borrowed(ptr, n, &out, &out_len)
+    else:
+        rc = stario_brotli_decompress_borrowed(ptr, n, &out, &out_len)
+    if rc != 0:
         raise StarioError("brotli decompression failed")
     return _owned_bytes(out, out_len)
 
@@ -104,11 +116,17 @@ def zstd_compress(bytes data, int level=3, int window=0) -> bytes:
     cdef size_t out_len = 0
     cdef const unsigned char* ptr
     cdef size_t n
+    cdef int rc
     if enc == NULL:
         raise StarioError("zstd stream init failed")
     try:
         ptr = _bytes_ptr(data, &n)
-        if stario_zstd_finish_borrowed(enc, ptr, n, &out, &out_len) != 0:
+        if n >= 4096:
+            with nogil:
+                rc = stario_zstd_finish_borrowed(enc, ptr, n, &out, &out_len)
+        else:
+            rc = stario_zstd_finish_borrowed(enc, ptr, n, &out, &out_len)
+        if rc != 0:
             raise StarioError("zstd compression failed")
         return _owned_bytes(out, out_len)
     finally:
@@ -120,8 +138,14 @@ def zstd_decompress(bytes data) -> bytes:
     cdef size_t out_len = 0
     cdef const unsigned char* ptr
     cdef size_t n
+    cdef int rc
     ptr = _bytes_ptr(data, &n)
-    if stario_zstd_decompress_borrowed(ptr, n, &out, &out_len) != 0:
+    if n >= 4096:
+        with nogil:
+            rc = stario_zstd_decompress_borrowed(ptr, n, &out, &out_len)
+    else:
+        rc = stario_zstd_decompress_borrowed(ptr, n, &out, &out_len)
+    if rc != 0:
         raise StarioError("zstd decompression failed")
     return _owned_bytes(out, out_len)
 

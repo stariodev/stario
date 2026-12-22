@@ -716,11 +716,16 @@ async def _stream(writer: Writer, fd: int, start: int, length: int) -> None:
             break
         offset += len(chunk)
         remaining -= len(chunk)
-        if writer.closing:
+        if writer.disconnected:
             return
         writer.write(chunk)
         # Bound memory for slow clients: do not read ahead of the socket.
         await writer.drain()
+    if remaining > 0:
+        # File shrank while streaming; Content-Length is already on the wire,
+        # so do not finish the response with fewer bytes than promised.
+        writer.abort()
+        return
     writer.end()
 
 

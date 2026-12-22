@@ -16,7 +16,7 @@ from uuid import UUID
 
 from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
-from stario.http.client._client import Client, _merge_headers
+from stario.http.client._client import UNSET, Client, _merge_headers
 from stario.http.client._cookies import parse_set_cookie
 from stario.http.client._encode import (
     CookieMap,
@@ -116,10 +116,6 @@ class _TestTransport(AppTransport):
     def _host(self, request: Request) -> str | None:
         return request.headers.get("host")
 
-    _keep_encoding = True  # 5.9 showed the server's headers
-    # Leaving a `stream()` block waits for the handler until the deadline.
-    _close_grace = None
-
     async def __call__(self, request: Request) -> Response:
         response = await super().__call__(request)
         body = response._body
@@ -191,14 +187,11 @@ _HOPS: ContextVar[list[Response] | None] = ContextVar("_HOPS", default=None)
 
 
 class _TestClientCore(Client):
-    """`Client` with `TestClient`'s 5.x redirect rules.
+    """`Client` with `TestClient`'s redirect rules.
 
     Every host is the same app here, so nothing is dropped when a redirect
     changes host, and 301 / 302 / 303 turn any method but HEAD into GET.
     """
-
-    _keep_caller_cookie = False
-    _slurp_hops = False  # 5.9 read every hop whole
 
     def _url(self, url: str, params: Sequence[QueryParamInput | None]) -> str:
         return _test_url(self.base_url, url, params)
@@ -656,7 +649,7 @@ class TestClient:
         data: FormData | bytes | str | None = None,
         files: FileData | None = None,
         content: bytes | str | None = None,
-        timeout: float | None = None,
+        timeout: float | None = UNSET,
     ) -> AsyncGenerator[TestStreamResponse]:
         """Start a request and yield `TestStreamResponse` once headers are available.
 
@@ -664,7 +657,8 @@ class TestClient:
         block hangs up this connection and waits for the handler coroutine,
         up to the deadline (then it is cancelled).
         `timeout` caps the whole exchange, including body iteration after
-        headers. Known `Content-Encoding`s are decoded as the body arrives.
+        headers (`timeout=None` disables the timeout, matching `Client`).
+        Known `Content-Encoding`s are decoded as the body arrives.
         """
         client, url, merged = self._prepare(url, headers)
         async with client.stream(
@@ -678,7 +672,7 @@ class TestClient:
             files=files,
             content=content,
             follow_redirects=False,
-            timeout=self.request_timeout if timeout is None else timeout,
+            timeout=self.request_timeout if timeout is UNSET else timeout,
         ) as response:
             yield TestStreamResponse._of(
                 response, _app_body(response), _client_request(response.request)
@@ -697,13 +691,13 @@ class TestClient:
         files: FileData | None = None,
         content: bytes | str | None = None,
         follow_redirects: bool | None = None,
-        timeout: float | None = None,
+        timeout: float | None = UNSET,
     ) -> TestResponse:
         """Issue an arbitrary HTTP method and return a fully buffered `TestResponse`.
 
         Each hop returns once its handler has finished, so post-response work
         in the handler is done (`app.create_task` work is not; see
-        `drain_tasks`).
+        `drain_tasks`). `timeout=None` disables the timeout, matching `Client`.
         """
         client, url, merged = self._prepare(url, headers)
         hops: list[Response] = []
@@ -724,7 +718,7 @@ class TestClient:
                     if follow_redirects is None
                     else follow_redirects
                 ),
-                timeout=self.request_timeout if timeout is None else timeout,
+                timeout=self.request_timeout if timeout is UNSET else timeout,
             )
         except BaseException:
             # A chain that fails (too many redirects, a timeout): the hops

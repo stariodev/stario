@@ -37,8 +37,9 @@ if TYPE_CHECKING:
     from stario.http.app import App
     from stario.http.bootstrap import AppRun, run_app
     from stario.http.config import ServerConfig
-    from stario.http.context import Context, Handler, Match, Middleware
+    from stario.http.context import Context, Handler, Match, Middleware, StateKey
     from stario.http.dispatch import (
+        RouteEntry,
         Router,
         default_not_found,
         method_not_allowed_handler,
@@ -89,6 +90,8 @@ install(
         "Handler": "stario.http.context",
         "Match": "stario.http.context",
         "Middleware": "stario.http.context",
+        "StateKey": "stario.http.context",
+        "RouteEntry": "stario.http.dispatch",
         "Router": "stario.http.dispatch",
         "default_not_found": "stario.http.dispatch",
         "method_not_allowed_handler": "stario.http.dispatch",
@@ -145,8 +148,10 @@ __all__ = [
     "Request",
     "RequestHeaders",
     "Route",
+    "RouteEntry",
     "Router",
     "ServerConfig",
+    "StateKey",
     "Writer",
     "catch_errors",
     "default_not_found",

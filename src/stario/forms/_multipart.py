@@ -141,7 +141,7 @@ _CACHED_HEADER_BYTES = 512
 
 def _parse_part_headers(block: bytes) -> PartStart:
     """The `PartStart` of one part header block (`MultipartError` if invalid)."""
-    if len(block) <= _CACHED_HEADER_BYTES:
+    if len(block) <= _CACHED_HEADER_BYTES and b"filename" not in block.lower():
         return _parse_part_headers_cached(block)
     return _parse_part_headers_uncached(block)
 

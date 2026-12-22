@@ -1046,6 +1046,8 @@ int stario_brotli_decoder_push_bounded(
     size_t used = 0;
     for (;;) {
         size_t step_cap;
+        size_t prev_in = available_in;
+        size_t prev_used = used;
         if (used == decoder->out_cap) {
             size_t next_cap = decoder->out_cap ? decoder->out_cap * 2 : 16384;
             if (next_cap < used + 1 || next_cap > max_out) {
@@ -1075,6 +1077,18 @@ int stario_brotli_decoder_push_bounded(
         if (rc == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
             if (used >= max_out) {
                 break;
+            }
+            if (available_in == prev_in && used == prev_used) {
+                if (decoder->out_cap >= max_out) {
+                    return -1;
+                }
+                size_t next_cap = decoder->out_cap ? decoder->out_cap * 2 : 16384;
+                if (next_cap <= decoder->out_cap || next_cap > max_out) {
+                    next_cap = max_out;
+                }
+                if (ensure_cap(&decoder->out, &decoder->out_cap, next_cap) != 0) {
+                    return -1;
+                }
             }
             continue;
         }
@@ -1202,6 +1216,9 @@ int stario_zstd_decoder_push_bounded(
         if (input.pos == input.size && output.pos < output.size) {
             break;
         }
+        if (input.pos == in_before && output.pos == out_before) {
+            return -1;
+        }
     }
     *consumed = input.pos;
     *out = decoder->out;
@@ -1294,7 +1311,15 @@ int stario_zstd_decompress_borrowed(
         ) != 0 ||
         !finished
     ) {
+        if (ZSTD_sizeof_DCtx(dctx) > 1024 * 1024) {
+            ZSTD_freeDCtx(dctx);
+            tls->zstd_dctx = NULL;
+        }
         return -1;
+    }
+    if (ZSTD_sizeof_DCtx(dctx) > 1024 * 1024) {
+        ZSTD_freeDCtx(dctx);
+        tls->zstd_dctx = NULL;
     }
     *out = tls->zstd_dec_scratch;
     *out_len = used;

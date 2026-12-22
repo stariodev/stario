@@ -22,7 +22,6 @@ from stario import (
 from stario import (
     telemetry as telemetry,
 )
-from stario.exceptions import RedirectException as RedirectException
 from stario.filesystem import Assets as Assets
 from stario.filesystem import Files as Files
 from stario.http.app import App as App
@@ -33,10 +32,13 @@ from stario.http.context import Context as Context
 from stario.http.context import Handler as Handler
 from stario.http.context import Match as Match
 from stario.http.context import Middleware as Middleware
+from stario.http.context import StateKey as StateKey
+from stario.http.dispatch import RouteEntry as RouteEntry
 from stario.http.route import Route as Route
 from stario.http.server import serve as serve
 from stario.http.writer import Writer as Writer
 from stario.json import JsonValue as JsonValue
+from stario.json import read_json as read_json
 from stario.markup import HtmlElement as HtmlElement
 from stario.markup import SafeString as SafeString
 from stario.markup import baked as baked
@@ -59,18 +61,20 @@ __all__ = [
     "JsonValue",
     "Match",
     "Middleware",
-    "RedirectException",
     "Relay",
     "Route",
+    "RouteEntry",
     "SafeString",
     "ServerConfig",
     "Span",
+    "StateKey",
     "Transport",
     "Writer",
     "__version__",
     "baked",
     "classes",
     "h",
+    "read_json",
     "render",
     "serve",
 ]

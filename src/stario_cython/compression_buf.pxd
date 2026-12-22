@@ -28,7 +28,7 @@ cdef extern from "compression_buf.h":
         size_t in_len,
         const unsigned char** out,
         size_t* out_len,
-    )
+    ) noexcept nogil
 
     ctypedef struct StarioGzip:
         pass
@@ -69,7 +69,7 @@ cdef extern from "compression_buf.h":
         size_t in_len,
         const unsigned char** out,
         size_t* out_len,
-    )
+    ) noexcept nogil
     void stario_zstd_release(StarioZstd* zstd)
 
     uint32_t stario_brotli_decoder_version()
@@ -78,13 +78,13 @@ cdef extern from "compression_buf.h":
         size_t in_len,
         const unsigned char** out,
         size_t* out_len,
-    )
+    ) noexcept nogil
     int stario_zstd_decompress_borrowed(
         const unsigned char* data,
         size_t in_len,
         const unsigned char** out,
         size_t* out_len,
-    )
+    ) noexcept nogil
 
     ctypedef struct StarioBrotliDecoder:
         pass

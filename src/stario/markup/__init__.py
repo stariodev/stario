@@ -54,7 +54,7 @@ if TYPE_CHECKING:
         tag,
         types,
     )
-    from .attributes import aria, classes, data, styles
+    from .attributes import aria, classes, styles
     from .baked import baked
     from .render import render, render_bytes
     from .tag import Tag, VoidTag
@@ -68,7 +68,6 @@ install(
     {
         "aria": "stario.markup.attributes",
         "classes": "stario.markup.attributes",
-        "data": "stario.markup.attributes",
         "styles": "stario.markup.attributes",
         "baked": "stario.markup.baked",
         "render": "stario.markup.render",
@@ -96,7 +95,6 @@ __all__ = [
     "aria",
     "baked",
     "classes",
-    "data",
     "html",
     "render",
     "render_bytes",
