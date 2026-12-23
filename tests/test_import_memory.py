@@ -93,6 +93,7 @@ CLIENT = "from stario import Client, Transport"
 # The server's modules, none of which the client may load.
 SERVER_MODULES = (
     "importlib.metadata",
+    "stario._json_schema",
     "stario.cookies",
     "stario.datastar",
     "stario.filesystem",

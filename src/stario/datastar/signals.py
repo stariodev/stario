@@ -4,13 +4,12 @@ from typing import (
     Any,
     TypedDict,
     cast,
-    is_typeddict,
     overload,
 )
 
+from stario._json_schema import check_typeddict_schema, ensure_typeddict_schema
 from stario.exceptions import RequestBodyError
 from stario.http.request import Request
-from stario.json import check_typeddict_schema
 from stario.json import loads as json_loads
 
 
@@ -95,10 +94,8 @@ async def read_signals(
         SSE(w).patch_signals({"n": sig["n"] + sig.get("step", 1)})
     ```
     """
-    if schema is not None and not is_typeddict(schema):
-        raise TypeError(
-            f"read_signals() schema must be a TypedDict class, not {schema!r}"
-        )
+    if schema is not None:
+        ensure_typeddict_schema(schema, caller="read_signals")
     if req.method.upper() in ("GET", "HEAD", "DELETE"):
         raw = req.query.get("datastar", "")
     else:

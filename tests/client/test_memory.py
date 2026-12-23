@@ -46,7 +46,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 FREE_THREADED = not getattr(sys, "_is_gil_enabled", lambda: True)()
-K = 32
+# Cleartext and stream items are only a few KB each, so larger K amortizes
+# O(1) allocator page-rollover overhead (notably mimalloc 64 KiB pages on
+# Linux free-threaded builds) without exceeding small `ulimit -n` defaults.
+ITEMS = {
+    "h1 cleartext": 96,
+    "h2 cleartext": 64,
+    "h1 tls": 32,
+    "h2 tls": 32,
+    "stream h2 tls": 32,
+}
 
 _SERVER = r"""
 import asyncio
@@ -94,6 +103,7 @@ def make():
     return Client(base_url=base, transport=transport)
 
 async def settle():
+    gc.collect()
     await asyncio.sleep(0.2)
     gc.collect()
 
@@ -103,7 +113,7 @@ async def main():
     response = await warm.get("/json")
     assert response.status_code == 200
     first_request_imports = sorted(set(sys.modules) - modules)
-    clients = [make() for _ in range(k)]
+    clients = [] if mode.startswith("stream") else [make() for _ in range(k)]
     for client in clients:
         await client.__aenter__()
     blocks = []
@@ -193,6 +203,7 @@ def _per_item(servers: dict[str, str], mode: str, rounds: int = 3) -> dict:
     """Median over `rounds` fresh processes of the RSS one item adds, in KB."""
     tls = "tls" in mode
     base = servers["tls" if tls else "cleartext"]
+    count = ITEMS[mode]
     runs = []
     for _ in range(rounds):
         done = subprocess.run(
@@ -203,7 +214,7 @@ def _per_item(servers: dict[str, str], mode: str, rounds: int = 3) -> dict:
                 mode,
                 base,
                 servers["ca"] if tls else "",
-                str(K),
+                str(count),
             ],
             capture_output=True,
             text=True,
@@ -212,9 +223,10 @@ def _per_item(servers: dict[str, str], mode: str, rounds: int = 3) -> dict:
         assert done.returncode == 0, done.stderr
         runs.append(json.loads(done.stdout.strip().splitlines()[-1]))
     runs.sort(key=lambda run: run["kb"])
-    middle = runs[len(runs) // 2]
+    middle = dict(runs[len(runs) // 2])
+    middle["rounds"] = [round(run["kb"], 1) for run in runs]
     if os.environ.get("STARIO_PRINT_MEMORY"):
-        print(f"\n{mode}: {middle['kb']:.1f} KB per item")
+        print(f"\n{mode}: {middle['kb']:.1f} KB per item (rounds: {middle['rounds']})")
     return middle
 
 
@@ -235,7 +247,9 @@ def test_what_an_idle_connection_and_a_stream_cost(
 ) -> None:
     measured = _per_item(servers, mode)
     ceiling = CEILINGS[mode][FREE_THREADED]
-    assert measured["kb"] <= ceiling, f"{mode}: {measured['kb']:.1f} KB > {ceiling}"
+    assert measured["kb"] <= ceiling, (
+        f"{mode}: {measured['kb']:.1f} KB > {ceiling} (rounds: {measured['rounds']})"
+    )
     # A first request (a new connection, TLS, HTTP/2) imports nothing: the
     # client loads everything it needs when it is imported.
     assert measured["imports"] == [], measured["imports"]
