@@ -65,12 +65,14 @@ def _styles_checked(declarations: StyleDeclarations) -> Attrs:
             or "{" in key
             or "}" in key
             or "\\" in key
+            or "/*" in key
         ):
             raise StarioError(
                 f"Invalid CSS property name: {key!r}",
                 context={"property": key},
                 help_text=(
-                    "CSS property names must not contain ':', ';', '{', '}', or '\\' characters."
+                    "CSS property names must not contain ':', ';', '{', '}', '\\', "
+                    "or '/*' characters."
                 ),
                 example='h.Div(styles({"background-color": "red"}))',
             )

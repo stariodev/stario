@@ -15,7 +15,16 @@ cimport cython
 import asyncio
 import logging
 from collections import deque
+from socket import (
+    AF_INET as _AF_INET,
+    AF_INET6 as _AF_INET6,
+    inet_ntop as _inet_ntop,
+    inet_pton as _inet_pton,
+)
 from threading import Lock
+
+cdef extern from "Python.h":
+    Py_ssize_t PY_SSIZE_T_MAX
 
 from libc.stddef cimport size_t
 from libc.stdint cimport int32_t, uint8_t, uint16_t, uint32_t, uint64_t
@@ -102,7 +111,7 @@ cdef extern from *:
        allocation, and stops the heap top being trimmed back after each
        large response. Process-wide, and per malloc arena (one per thread
        that allocates): STARIO_MALLOC_TUNE=0 turns it off. */
-    #if defined(__linux__)
+    #if defined(__GLIBC__)
     #include <malloc.h>
     static void stario_malloc_tune(void) {
         static int once;
@@ -219,6 +228,9 @@ cdef enum:
     # this, and wakes once nghttp2 has sent it down to the low mark.
     H2_DRAIN_HIGH = 256 * 1024
     H2_DRAIN_LOW = 64 * 1024
+    # Forward DATA bytes a flow-control-blocked stream must send before the
+    # write-stall deadline resets (blocks 1-byte WINDOW_UPDATE trickles).
+    H2_SEND_STALL_MIN_PROGRESS = 1024
     # DATA frames up to this size are copied into the outbound scratch with
     # their header; bigger ones go out zero-copy as a memoryview.
     H2_INLINE_DATA_MAX = 4096
@@ -248,6 +260,7 @@ cdef enum:
     H2_HEAD_BUDGET_MIN = 2 * 1024 * 1024
 
 cdef bytes H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+cdef bytes _V4_MAPPED_PREFIX = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
 # A handler whose client left (HTTP/2 stream reset, or the connection lost)
 # runs on; its writes go nowhere and never raise. Handlers of reset streams
 # still running when their connection closes are cancelled this long after
@@ -257,6 +270,41 @@ cdef object _settings_lock = Lock()
 cdef object _asyncio_Task = asyncio.Task
 cdef object _task_done = asyncio.Task.done
 cdef object _log = logging.getLogger("stario.http")
+
+
+cdef str _normalize_peer(object peername):
+    """Extract and normalize an IPv4/IPv6 peer address once per connection.
+
+    Unix domain sockets (``str`` peername) and in-memory transports yield ``""``.
+    IPv6 zone suffixes are stripped and IPv4-mapped IPv6 addresses are unwrapped.
+    """
+    cdef str addr
+    cdef bytes packed
+    if not (
+        isinstance(peername, tuple)
+        and len(peername) >= 1
+        and isinstance(peername[0], str)
+    ):
+        return ""
+    addr = <str>peername[0]
+    if not addr:
+        return ""
+    if ":" in addr:
+        addr = addr.partition("%")[0]
+        if not addr:
+            return ""
+        try:
+            packed = _inet_pton(_AF_INET6, addr)
+        except OSError:
+            return addr
+        if packed[:12] == _V4_MAPPED_PREFIX:
+            return _inet_ntop(_AF_INET, packed[12:])
+        return _inet_ntop(_AF_INET6, packed)
+    try:
+        packed = _inet_pton(_AF_INET, addr)
+    except OSError:
+        return addr
+    return _inet_ntop(_AF_INET, packed)
 
 
 cdef object _span_path(const char* url, Py_ssize_t n):
@@ -1045,7 +1093,6 @@ cdef class CHttpProtocol(HttpConnection):
     def connection_made(self, transport):
         cdef object ssl_object
         cdef object selected
-        cdef object peername
         cdef Connections conns = self.connections
         if (
             conns.max_connections > 0
@@ -1063,13 +1110,7 @@ cdef class CHttpProtocol(HttpConnection):
             return
         self.transport = transport
         self._t_is_closing = transport.is_closing
-        peername = transport.get_extra_info("peername")
-        if isinstance(peername, tuple) and len(peername) >= 1 and isinstance(peername[0], str):
-            self._peer = peername[0]
-        elif isinstance(peername, str):
-            self._peer = peername
-        else:
-            self._peer = ""
+        self._peer = _normalize_peer(transport.get_extra_info("peername"))
         self.closed = False
         self.disconnect = None
         self.pause_reasons = 0
@@ -1540,11 +1581,12 @@ cdef class CHttpProtocol(HttpConnection):
             self._h2_send()
 
     cdef void _check_h2_send_stall(self, RequestExchange ex, double now) noexcept:
-        """Reset a stream whose unsent DATA has made no progress.
+        """Reset a stream whose unsent DATA has made no forward progress.
 
         Flow-control-blocked bytes live on the exchange, not the transport
-        buffer, so ``_check_write_stall`` cannot see them. Shrinking backlog
-        re-arms the deadline; a stalled window gets CANCEL.
+        buffer, so ``_check_write_stall`` cannot see them. Meaningful forward
+        bytes sent (``H2_SEND_STALL_MIN_PROGRESS``) re-arm the deadline; a
+        stalled window or 1-byte WINDOW_UPDATE trickle gets CANCEL.
         """
         cdef Py_ssize_t unsent
         if ex is None:
@@ -1557,14 +1599,14 @@ cdef class CHttpProtocol(HttpConnection):
             or unsent <= 0
         ):
             ex._h2_send_deadline = 0.0
-            ex._h2_send_mark = 0
+            ex._h2_send_mark = ex._h2_sent_total
             return
         if ex._h2_send_deadline <= 0.0:
-            ex._h2_send_mark = unsent
+            ex._h2_send_mark = ex._h2_sent_total
             ex._h2_send_deadline = now + self.write_timeout
             return
-        if unsent < ex._h2_send_mark or ex._h2_sent_total > 0 and unsent <= H2_DRAIN_LOW:
-            ex._h2_send_mark = unsent
+        if ex._h2_sent_total - ex._h2_send_mark >= H2_SEND_STALL_MIN_PROGRESS:
+            ex._h2_send_mark = ex._h2_sent_total
             ex._h2_send_deadline = now + self.write_timeout
             return
         if now >= ex._h2_send_deadline:
@@ -3161,17 +3203,22 @@ cdef class CHttpProtocol(HttpConnection):
         self.h2_out_used = used + n
         return 0
 
-    cdef void _h2_flush_out(self) noexcept:
+    cdef int _h2_flush_out(self) noexcept:
         """Move what nghttp2 wrote into ``h2_out`` onto the batch."""
         cdef Py_ssize_t used = self.h2_out_used
+        cdef object chunk
         if used <= 0:
-            return
-        self.h2_out_used = 0
-        self.h2_batch.append(
-            PyBytes_FromStringAndSize(PyByteArray_AS_STRING(self.h2_out), used)
-        )
-        if PyByteArray_GET_SIZE(self.h2_out) > H2_OUT_RETAIN_MAX:
-            self.h2_out = bytearray()
+            return 0
+        try:
+            chunk = PyBytes_FromStringAndSize(PyByteArray_AS_STRING(self.h2_out), used)
+            self.h2_batch.append(chunk)
+            self.h2_out_used = 0
+            if PyByteArray_GET_SIZE(self.h2_out) > H2_OUT_RETAIN_MAX:
+                self.h2_out = bytearray()
+            return 0
+        except Exception:
+            self.h2_out_used = 0
+            return -1
 
     cdef void _h2_write_batch(self) noexcept:
         """One transport call per send pass: every frame nghttp2 produced,
@@ -3214,7 +3261,9 @@ cdef class CHttpProtocol(HttpConnection):
                     return
         finally:
             self.h2_in_send = False
-        self._h2_flush_out()
+        if self._h2_flush_out() != 0:
+            self._protocol_error(500, "Internal Server Error")
+            return
         self._h2_write_batch()
 
         if (
@@ -3309,9 +3358,12 @@ cdef class CHttpProtocol(HttpConnection):
         cdef Py_ssize_t limit
         if ex is None:
             return True
-        add = <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
-        if add < 0:
+        if (
+            namelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD)
+            or valuelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD) - namelen
+        ):
             return True
+        add = <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
         limit = <Py_ssize_t>self.max_header_bytes
         if ex._h2_head_bytes > limit - add:
             return True
@@ -3330,15 +3382,20 @@ cdef class CHttpProtocol(HttpConnection):
         A stream that is the only one holding header bytes always fits: its
         own fields stop at ``max_header_bytes``.
         """
-        cdef Py_ssize_t budget = 2 * <Py_ssize_t>self.max_header_bytes
-        cdef Py_ssize_t add = (
-            <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
-        )
+        cdef Py_ssize_t limit = <Py_ssize_t>self.max_header_bytes
+        cdef Py_ssize_t budget = PY_SSIZE_T_MAX if limit > PY_SSIZE_T_MAX // 2 else limit * 2
+        cdef Py_ssize_t add
         if budget < H2_HEAD_BUDGET_MIN:
             budget = H2_HEAD_BUDGET_MIN
         if self.h2_head_live == ex._h2_head_bytes:
             return False
-        return add < 0 or self.h2_head_live > budget - add
+        if (
+            namelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD)
+            or valuelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD) - namelen
+        ):
+            return True
+        add = <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
+        return self.h2_head_live > budget - add
 
     cdef inline void _h2_head_release(self, RequestExchange ex) noexcept:
         self.h2_head_live -= ex._h2_head_bytes
@@ -3353,12 +3410,18 @@ cdef class CHttpProtocol(HttpConnection):
     ) noexcept:
         """Count a field nobody reads; True once the block must stop."""
         cdef Py_ssize_t limit = <Py_ssize_t>self.max_header_bytes
-        cdef Py_ssize_t add = (
-            <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
+        cdef Py_ssize_t max_ignored = (
+            PY_SSIZE_T_MAX if limit > PY_SSIZE_T_MAX // 2 else limit * 2
         )
-        if add < 0:
-            return False
-        if ex._h2_head_bytes <= 2 * limit - add:
+        cdef Py_ssize_t add
+        if (
+            namelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD)
+            or valuelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD) - namelen
+        ):
+            self._h2_reject_stream(ex._h2_stream_id, NGHTTP2_ENHANCE_YOUR_CALM)
+            return True
+        add = <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
+        if ex._h2_head_bytes <= max_ignored - add:
             ex._h2_head_bytes += add
             self.h2_head_live += add
             return False
@@ -3472,9 +3535,10 @@ cdef class CHttpProtocol(HttpConnection):
             return True
 
         if namelen == 4 and memcmp(hn, "host", 4) == 0:
-            if not host_value_ok(hv, valuelen):
+            if ex._h2_got_host or not host_value_ok(hv, valuelen):
                 self._h2_reject_stream(stream_id, NGHTTP2_PROTOCOL_ERROR)
                 return True
+            ex._h2_got_host = True
             if ex._req_host_index >= 0:
                 if not ex.header_value_equals(ex._req_host_index, hv, valuelen):
                     self._h2_reject_stream(stream_id, NGHTTP2_PROTOCOL_ERROR)
@@ -3817,6 +3881,8 @@ cdef class CHttpProtocol(HttpConnection):
     ) noexcept:
         cdef RequestExchange ex
         cdef list batch
+        cdef object hdr_bytes
+        cdef object body_chunk
         cdef Py_ssize_t off
         cdef Py_ssize_t n = 0
         cdef const char* src = NULL
@@ -3856,18 +3922,24 @@ cdef class CHttpProtocol(HttpConnection):
             # queued behind its 9-byte header and written with the rest of
             # the pass by ``_h2_write_batch``. No transport call runs inside
             # this nghttp2 callback.
-            self._h2_flush_out()
-            batch = self.h2_batch
-            batch.append(PyBytes_FromStringAndSize(<const char*>framehd, 9))
-            if PyBytes_Check(ex._h2_pending):
-                batch.append(
-                    memoryview(ex._h2_pending)[off:off + <Py_ssize_t>length]
-                )
-            else:
-                # A bytearray is extended in place by later writes: copy the slice.
-                batch.append(
-                    PyBytes_FromStringAndSize(src + off, <Py_ssize_t>length)
-                )
+            if self._h2_flush_out() != 0:
+                return NGHTTP2_ERR_CALLBACK_FAILURE
+            try:
+                batch = self.h2_batch
+                hdr_bytes = PyBytes_FromStringAndSize(<const char*>framehd, 9)
+                if PyBytes_Check(ex._h2_pending):
+                    body_chunk = memoryview(ex._h2_pending)[
+                        off : off + <Py_ssize_t>length
+                    ]
+                else:
+                    # A bytearray is extended in place by later writes: copy the slice.
+                    body_chunk = PyBytes_FromStringAndSize(
+                        src + off, <Py_ssize_t>length
+                    )
+                batch.append(hdr_bytes)
+                batch.append(body_chunk)
+            except Exception:
+                return NGHTTP2_ERR_CALLBACK_FAILURE
         if length == 0:
             return 0
 
@@ -4137,63 +4209,67 @@ cdef class CHttpProtocol(HttpConnection):
         ex._h2_outbound = True
         self._h2_send()
 
-    cdef void _h2_pending_extend(self, RequestExchange ex, object data) noexcept:
+    cdef int _h2_pending_extend(self, RequestExchange ex, object data) noexcept:
         cdef object pending = ex._h2_pending
         cdef Py_ssize_t off
         cdef Py_ssize_t keep
         cdef Py_ssize_t n
-        if pending is None or pending == b"":
-            # A caller's bytearray is copied: it is extended in place below
-            # and may be reused by the caller before nghttp2 sends it.
-            if PyBytes_Check(data):
-                ex._h2_pending = data
-            else:
+        try:
+            if pending is None or pending == b"":
+                # A caller's bytearray is copied: it is extended in place below
+                # and may be reused by the caller before nghttp2 sends it.
+                if PyBytes_Check(data):
+                    ex._h2_pending = data
+                else:
+                    pending = bytearray()
+                    pending.extend(data)
+                    ex._h2_pending = pending
+                ex._h2_pending_off = 0
+                return 0
+
+            off = ex._h2_pending_off
+            if not PyByteArray_Check(pending):
+                # bytes cannot grow: copy the unsent tail into a bytearray, append.
+                n = PyBytes_GET_SIZE(pending) if PyBytes_Check(pending) else 0
+                keep = n - off if n > off else 0
                 pending = bytearray()
+                if keep:
+                    if PyByteArray_Resize(pending, keep) < 0:
+                        PyErr_Clear()
+                        return -1
+                    memcpy(
+                        PyByteArray_AS_STRING(pending),
+                        PyBytes_AS_STRING(ex._h2_pending) + off,
+                        <size_t>keep,
+                    )
                 pending.extend(data)
                 ex._h2_pending = pending
-            ex._h2_pending_off = 0
-            return
+                ex._h2_pending_off = 0
+                return 0
 
-        off = ex._h2_pending_off
-        if not PyByteArray_Check(pending):
-            # bytes cannot grow: copy the unsent tail into a bytearray, append.
-            n = PyBytes_GET_SIZE(pending) if PyBytes_Check(pending) else 0
-            keep = n - off if n > off else 0
-            pending = bytearray()
-            if keep:
+            if off:
+                # Compact the sent prefix out of the bytearray only once it is at
+                # least half of it, so a slow reader costs one move per two bytes
+                # sent instead of one move of the whole backlog per DATA frame.
+                n = PyByteArray_GET_SIZE(pending)
+                if off * 2 < n:
+                    pending.extend(data)
+                    return 0
+                keep = n - off if n > off else 0
+                if keep:
+                    memmove(
+                        PyByteArray_AS_STRING(pending),
+                        PyByteArray_AS_STRING(pending) + off,
+                        <size_t>keep,
+                    )
                 if PyByteArray_Resize(pending, keep) < 0:
                     PyErr_Clear()
-                    return
-                memcpy(
-                    PyByteArray_AS_STRING(pending),
-                    PyBytes_AS_STRING(ex._h2_pending) + off,
-                    <size_t>keep,
-                )
-            ex._h2_pending = pending
-            ex._h2_pending_off = 0
+                    return -1
+                ex._h2_pending_off = 0
             pending.extend(data)
-            return
-
-        if off:
-            # Compact the sent prefix out of the bytearray only once it is at
-            # least half of it, so a slow reader costs one move per two bytes
-            # sent instead of one move of the whole backlog per DATA frame.
-            n = PyByteArray_GET_SIZE(pending)
-            if off * 2 < n:
-                pending.extend(data)
-                return
-            keep = n - off if n > off else 0
-            if keep:
-                memmove(
-                    PyByteArray_AS_STRING(pending),
-                    PyByteArray_AS_STRING(pending) + off,
-                    <size_t>keep,
-                )
-            if PyByteArray_Resize(pending, keep) < 0:
-                PyErr_Clear()
-                return
-            ex._h2_pending_off = 0
-        pending.extend(data)
+            return 0
+        except Exception:
+            return -1
 
     cdef void h2_write_data(self, RequestExchange ex, object data, bint end):
         if self.h2 == NULL or ex is None or ex.in_pool:
@@ -4201,7 +4277,11 @@ cdef class CHttpProtocol(HttpConnection):
         if not self._h2_stream_live(ex):
             return
         if data:
-            self._h2_pending_extend(ex, data)
+            if self._h2_pending_extend(ex, data) != 0:
+                ex._h2_pending = b""
+                ex._h2_pending_off = 0
+                self._h2_fail_stream(ex._h2_stream_id)
+                return
         if end:
             ex._h2_body_done = True
         nghttp2_session_resume_data(self.h2, ex._h2_stream_id)

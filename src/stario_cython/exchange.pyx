@@ -97,6 +97,7 @@ include "router.pxi"
 # the server's handler, telemetry, redirect, or codecs modules.
 cdef object _asyncio_sleep = asyncio.sleep
 cdef object EMPTY_MATCH = None
+cdef object _STATE_KEY_CLS = None
 cdef object _Alive = None
 cdef object on_handler_done = None
 cdef object normalized_location = None
@@ -112,7 +113,7 @@ cdef object _server_names_lock = _threading.Lock()
 
 
 cdef int bind_server_names() except -1:
-    global EMPTY_MATCH, _Alive, on_handler_done, normalized_location
+    global EMPTY_MATCH, _STATE_KEY_CLS, _Alive, on_handler_done, normalized_location
     global _json_dumps_bytes, _finish_request_span, _NoOpTracer
     global _codecs_api, _codecs_mod, _STATUS_LINES
     cdef const StarioCodecsAPI* api
@@ -121,7 +122,11 @@ cdef int bind_server_names() except -1:
     with _server_names_lock:
         if stario_flag_get(&_server_names_bound):
             return 0
-        from stario.http.context import EMPTY_MATCH as empty_match, _Alive as alive
+        from stario.http.context import (
+            EMPTY_MATCH as empty_match,
+            StateKey as state_key_cls,
+            _Alive as alive,
+        )
         from stario.http.invoke import finish_request_span, on_handler_done as done
         from stario.http.redirect import normalized_location as location
         from stario.json import dumps_bytes
@@ -139,6 +144,7 @@ cdef int bind_server_names() except -1:
         _codecs_api = api
         _STATUS_LINES = _build_status_lines()
         EMPTY_MATCH = empty_match
+        _STATE_KEY_CLS = state_key_cls
         _Alive = alive
         on_handler_done = done
         normalized_location = location
@@ -656,7 +662,7 @@ cdef int _parse_qvalue(
     return q
 
 
-cdef inline object _encoding_wire(int enc) noexcept:
+cdef inline object _encoding_wire(int enc):
     if enc == ENCODING_BR:
         return b"br"
     if enc == ENCODING_ZSTD:
@@ -919,6 +925,10 @@ cdef inline Py_ssize_t _limit_for(object max_size, Py_ssize_t default) except -1
     """Limit of one body read: `max_size`, else `default`; at most BODY_LIMIT_MAX."""
     if max_size is None:
         return default
+    if type(max_size) is not int and (
+        isinstance(max_size, bool) or not isinstance(max_size, int)
+    ):
+        raise TypeError("max_size must be an int or None")
     if max_size < 0:
         raise ValueError("max_size must be non-negative.")
     if max_size >= BODY_LIMIT_MAX:
@@ -1193,6 +1203,7 @@ cdef class RequestExchange:
         self._h2_got_method = False
         self._h2_got_path = False
         self._h2_got_authority = False
+        self._h2_got_host = False
         self._h2_dispatched = False
         self._h2_headers_done = False
         self._h2_headers_sent = False
@@ -1584,7 +1595,7 @@ cdef class RequestExchange:
             self._req_pending_value_length = 0
         if self._req_pending_value_offset >= 0:
             return -1
-        if self._req_pending_name_length + <Py_ssize_t>length >= REQUEST_NAME_MAX:
+        if length >= <size_t>(REQUEST_NAME_MAX - self._req_pending_name_length):
             return -1
         if self._reserve_request_arena(<Py_ssize_t>length) != 0:
             return -1
@@ -1622,6 +1633,11 @@ cdef class RequestExchange:
         if name_length == 0 or name_length >= <size_t>REQUEST_NAME_MAX:
             return -1
         if self._req_pending_header and self.finish_request_header() != 0:
+            return -1
+        if (
+            name_length > <size_t>PY_SSIZE_T_MAX
+            or value_length > <size_t>PY_SSIZE_T_MAX - name_length
+        ):
             return -1
         if self._reserve_request_arena(<Py_ssize_t>(name_length + value_length)) != 0:
             return -1
@@ -1848,7 +1864,7 @@ cdef class RequestExchange:
         object compression,
         int max_body_size,
         double body_timeout,
-    ) noexcept:
+    ):
         self.in_pool = False
         if self._connection is not connection:
             self._connection = connection
@@ -1889,6 +1905,7 @@ cdef class RequestExchange:
             self._h2_got_method = False
             self._h2_got_path = False
             self._h2_got_authority = False
+            self._h2_got_host = False
             self._h2_dispatched = False
             self._h2_headers_done = False
             self._h2_headers_sent = False
@@ -1913,6 +1930,7 @@ cdef class RequestExchange:
         self._h2_got_method = False
         self._h2_got_path = False
         self._h2_got_authority = False
+        self._h2_got_host = False
         self._h2_headers_too_large = False
         self._h2_head_bytes = 0
         self._h2_awaiting_headers = True
@@ -2151,6 +2169,7 @@ cdef class RequestExchange:
         handle.span = self.span
         handle.match = self.match
         handle._final_status = -1
+        handle._drain_streak = 0
         handle._req = None
         self._handle = handle
         return handle
@@ -2177,16 +2196,25 @@ cdef class RequestExchange:
                 # conn otherwise) so a retained ``c`` stops pinning the protocol.
                 handle._disc = self._stream_disc
                 if handle._disc is None:
-                    if self._head_request:
+                    if self._http2 or self._head_request:
                         # detach() resolves it right after this.
                         handle._disc = self._connection.ensure_stream_disconnect(self)
                     else:
                         handle._disc = self._connection.ensure_disconnect()
                 handle._conn = None
             else:
-                # Only this local refers to it. start_handle() rebinds every field.
+                # Only this local refers to it. Clear request-scoped refs so an
+                # idle keep-alive exchange does not pin span/match/req.
                 handle._ex = None
+                handle._conn = None
+                handle._disc = None
+                handle.app = None
+                handle.span = None
+                handle.match = None
                 handle._state = None
+                handle._req = None
+                handle._final_status = -1
+                handle._drain_streak = 0
                 self._spare_handle = handle
             handle = None
         request = self._req
@@ -2239,7 +2267,12 @@ cdef class RequestExchange:
         if self._body_active and not self._body_complete:
             self._discard_body = True
             # Drain at most SMALL_BODY more (Go's maxPostHandlerReadBytes).
-            self._discard_limit = self._total_read + self._wire_extra + SMALL_BODY
+            if self._wire_extra > PY_SSIZE_T_MAX - self._total_read:
+                self._discard_limit = PY_SSIZE_T_MAX
+            elif SMALL_BODY > PY_SSIZE_T_MAX - (self._total_read + self._wire_extra):
+                self._discard_limit = PY_SSIZE_T_MAX
+            else:
+                self._discard_limit = self._total_read + self._wire_extra + SMALL_BODY
             self._cached = None
             self._clear_body_storage()
             self._cancel_stall_timer()
@@ -2289,6 +2322,11 @@ cdef class RequestExchange:
                 self._stream_disc.set_result(None)
             self._stream_disc = None
         self._clear_request_binding()
+        self._handler_task = None
+        self.span = None
+        self.match = EMPTY_MATCH
+        if self.headers is not None:
+            self.headers.c_clear()
         self._cached = None
         self._wake()
         self._data_ready = None
@@ -3059,7 +3097,7 @@ cdef class RequestExchange:
             )
         if self._head_request or n == 0:
             return self
-        if self._declared_length >= 0 and self._bytes_written + n > self._declared_length:
+        if self._declared_length >= 0 and n > self._declared_length - self._bytes_written:
             raise StarioRuntime(
                 "Response body exceeds Content-Length: writing "
                 f"{n} bytes after {self._bytes_written}, Content-Length is "
@@ -3353,9 +3391,12 @@ cdef class RequestExchange:
             self._body_cap = need
             return 0
 
-        cap = self._body_cap * 2
-        if cap < need:
+        if self._body_cap > PY_SSIZE_T_MAX // 2:
             cap = need
+        else:
+            cap = self._body_cap * 2
+            if cap < need:
+                cap = need
         if PyByteArray_Resize(self._body_buf, cap) < 0:
             self._clear_body_storage()
             PyErr_Clear()
@@ -3545,6 +3586,15 @@ cdef class RequestExchange:
         cdef Py_ssize_t used
         if not self._body_active:
             self.reset_body(False, -1)
+        if length > <size_t>(PY_SSIZE_T_MAX - self._total_read):
+            self._abort_reason = ABORT_TOO_LARGE
+            self._cancel_stall_timer()
+            self._clear_body_storage()
+            self._connection.set_body_paused(self, False)
+            self._wake()
+            if self._discard_body and not self._http2:
+                self._connection.close_lingering()
+            return 0
         new_total = self._total_read + <Py_ssize_t>length
         # The handler is done: drop the rest of the body. HTTP/2 DATA costs
         # nothing to drop (flow control bounds it). An HTTP/1 body drains
@@ -3552,7 +3602,10 @@ cdef class RequestExchange:
         # maxPostHandlerReadBytes), then the connection closes lingering.
         # A head that saw more than that unsent already said close.
         if self._discard_body:
-            if not self._http2 and new_total + self._wire_extra > self._discard_limit:
+            if not self._http2 and (
+                new_total > self._discard_limit
+                or self._wire_extra > self._discard_limit - new_total
+            ):
                 self._abort_reason = ABORT_TOO_LARGE
                 self._cancel_stall_timer()
                 self._clear_body_storage()
@@ -3571,6 +3624,8 @@ cdef class RequestExchange:
             self._wake()
             return 0
 
+        if length > <size_t>(PY_SSIZE_T_MAX - self._body_used):
+            return -1
         used = self._body_used + <Py_ssize_t>length
         if (
             self._body_reserve(used) != 0
@@ -4273,6 +4328,26 @@ cdef inline void _raise_finished() except *:
     )
 
 
+cdef inline void _check_state_key(object key) except *:
+    if type(key) is _STATE_KEY_CLS:
+        return
+    if _STATE_KEY_CLS is None:
+        bind_server_names()
+        if type(key) is _STATE_KEY_CLS:
+            return
+    if isinstance(key, _STATE_KEY_CLS):
+        return
+    raise StarioError(
+        "Context state keys must be StateKey instances",
+        context={"key": repr(key)[:100], "key_type": type(key).__name__},
+        help_text=(
+            "Define keys at module scope with StateKey('name') and pass "
+            "them to c.get(), c.set(), c.require(), and c.delete()."
+        ),
+        example='USER: StateKey[User] = StateKey("user")',
+    )
+
+
 @cython.final
 @cython.freelist(64)
 cdef class RequestHandle:
@@ -4280,7 +4355,8 @@ cdef class RequestHandle:
 
     After the handler returns and the exchange is recycled, writes raise,
     ``end()`` / ``abort()`` are no-ops, and reads (``req``, ``match``,
-    ``state``, ``span``, ``status_code``) keep describing this request.
+    ``get()``, ``require()``, ``span``, ``status_code``) keep describing
+    this request.
     """
 
     def __cinit__(self):
@@ -4320,18 +4396,22 @@ cdef class RequestHandle:
         return ex.ensure_request()
 
     def get(self, key, default=None):
+        _check_state_key(key)
         if self._state is None:
             return default
         return self._state.get(key, default)
 
     def set(self, key, value):
+        _check_state_key(key)
         if self._state is None:
             self._state = {key: value}
         else:
             self._state[key] = value
 
     def require(self, key):
-        cdef object state = self._state
+        cdef object state
+        _check_state_key(key)
+        state = self._state
         if state is None or key not in state:
             raise StarioRuntime(
                 f"Request context key {getattr(key, 'name', key)!r} is not set",
@@ -4340,6 +4420,7 @@ cdef class RequestHandle:
         return state[key]
 
     def delete(self, key):
+        _check_state_key(key)
         if self._state is not None:
             self._state.pop(key, None)
 
@@ -4804,7 +4885,7 @@ cdef class Connections:
             self.sweep(self._loop.time())
         finally:
             # A failing sweep must not stop every later timeout on this loop.
-            if self._timed > 0 or self._ticked:
+            if (self._timed > 0 or self._ticked) and self._tick_handle is None:
                 self._schedule()
 
     cdef void _schedule(self):
@@ -4833,7 +4914,7 @@ cdef class Connections:
     cdef void _connection_closed(self, HttpConnection proto):
         cdef Py_ssize_t i = proto._live_index
         cdef HttpConnection last
-        if i < 0:
+        if i < 0 or i >= len(self._live) or self._live[i] is not proto:
             return
         proto._live_index = -1
         last = <HttpConnection>self._live[len(self._live) - 1]
@@ -4886,15 +4967,32 @@ FREE_THREADED = bool(STARIO_FREE_THREADED)
 
 cdef object _freeze(object obj):
     cdef object copy
+    cdef object item
+    cdef object frozen
+    cdef list items
+    cdef bint changed
     cdef int overflow = 0
     cdef long long n
     if stario_is_immortal(<PyObject*>obj):
         return obj
-    if stario_immortalize(<PyObject*>obj):  # a temporary nothing else holds
-        return obj
     kind = type(obj)
     if kind is str:
         return stario_shared_str(obj)
+    if kind is tuple or kind is frozenset:
+        changed = False
+        items = []
+        for item in obj:
+            frozen = _freeze(item)
+            if frozen is not item:
+                changed = True
+            items.append(frozen)
+        if not changed and stario_immortalize(<PyObject*>obj):
+            return obj
+        copy = tuple(items) if kind is tuple else frozenset(items)
+        stario_immortalize(<PyObject*>copy)
+        return copy
+    if stario_immortalize(<PyObject*>obj):  # a temporary nothing else holds
+        return obj
     if kind is bytes:
         copy = PyBytes_FromStringAndSize(PyBytes_AS_STRING(obj), PyBytes_GET_SIZE(obj))
     elif kind is float:
@@ -4904,10 +5002,6 @@ cdef object _freeze(object obj):
         if overflow:
             return obj
         copy = PyLong_FromLongLong(n)
-    elif kind is tuple:
-        copy = tuple([_freeze(item) for item in obj])
-    elif kind is frozenset:
-        copy = frozenset([_freeze(item) for item in obj])
     else:
         return obj
     stario_immortalize(<PyObject*>copy)
@@ -4967,7 +5061,7 @@ cdef Py_ssize_t _freeze_consts(object code) except -1:
     return count
 
 
-def freeze_code(dict namespace):
+def freeze_code(dict namespace not None):
     """Make the constants of a module's code immortal (free-threaded builds).
 
     Called at the end of a module on the request path, with ``globals()``.

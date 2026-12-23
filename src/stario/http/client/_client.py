@@ -12,6 +12,7 @@ from asyncio import get_running_loop
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import timedelta
+from math import isfinite
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urljoin, urlsplit
@@ -97,15 +98,62 @@ if TYPE_CHECKING:
         stall_timeout: float | None
         span: Any
 
+    class DeriveKeywords(TypedDict, total=False):
+        """The policy keywords `Client.derive` accepts."""
+
+        base_url: str
+        headers: HeaderMap | None
+        params: QueryParamInput | None
+        timeout: float | None
+        stall_timeout: float | None
+        follow_redirects: RedirectRule
+        max_redirects: int
+        cookies: bool | CookieStore | None
+        max_response_bytes: int | None
+        middleware: Sequence[ClientMiddleware]
+        transport: Send | None
+        shared: bool | None
+
 
 HOP_BODY_BYTES = 2048  # Go's maxBodySlurpSize
 _CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
 USER_AGENT = freeze(f"stario/{__version__}")
 
 
+def _check_timeout(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number greater than 0, or None.")
+    if not (isfinite(value) and value > 0):
+        raise ValueError(f"{name} must be a finite number greater than 0, or None.")
+    return value
+
+
+def _check_non_negative_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int 0 or more.")
+    if value < 0:
+        raise ValueError(f"{name} must be 0 or more.")
+    return value
+
+
+def _check_optional_non_negative_int(name: str, value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int 0 or more, or None.")
+    if value < 0:
+        raise ValueError(f"{name} must be 0 or more, or None.")
+    return value
+
+
 def _merge_headers(target: Headers, incoming: HeaderMap | None) -> None:
     """Merge fields into `target`; later values replace earlier ones for the same name."""
     if incoming is None:
+        return
+    if isinstance(incoming, Headers):
+        target.merge(incoming)
         return
     for name, value in incoming.items():
         target.set(name, value)
@@ -204,15 +252,33 @@ class Client(metaclass=Shared):
         self.params: tuple[tuple[str, str], ...] | None = (
             keep(tuple(expand_pairs(params))) if params is not None else None
         )
+        timeout = _check_timeout("timeout", timeout)
+        stall_timeout = _check_timeout("stall_timeout", stall_timeout)
+        max_redirects = _check_non_negative_int("max_redirects", max_redirects)
+        max_response_bytes = _check_optional_non_negative_int(
+            "max_response_bytes", max_response_bytes
+        )
         self.timeout = keep(timeout)
         self.stall_timeout = keep(stall_timeout)
         self.follow_redirects = follow_redirects
         self.max_redirects = keep(max_redirects)
-        self.cookies: CookieStore | None = (
-            (new_shared(CookieJar) if self._shared else CookieJar())
-            if cookies is True
-            else (None if cookies is None or cookies is False else cookies)
-        )
+        if cookies is True:
+            cookie_store: CookieStore | None = (
+                new_shared(CookieJar) if self._shared else CookieJar()
+            )
+        elif cookies is None or cookies is False:
+            cookie_store = None
+        else:
+            if not (
+                callable(getattr(cookies, "cookies_for", None))
+                and callable(getattr(cookies, "store", None))
+            ):
+                raise TypeError(
+                    "cookies= must be None, bool, CookieJar, or an object with "
+                    "cookies_for() and store() methods."
+                )
+            cookie_store = cookies
+        self.cookies: CookieStore | None = cookie_store
         self.max_response_bytes = keep(max_response_bytes)
         self.middleware: tuple[ClientMiddleware, ...] = keep(tuple(middleware))
         self._owns_transport = transport is None
@@ -251,7 +317,7 @@ class Client(metaclass=Shared):
             raise AttributeError(_fixed(name))
         object.__delattr__(self, name)
 
-    def derive(self, **changes: Any) -> Client:
+    def derive(self, **changes: Unpack[DeriveKeywords]) -> Client:
         """A client with other policy on the same transport (one set of connections).
 
         `shared` is decided again for the new client (by default: only in
@@ -351,10 +417,14 @@ class Client(metaclass=Shared):
             self._url(url, (self.params, params)),
             headers=request_headers,
             content=body if body != b"" else None,
-            timeout=self.timeout if timeout is UNSET else timeout,
-            stall_timeout=self.stall_timeout
-            if stall_timeout is UNSET
-            else stall_timeout,
+            timeout=(
+                self.timeout if timeout is UNSET else _check_timeout("timeout", timeout)
+            ),
+            stall_timeout=(
+                self.stall_timeout
+                if stall_timeout is UNSET
+                else _check_timeout("stall_timeout", stall_timeout)
+            ),
             span=span,
         )
 
@@ -402,11 +472,26 @@ class Client(metaclass=Shared):
             host = parts.hostname or ""
             path = parts.path or "/"
         secure = self._secure(request.url)
-        merged: dict[str, str] = {}
+        pairs: list[tuple[str, str]] = []
         if self.cookies is not None:
-            merged.update(self.cookies.cookies_for(host, path, secure))
-        merged.update(cookies)
-        value = serialize_cookie_header(merged) if merged else ""
+            jar_pairs = self.cookies.cookies_for(host, path, secure)
+            if cookies:
+                replaced: set[str] = set()
+                for name, val in jar_pairs:
+                    if name in cookies:
+                        if name not in replaced:
+                            pairs.append((name, cookies[name]))
+                            replaced.add(name)
+                    else:
+                        pairs.append((name, val))
+                for name, val in cookies.items():
+                    if name not in replaced:
+                        pairs.append((name, val))
+            else:
+                pairs.extend(jar_pairs)
+        elif cookies:
+            pairs.extend(cookies.items())
+        value = serialize_cookie_header(pairs) if pairs else ""
         if caller_cookie:
             value = f"{caller_cookie}; {value}" if value else caller_cookie
         if value:
@@ -479,9 +564,6 @@ class Client(metaclass=Shared):
                 for name, value in self._headers:
                     headers.unsafe_add(name, value)
                 if call_headers is not None:
-                    for name, _ in call_headers.unsafe_items():
-                        # The call's value replaces a default.
-                        headers.remove(name.decode("latin-1"))
                     headers.merge(call_headers)
                 headers.remove("cookie")  # the call's cookies stayed behind
             else:
@@ -529,7 +611,11 @@ class Client(metaclass=Shared):
         # Cookies given for this call: sent with every hop on the same host,
         # updated by the responses' Set-Cookie, never stored.
         call_cookies = dict(cookies) if cookies else {}
-        caller_cookie = call_headers.get("cookie") if call_headers is not None else None
+        caller_cookie = (
+            ("; ".join(request.headers.getlist("cookie")) or None)
+            if "cookie" in request.headers
+            else None
+        )
         history: list[Response] = []
         response: Response | None = None
         try:
@@ -576,10 +662,7 @@ class Client(metaclass=Shared):
                 await response._abort()
             if exc.args:
                 raise
-            status = response.status_code if response is not None else "no headers"
-            raise TimeoutError(
-                f"No complete response within {request.timeout}s ({status} so far)."
-            ) from None
+            raise self._timeout_error(request, response) from None
         except BaseException:
             if response is not None:
                 await response._abort()
@@ -614,6 +697,14 @@ class Client(metaclass=Shared):
             return
         response._content = parts[0] if len(parts) == 1 else b"".join(parts)
         await response._finish()
+
+    def _timeout_error(
+        self, request: Request, response: Response | None
+    ) -> TimeoutError:
+        status = response.status_code if response is not None else "no headers"
+        return TimeoutError(
+            f"No complete response within {request.timeout}s ({status} so far)."
+        )
 
     def _hop_read(self, response: Response) -> None:
         """Hook: a redirect hop was read (`TestClient` records it)."""
@@ -790,9 +881,14 @@ class Client(metaclass=Shared):
             yield response
         except BaseException as exc:
             await response._abort()
+            formatted: TimeoutError | None = None
+            if isinstance(exc, TimeoutError) and not exc.args:
+                formatted = self._timeout_error(request, response)
             if step is not None:
-                step.exception(exc)
+                step.exception(formatted if formatted is not None else exc)
                 step.end()
+            if formatted is not None:
+                raise formatted from None
             raise
         await response.aclose()
         if step is not None:
@@ -847,11 +943,11 @@ def _small_value(value: Any) -> bool:
 def _freeze_layer(send: Any, inner: Any) -> None:
     """A middleware layer of a shared client: every loop calls it.
 
-    The function and its closure cells become immortal. What a cell holds
-    only when it is the layer below (`inner`) or a small immutable value:
-    a middleware may keep state in a `nonlocal` and rebind it later (a cache
-    it resets), and that state must stay free to go. Only objects this
-    thread made every reference to change (the owned rule).
+    `freeze_owned` immortalizes the newly built wrapper function and its
+    closure cells when this thread owns them with no shared or weakref flags.
+    What a cell holds is frozen only when it is the layer below (`inner`) or a
+    small immutable value: a middleware may keep state in a `nonlocal` and
+    rebind it later, and that state must stay free to go.
     """
     freeze_owned(send)
     for cell in getattr(send, "__closure__", None) or ():

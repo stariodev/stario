@@ -16,11 +16,11 @@ executors and writer threads started from a pinned worker share its one
 CPU. Measure before turning it on.
 
 If this kernel cannot share the listen address with `SO_REUSEPORT`
-(typical for Unix sockets; Windows has no flag), Stario stays at **one**
-thread — the historical server. No fd-handoff fallback. `N>1` also
-requires free-threaded Python 3.14t with the GIL still off, unless
-`STARIO_THREADS_ALLOW_GIL=1`. Bootstrap still runs once. `Relay` stays
-in-process.
+(typical for Unix sockets; Windows has no flag), `STARIO_THREADS>1`
+raises `StarioError` instead of silently falling back to one thread.
+No fd-handoff fallback. `N>1` also requires free-threaded Python 3.14t+
+with the GIL still off, unless `STARIO_THREADS_ALLOW_GIL=1`. Bootstrap
+still runs once. `Relay` stays in-process.
 
 The rest of this note is the design: why one loop per thread, what had to
 be locked or made thread-local, and how app state should cross workers.
@@ -119,9 +119,9 @@ Thread 0 also owns `signal.signal` and fans out shutdown. TLS handshake
 stays on the accepting worker.
 
 **If `SO_REUSEPORT` cannot share the address** (Unix sockets on many
-kernels, Windows): stay at `N=1`. Do not `epoll` one listen fd from
-every loop (thundering herd). Do not fall back to `connect_accepted_socket`
-handoff.
+kernels, Windows): `STARIO_THREADS>1` raises `StarioError` (use `N=1`).
+Do not `epoll` one listen fd from every loop (thundering herd). Do not
+fall back to `connect_accepted_socket` handoff.
 
 ### Split “app table” from “loop runtime”
 
@@ -285,7 +285,7 @@ not add locks.
 | `exchange.pyx` exchange spare | Done. One idle `RequestExchange` stays on the connection (keep-alive). Overflow goes to a small `threading.local()` list (`POOL_MAX=16`) via `release_exchange` → `detach` / `recycle`. Same-OS-thread only — 3.14t never shares an exchange across loops. No process-global list. Recycle uniqueness and `_retained_detach_count` are `_Thread_local`. |
 | `vendor/compression_buf.c` `brotli_pool[]` / `zstd_pool[]` / `gzip_pool[]` | Done. `_Thread_local` arrays (`STARIO_CODEC_POOL_MAX=32`). No process-global free-list. |
 | `protocol.pyx` URL cache `_UC_*` | Gone. The compiled `CRouter` trie is the lookup path; no C URL table. |
-| `_bind_settings()` / `_SETTINGS` | Done. Init once under `threading.Lock`, then immutable. |
+| `_SETTINGS` | Done. Built once at module import, then immutable. |
 | `HttpProtocol.connections` | Per-loop registry; its tick walks that loop's connections only. |
 | `Date` header | Per-loop cache on `Connections`; one coarse clock read per response, no lock. |
 | `llhttp` / `nghttp2` session | Per-`HttpProtocol` — OK **if** the protocol never runs on two threads. Affinity is the invariant. |
@@ -333,12 +333,12 @@ Three plain-dict caches in `stario_cython/markup.pyx` are safe by
 construction rather than by a lock: `_VALID_KEYS` (attribute name →
 itself), `_classes_cache` (class token tuple → `Attrs`; re-exported as
 `markup.attributes._CLASSES_CACHE`), and `_PREFIXED_KEYS` (prefix →
-{key → `prefix-key`}, for `data()` and `aria()`). All three follow the
+{key → `prefix-key`}, for `prefixed()` and `aria()`). All three follow the
 same rules:
 
 - A cap refuses new entries; nothing clears the dict in place.
 - Inserts use `setdefault`, so the first value wins and is never replaced.
-- Reads use `stario_dict_get_ref` (`PyDict_GetItemRef` on 3.13+), which
+- Reads use `stario_dict_get_ref` (`PyDict_GetItemRef` on 3.14+), which
   returns a strong reference.
 
 Thus a reader never holds a borrowed pointer to an entry that another
@@ -390,7 +390,7 @@ copy that markup, the exchange module and the client include:
   the thread that made it exits and a collection merges its refcount.
 - A string is never made immortal directly. It is interned instead (a
   private copy of it), and interned strings are immortal on free-threaded
-  builds (3.13t to 3.15t).
+  builds (3.14t+).
 - Before 3.15, `Py_SET_REFCNT` past `UINT32_MAX` from the owning thread
   sets the immortal refcount. A 32-bit `Py_ssize_t` cannot hold that
   value, so on a 32-bit build nothing is made immortal.
@@ -445,8 +445,8 @@ Do not mutate.
 
 ### 4. Telemetry
 
-Json/SQLite sinks already use a bounded deque under one lock + a writer
-thread. `on_end` from N request threads is the design they have: the lock
+`JsonTracer` uses a bounded deque under one lock + a writer
+thread. `on_end` from N request threads is the design it has: the lock
 covers only the length check and the append.
 
 `RecordingSpan` is mutated on the request thread (`attr`, `event`,
@@ -489,7 +489,7 @@ event-loop thread.” Other threads raise. Need
 `check_same_thread=False` plus a mutex, or one connection per thread
 (WAL), or move SQL to the actor thread.
 
-`c.state` is per-request — OK.
+Typed per-request state (`StateKey` via `c.get` / `c.set`) is per-request — OK.
 
 ### 7. Tests / TestClient
 
@@ -625,8 +625,8 @@ thread-local will look “done” and corrupt.
 3. **Loop runtime split.** Per-loop connections, date tick, task set,
    shutdown Future. Shared frozen `App` after one bootstrap. Still
    `STARIO_THREADS=1` on the old code path.
-4. **N `SO_REUSEPORT` servers.** `STARIO_THREADS=N` on 3.14t only. Refuse
-   if GIL came back. Each thread `create_server`s; fall back to `N=1`
+4. **N `SO_REUSEPORT` servers.** `STARIO_THREADS=N` on 3.14t+ only. Refuse
+   if GIL came back. Each thread `create_server`s; raise `StarioError`
    when the kernel cannot share the port. Graceful drain: flag → each
    loop’s Future → `_drain_listener` per thread → join extras →
    bootstrap teardown.
@@ -658,4 +658,3 @@ connections, making `Writer` thread-safe, multiprocess + Relay.
 - Alive/shutdown: `src/stario/http/context.py`
 - Tiles state: `app/features/board/data.py` (`Game`) in [stariodev/tiles](https://github.com/stariodev/tiles)
 - Chat sqlite: `examples/chat-room/app/db.py`
-)

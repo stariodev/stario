@@ -25,7 +25,7 @@ import re
 import socket
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Protocol
@@ -61,9 +61,13 @@ class WireValue(str):
     __slots__ = ()
 
 
-def serialize_cookie_header(cookies: Mapping[str, str]) -> str:
+def serialize_cookie_header(
+    cookies: Mapping[str, str] | Sequence[tuple[str, str]],
+) -> str:
     """Serialize name→value pairs into a `Cookie` header value."""
-    return "; ".join(_pair(name, value) for name, value in cookies.items())
+    if isinstance(cookies, Mapping):
+        return "; ".join(_pair(name, value) for name, value in cookies.items())
+    return "; ".join(_pair(name, value) for name, value in cookies)
 
 
 def parse_set_cookie(line: str) -> tuple[str, str, dict[str, str]] | None:

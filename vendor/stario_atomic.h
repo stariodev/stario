@@ -13,7 +13,15 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 static __inline int stario_flag_get(int* flag) {
+#if defined(_M_IX86) || defined(_M_X64)
+    int value = (int)__iso_volatile_load32((const volatile __int32*)flag);
+    _ReadWriteBarrier();
+    return value;
+#elif defined(_M_ARM64)
+    return (int)__ldar32((unsigned __int32 volatile*)flag);
+#else
     return (int)_InterlockedOr((volatile long*)flag, 0);
+#endif
 }
 static __inline void stario_flag_set(int* flag, int value) {
     _InterlockedExchange((volatile long*)flag, (long)value);

@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from http.cookies import CookieError
 from typing import TYPE_CHECKING, Any, Literal
 
-from stario._cookie_wire import _has_control
+from stario._cookie_wire import RESERVED, _has_control
 from stario._cookie_wire import cookie_pair as _cookie_pair
 from stario._cookie_wire import morsels_from_lines as morsels_from_lines
 from stario.exceptions import StarioError
@@ -152,11 +152,13 @@ def set_cookie(
             context={"name": name},
             help_text="Pass secure=True explicitly; browsers reject SameSite=None without Secure.",
         )
-    if isinstance(max_age, bool):
+    if max_age is not None and (
+        isinstance(max_age, bool) or not isinstance(max_age, int)
+    ):
         raise StarioError(
             "Invalid cookie max_age",
             context={"max_age": max_age},
-            help_text="Cookie max_age must be an int or None, not a bool.",
+            help_text="Cookie max_age must be an int or None.",
         )
     _check_prefix(
         name,
@@ -176,7 +178,9 @@ def set_cookie(
             context={"domain": domain},
             help_text="Cookie Domain must not contain ';' or ','.",
         )
-    if isinstance(expires, bool):
+    if expires is not None and (
+        isinstance(expires, bool) or not isinstance(expires, (datetime, str, int))
+    ):
         raise StarioError(
             "Invalid cookie expires",
             context={"expires": expires},
@@ -214,7 +218,7 @@ def set_cookie(
             secure,
         )
         w.headers.add("set-cookie", line)
-    except (CookieError, ValueError) as exc:
+    except (CookieError, ValueError, OverflowError, OSError) as exc:
         raise StarioError(
             "Invalid cookie name, value, or attribute",
             context={"name": name},
@@ -340,11 +344,17 @@ class SignedCookie:
         httponly: bool = True,
         samesite: Literal["lax", "strict", "none"] | None = "lax",
     ) -> None:
-        if not _TOKEN.fullmatch(name):
+        if not isinstance(name, str) or not _TOKEN.fullmatch(name):
             raise StarioError(
                 "Invalid signed cookie name",
                 context={"name": name},
                 help_text="A cookie name is letters, digits, and !#$%&'*+-.^_`|~.",
+            )
+        if name.lower() in RESERVED:
+            raise StarioError(
+                "Reserved signed cookie name",
+                context={"name": name},
+                help_text="Cookie names cannot match Set-Cookie attributes like Path, Domain, or Expires.",
             )
         if not keys:
             raise StarioError(
@@ -359,17 +369,17 @@ class SignedCookie:
                 help_text="Generate one with: python -c 'import secrets; "
                 "print(secrets.token_urlsafe(32))'",
             )
-        if path and (";" in path or "," in path):
+        if path and (";" in path or "," in path or _has_control(path)):
             raise StarioError(
                 "Invalid cookie path",
                 context={"path": path},
-                help_text="Cookie Path must not contain ';' or ','.",
+                help_text="Cookie Path must not contain ';', ',', or control characters.",
             )
-        if domain and (";" in domain or "," in domain):
+        if domain and (";" in domain or "," in domain or _has_control(domain)):
             raise StarioError(
                 "Invalid cookie domain",
                 context={"domain": domain},
-                help_text="Cookie Domain must not contain ';' or ','.",
+                help_text="Cookie Domain must not contain ';', ',', or control characters.",
             )
         if samesite is not None and samesite.lower() not in _SAMESITE:
             raise StarioError(
@@ -384,9 +394,9 @@ class SignedCookie:
                 help_text="Pass secure=True explicitly; browsers reject SameSite=None without Secure.",
             )
         _check_prefix(name, secure=secure, path=path, domain=domain)
-        if isinstance(max_age, bool) or max_age <= 0:
+        if isinstance(max_age, bool) or not isinstance(max_age, int) or max_age <= 0:
             raise StarioError(
-                "SignedCookie max_age must be greater than 0",
+                "SignedCookie max_age must be an int greater than 0",
                 context={"max_age": max_age},
             )
         label = f"stario.cookie.{name}".encode()

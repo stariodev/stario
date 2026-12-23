@@ -193,12 +193,9 @@ cdef CNode _compile_node(object node):
             match = _ROUTER_MATCH_CLS(endpoint.route.pattern)
             hit = _pack(endpoint.handler, endpoint.route, match)
             out.endpoints[method] = hit
-            if out.one_method is None:
+            if len(endpoints) == 1:
                 out.one_method = method
                 out.one_hit = hit
-            else:
-                out.one_method = None
-                out.one_hit = None
         out.method_set = frozenset(endpoints)
         out.mna_hit = _pack(
             (out.method_na or _ROUTER_DEFAULT_MNA)(out.method_set),
@@ -559,13 +556,11 @@ cdef object _router_lookup_n(
 
 
 @cython.final
-@cython.no_gc
 cdef class CEdge:
     pass
 
 
 @cython.final
-@cython.no_gc
 cdef class CNode:
     def __cinit__(self):
         self.edge_index = NULL
@@ -577,7 +572,6 @@ cdef class CNode:
 
 
 @cython.final
-@cython.no_gc
 cdef class CRouter:
     def lookup(self, host, path, method):
         """``path`` is the request path as sent (percent-encoded, no query)."""

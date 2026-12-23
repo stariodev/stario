@@ -23,8 +23,10 @@ if TYPE_CHECKING:
         core,
         env,
         formatters,
+        json,
         noop,
         spans,
+        tty,
     )
     from .core import EventBody, Span, TelemetryStats, Tracer
     from .env import tracer_from_env
@@ -48,7 +50,7 @@ install(
         "RecordedLink": "stario.telemetry.spans",
         "RecordingSpan": "stario.telemetry.spans",
     },
-    ("core", "env", "formatters", "noop", "spans"),
+    ("core", "env", "formatters", "json", "noop", "spans", "tty"),
 )
 
 __all__ = [

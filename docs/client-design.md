@@ -1,6 +1,6 @@
 # An HTTP client in Stario
 
-Status: built and in 5.10.0 (December 2026). This note states the client's
+Status: built and in 5.10.0 (December 2026), updated for 6.0. This note states the client's
 public surface and the change to `TestClient`, and keeps the reasons. It
 describes the code as it is. Git history keeps the build stages, the old numbers
 and the first drafts. Section 11 lists what is decided. The user
@@ -253,30 +253,28 @@ client whose transport is the app.**
 | Cookie jar | none | On |
 | Protocol | HTTP/2 where possible | HTTP/1.1; `http2=True` runs the server's HTTP/2 path |
 
-`TestClient` keeps what a 5.9 test observes, through a private subclass of
-the client:
+`TestClient` adapts `Client` for in-process app tests through a private
+subclass:
 
 - every cookie goes with every request and is stored by name; `cookies` is a
-  plain dict that is read on every request;
+  plain dict that is read on every request, and a `Set-Cookie` with an empty
+  value, `Max-Age<=0`, or a past `Expires` removes one;
 - 301, 302 and 303 turn any method but HEAD into a GET, and a call may
   pass an absolute URL;
-- the query is written as 5.9 wrote it, and a `host` header is sent as given;
-- `raise_for_status()` and too many redirects keep the 5.9 messages;
-- `Set-Cookie` is read with `http.cookies`, as in 5.9;
-- the module paths under `stario.testing` that 5.9 had still import.
-  `wire`, `request`, `cookies`, `encode` and `types` warn (section 11).
+- a `host` header is sent as given, so host-routed endpoints can be tested;
+- `raise_for_status()` includes the response text in the error message;
+- `base_url` and `max_redirects` are read on every request.
 
-`timeout=None` means "the default" in `TestClient` (its `request_timeout`) but
-"no limit" in `Client`. `base_url` and `max_redirects` are read on every request,
-as in 5.9.
+In 6.0, the 5.x `TestClient` compatibility shims (`stario.testing.wire`,
+`request`, `cookies`, `encode`, `types`, and `_events59`) were removed:
+`timeout=None` disables the timeout on both `Client` and `TestClient`,
+decoded responses expose `response.decoded_from` with `Content-Encoding` and
+`Content-Length` stripped, leaving `stream()` waits up to
+`DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT` (5 s, cut to the request's deadline),
+and both `TestResponse.iter_events()` and `TestStreamResponse.iter_events()`
+follow WHATWG SSE rules directly (no `rules=` parameter).
 
 The stricter rules of section 3 are for `Client`.
-
-`TestResponse.iter_events()` reads WHATWG only (a whole body has no 5.9 reader).
-`TestStreamResponse.iter_events()` defaults to the 5.9 rules and warns where
-6.0 differs. `rules="whatwg"` reads by section 3's rules now. The WHATWG reader
-runs beside the 5.9 one as the source of truth, and the two outputs are
-compared event by event (section 11).
 
 A fake outside service is a Stario app: `Client(base_url=...,
 transport=AppTransport(fake_vendor))`. It replaces `httpx.MockTransport`
@@ -295,10 +293,11 @@ with handlers, which Stario users already know how to write.
 - **One loop per thread.** A `Client` is built once in bootstrap and shared
   by every worker loop (section 7).
 - **Cython.** The extension `stario_cython.client` holds a client protocol
-  on the `HttpConnection` base, llhttp in response mode, an nghttp2 client
-  session, and the `iter_events` reader. It loads `exchange` and `protocol`
-  but not the server's Python modules. A server that never calls out does
-  not load it.
+  on the `Ticked` base, llhttp in response mode, an nghttp2 client
+  session, and the `iter_events` reader. `Connections` and `Ticked` live in
+  `stario_cython.exchange`, so `Client` loads `exchange` and `codecs` but
+  never loads `stario_cython.protocol` or the server's Python modules. A
+  server that never calls out does not load `client`.
 - **Shared, not copied,** and **Datastar stays out:** `iter_events` reads
   server-sent events as HTTP defines them.
 
@@ -379,9 +378,10 @@ The mechanism (`vendor/stario_immortal.h`; the helpers live in
   reference. A shared client's transport and cookie jar are shared too. Every
   setting is stored as an immortal copy (`freeze`).
 - **Policy is fixed once open.** Setting or deleting an attribute raises. A
-  shared client freezes its middleware tuple and the closure cells of the
-  composed chain, only for the layer below and small values of exact builtin
-  types. State that a middleware rebinds stays free to go.
+  shared client freezes its middleware tuple and applies safe `freeze()` to
+  the composed chain, only for the layer below and small values of exact
+  builtin types. Shared closures and state that a middleware rebinds stay
+  untouched and free to go.
 - **A response on another loop.** Every read path, every close and the exit
   of a `stream()` block run the body's `check_loop()` first, so
   a private `ClientError` subclass (a programming bug, so not one of the five public errors) raises before anything changes. A body without it is
@@ -486,14 +486,16 @@ they are wide and catch only a whole server or client being loaded.
    `importlib.metadata` or `sysconfig`. It adds 0.75 MB over `asyncio`. What
    a server imports loads no client module: 4.8 MB RSS and 3.1 MB traced over
    `asyncio` (3.14t: 6.2 and 4.7).
-2. **The client alone loads no server module,** nor `pathlib`, `hashlib`,
-   `importlib.metadata` or `sysconfig`. It costs 4.2 MB RSS and 2.6 MB traced
-   over `asyncio` (3.14t: 5.0 and 3.2). The budget is 5 MB RSS and 2.9 MB
-   traced (3.14t: 5.8 and 3.45). The standard modules cost 1.8 MB, the four
-   extensions (`client`, `exchange`, `protocol`, `codecs`) 1.9 MB, the client's
-   Python code about 0.5 MB. The proposed 3 MB cannot be met without harm.
-   A first request imports nothing: the client loads the executor module and
-   the `idna` codec that asyncio's first host lookup would import.
+2. **The client alone loads no server module** (including
+   `stario_cython.protocol`), nor `pathlib`, `hashlib`,
+   `importlib.metadata` or `sysconfig`. In 6.0 `Connections` and `Ticked`
+   live in `stario_cython.exchange`, so `Client` loads only three extensions
+   (`client`, `exchange`, `codecs`). In the 5.10 baseline (before `protocol`
+   was split out) it cost 4.2 MB RSS and 2.6 MB traced over `asyncio`
+   (3.14t: 5.0 and 3.2), with budgets of 5 MB RSS and 2.9 MB traced
+   (3.14t: 5.8 and 3.45). A first request imports nothing: the client loads
+   the executor module and the `idna` codec that asyncio's first host lookup
+   would import.
 3. **A connection and a stream have a measured cost** (RSS, 16 KiB pages;
    `tests/client/test_memory.py`):
    - an idle HTTP/1.1 connection: 2 to 8 KB in cleartext, about 324 KB over

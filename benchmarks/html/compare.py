@@ -34,7 +34,8 @@ from mako.template import Template as MakoTemplate
 from markupsafe import escape as ms_escape
 from tdom import html
 
-from stario.markup import baked, classes, data, render
+from stario.markup import baked, classes, render
+from stario.markup.attributes import prefixed
 
 try:
     from stario.markup.render import render_bytes
@@ -90,7 +91,7 @@ def _naive_tree():
                     *[
                         h.Li(
                             classes("card", "active" if r["active"] else None),
-                            data({"id": r["id"]}),
+                            prefixed("data", {"id": r["id"]}),
                             h.Span({"class": "name"}, r["name"]),
                             h.Span({"class": "price"}, r["price"]),
                         )

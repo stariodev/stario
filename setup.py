@@ -263,26 +263,28 @@ class native_build_ext(build_ext):
             ext.extra_link_args.append("-fprofile-generate")
         self.build_lib, self.inplace, self.force = train_lib, 0, 1
         try:
+            try:
+                super().build_extensions()
+                trained = self._train(train_lib)
+            finally:
+                self.build_lib, self.inplace = build_lib, inplace
+                for ext in self.extensions:
+                    del ext.extra_compile_args[-len(generate) :]
+                    del ext.extra_link_args[-1]
+            if trained:
+                print("stario: PGO training run finished; building with its profile")
+                for ext in self.extensions:
+                    ext.extra_compile_args.extend(use)
+            elif required:
+                raise RuntimeError("STARIO_PGO=require: the training run failed")
+            else:
+                print(
+                    "stario: PGO training failed; building without a profile",
+                    file=sys.stderr,
+                )
             super().build_extensions()
-            trained = self._train(train_lib)
         finally:
-            self.build_lib, self.inplace = build_lib, inplace
-            for ext in self.extensions:
-                del ext.extra_compile_args[-len(generate) :]
-                del ext.extra_link_args[-1]
-        if trained:
-            print("stario: PGO training run finished; building with its profile")
-            for ext in self.extensions:
-                ext.extra_compile_args.extend(use)
-        elif required:
-            raise RuntimeError("STARIO_PGO=require: the training run failed")
-        else:
-            print(
-                "stario: PGO training failed; building without a profile",
-                file=sys.stderr,
-            )
-        super().build_extensions()
-        self.force = force
+            self.force = force
 
     def _train(self, train_lib: str) -> bool:
         script = os.path.join("scripts", "pgo_train.py")

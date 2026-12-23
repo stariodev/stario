@@ -153,7 +153,7 @@ class TestTracer:
                 seen: set[UUID] = set()
                 under = False
                 while cur is not None:
-                    if cur.id == root_id:
+                    if cur.id == root_id or cur.parent_id == root_id:
                         under = True
                         break
                     if cur.id in seen:

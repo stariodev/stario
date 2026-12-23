@@ -5,14 +5,15 @@ from __future__ import annotations
 import json as json_module
 import math
 import os
+import re
 import sys
 import threading
 import time
 from json.encoder import encode_basestring
 from typing import Any, TextIO, cast
 
-import stario.json as _stario_json
 from stario._env import env_float, env_int, env_optional_str
+from stario.json import _is_stdlib_codec
 
 from .core import Attributes, Span, TelemetryStats, Tracer
 from .formatters import dumps_json
@@ -83,9 +84,25 @@ def _serialize_span(span: RecordingSpan) -> dict[str, Any]:
     return result
 
 
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
+
+
+def _escape_non_ascii_json(match: re.Match[str]) -> str:
+    code = ord(match.group(0))
+    if code <= 0xFFFF:
+        return f"\\u{code:04x}"
+    code -= 0x10000
+    return f"\\u{0xD800 | (code >> 10):04x}\\u{0xDC00 | (code & 0x3FF):04x}"
+
+
+def _to_ascii_json(line: str) -> str:
+    """Escape non-ASCII characters and lone surrogates as valid JSON \\uXXXX escapes."""
+    return _NON_ASCII_RE.sub(_escape_non_ascii_json, line)
+
+
 def _stdlib_codec() -> bool:
     """True while `stario.json` encodes with its standard-library default."""
-    return _stario_json.is_stdlib_codec()
+    return _is_stdlib_codec()
 
 
 def _fast_line(
@@ -472,15 +489,13 @@ class JsonTracer:
         try:
             self._output.write(payload)
         except UnicodeEncodeError:
-            # One lone surrogate in a span must not drop the whole batch.
+            # Non-UTF-8 stream (ASCII/cp1252) or a lone surrogate in one span
+            # must not drop the batch: retry per line as pure-ASCII JSON.
             for line in lines:
                 try:
                     self._output.write(line + "\n")
                 except UnicodeEncodeError:
-                    safe = line.encode("utf-8", errors="backslashreplace").decode(
-                        "utf-8"
-                    )
-                    self._output.write(safe + "\n")
+                    self._output.write(_to_ascii_json(line) + "\n")
         if self._flush_each:
             self._output.flush()
 

@@ -357,7 +357,7 @@ class Server:
     `await Server(bootstrap, tracer, config=cfg).serve()` inside `asyncio.run`.
 
     `STARIO_THREADS>1` is N `SO_REUSEPORT` listeners (thread 0 included).
-    Without kernel support the server stays single-threaded.
+    Without kernel support `serve()` raises `StarioError`.
     """
 
     def __init__(
@@ -672,9 +672,11 @@ class Server:
         if leader:
             self._remove_stale_unix_socket(path)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bound = False
         try:
             sock.setsockopt(socket.SOL_SOCKET, flag, 1)
             sock.bind(path)
+            bound = True
             if leader:
                 os.chmod(path, self.config.unix_socket_mode)
             sock.listen(self.config.backlog)
@@ -682,7 +684,7 @@ class Server:
             return sock
         except Exception:
             sock.close()
-            if leader:
+            if leader and bound:
                 with suppress(FileNotFoundError, OSError):
                     os.unlink(path)
             raise
@@ -862,8 +864,13 @@ class Server:
             bound = os.stat(unix_socket)
             unix_file_id = (bound.st_dev, bound.st_ino)
         connections = self._new_connections()
+        # Cover worker graceful drain, force-close cap, cancel_pending's 5 s wait,
+        # and slack so bootstrap teardown does not start while workers still drain.
         join_timeout = (
-            max(self.config.graceful_shutdown_timeout, 0.0) + _FORCE_CLOSE_CAP + 1.0
+            max(self.config.graceful_shutdown_timeout, 0.0)
+            + _FORCE_CLOSE_CAP
+            + 5.0
+            + 1.0
         )
         cancelled: list[str] = []
         started_workers: list[_LoopWorker] = []
@@ -909,6 +916,7 @@ class Server:
             finally:
                 app.signal_shutdown()
                 if not drained:
+                    run.begin_shutdown("runtime_failure")
                     cancelled = await self._drain_listener(
                         listener, app, connections, run.span
                     )
@@ -932,13 +940,11 @@ class Server:
                         len(cancelled)
                         + sum(len(worker.cancelled) for worker in started_workers),
                     )
-                errors = [
-                    worker.error
-                    for worker in started_workers
-                    if worker.error is not None
-                ]
-                if errors:
-                    raise errors[0]
+            errors = [
+                worker.error for worker in started_workers if worker.error is not None
+            ]
+            if errors:
+                raise errors[0]
         except BaseException:
             if not joined:
                 app.signal_shutdown()
@@ -966,10 +972,6 @@ class Server:
             "server.threads": self._thread_count,
             "server.tls": self.config.ssl is not None,
         }
-        # More than one thread always means SO_REUSEPORT balancing, so the
-        # thread count says it all; the request only matters when it was cut.
-        if self.config.threads != self._thread_count:
-            attrs["server.threads_requested"] = self.config.threads
         if self.config.compression.zstd_window_log is not None:
             attrs["server.compression.zstd_window_log"] = (
                 self.config.compression.zstd_window_log

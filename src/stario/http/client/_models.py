@@ -371,14 +371,11 @@ def _deflate_wbits(head: bytes) -> int:
 
 def encoding_of(headers: Headers) -> str | None:
     """The known `Content-Encoding` (gzip, deflate, br, zstd); None for identity or unknown ones."""
-    encoding = (headers.get("content-encoding") or "").strip().lower()
+    values = headers.getlist("content-encoding")
+    if len(values) != 1:
+        return None
+    encoding = values[0].strip().lower()
     return encoding if encoding in ("gzip", "deflate", "br", "zstd") else None
-
-
-def decoder_for(headers: Headers) -> _Decoder | None:
-    """A decoder for a known `Content-Encoding`; None for identity or unknown ones."""
-    encoding = encoding_of(headers)
-    return _Decoder(encoding) if encoding is not None else None
 
 
 class Response:
@@ -540,55 +537,61 @@ class Response:
     async def _next_piece(self) -> bytes | None:
         """The next decoded piece of the body, or None at its end."""
         self._check_loop()  # before the decoder or `_reading` is touched
-        while True:
-            decoder = self._decoder
-            if decoder is not None and decoder.has_work:
-                # Decoding without waiting for input: let the loop run, and
-                # hold the deadline, at least once per YIELD_EVERY bytes.
-                self._unyielded += DECODE_PIECE
-                if self._unyielded >= YIELD_EVERY:
-                    self._unyielded = 0
-                    await sleep(0)
-                    if self._deadline is not None and (
-                        get_running_loop().time() >= self._deadline
-                    ):
-                        raise TimeoutError
-                if piece := decoder.step():
-                    return piece
-                continue
-            self._unyielded = 0
-            if self._ended:
-                return None
-            if self._closed or self._body is None:
-                raise ClientError("The response was closed before its body was read.")
-            if self._reading:
-                raise ClientError(
-                    "Another reader is already waiting on this response body.",
-                    help_text="Read a response from one task at a time.",
-                )
-            self._reading = True
-            try:
+        if self._reading:
+            raise ClientError(
+                "Another reader is already waiting on this response body.",
+                help_text="Read a response from one task at a time.",
+            )
+        self._reading = True
+        try:
+            while True:
+                decoder = self._decoder
+                if decoder is not None and decoder.has_work:
+                    # Decoding without waiting for input: let the loop run, and
+                    # hold the deadline, at least once per YIELD_EVERY bytes.
+                    self._unyielded += DECODE_PIECE
+                    if self._unyielded >= YIELD_EVERY:
+                        self._unyielded = 0
+                        await sleep(0)
+                        if self._deadline is not None and (
+                            get_running_loop().time() >= self._deadline
+                        ):
+                            raise TimeoutError
+                        if self._closed:
+                            raise ClientError(
+                                "The response was closed before its body was read."
+                            )
+                    if piece := decoder.step():
+                        return piece
+                    continue
+                self._unyielded = 0
+                if self._ended:
+                    return None
+                if self._closed or self._body is None:
+                    raise ClientError(
+                        "The response was closed before its body was read."
+                    )
                 raw = await self._body.next_chunk(self._deadline, self._idle)
-            finally:
-                self._reading = False
-            if raw is None:
-                self._ended = True
-                if decoder is not None:
-                    self._decoder = None
-                    decoder.end()
-                continue
-            if not raw:
-                continue
-            if not self._decided:
-                # Decided at the first body byte: an empty body is never decoded.
-                encoding = self.decoded_from
-                self._decoder = decoder = (
-                    _Decoder(encoding) if encoding is not None else None
-                )
-                self._decided = True
-            if decoder is None:
-                return raw
-            decoder.push(raw)
+                if raw is None:
+                    self._ended = True
+                    if decoder is not None:
+                        self._decoder = None
+                        decoder.end()
+                    continue
+                if not raw:
+                    continue
+                if not self._decided:
+                    # Decided at the first body byte: an empty body is never decoded.
+                    encoding = self.decoded_from
+                    self._decoder = decoder = (
+                        _Decoder(encoding) if encoding is not None else None
+                    )
+                    self._decided = True
+                if decoder is None:
+                    return raw
+                decoder.push(raw)
+        finally:
+            self._reading = False
 
     async def iter_lines(
         self, *, max_line_length: int = MAX_LINE_LENGTH

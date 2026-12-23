@@ -10,14 +10,13 @@ from stario.markup import (
     baked,
     classes,
     styles,
-    data,
     aria,
 )
 ```
 
 **Catalogs:** `html`, `svg` — PascalCase tag factories (`h.Div`, `svg.Circle`, …).
 
-**Helpers:** `render`, `baked`, `classes`, `styles`, `data`, `aria`.
+**Helpers:** `render`, `baked`, `classes`, `styles`, `aria`.
 
 **Constructors:** `Comment` — safe HTML comments.
 
@@ -28,11 +27,11 @@ catalogs omit a name), `VoidTag` (custom void elements: attributes only).
 
 **Advanced types** (annotations): `from stario.markup.types import TagAttributes, AttributeValue`.
 
-Custom `prefix-*` attributes beyond `data` / `aria`: import the internal
-helper from `from stario.markup.attributes import prefixed`.
+Custom `prefix-*` attributes beyond `aria`: import the internal helper with
+`from stario.markup.attributes import prefixed`.
 
-For Datastar attributes use `from stario.datastar import data`; `stario.markup.data`
-is only for static `data-*` HTML attributes.
+For Datastar attributes use `from stario.datastar import data`; for static
+`data-*` HTML attributes pass `{"data-...": ...}` or use `prefixed("data", ...)`.
 
 Lighter import paths when you do not need the full package:
 

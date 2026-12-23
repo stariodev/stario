@@ -34,6 +34,20 @@ _log = logging.getLogger("stario.http")
 
 _INTERNAL_ERROR = b"Internal Server Error"
 _PLAIN = b"text/plain; charset=utf-8"
+_ERROR_ENTITY_HEADERS = (
+    "date",
+    "transfer-encoding",
+    "content-type",
+    "content-length",
+    "content-encoding",
+)
+
+
+def _clear_error_headers(w: Writer) -> None:
+    """Drop entity headers a handler staged before failing; respond() supplies its own."""
+    headers = w.headers
+    for name in _ERROR_ENTITY_HEADERS:
+        headers.remove(name)
 
 
 def _server_closed(w: Writer) -> bool:
@@ -62,9 +76,12 @@ def _finish_incomplete(w: Writer) -> None:
     if w.started:
         w.abort()
         return
-    w.headers.remove("transfer-encoding")
-    w.headers.set("connection", "close")
-    w.respond(_INTERNAL_ERROR, _PLAIN, 500)
+    try:
+        _clear_error_headers(w)
+        w.headers.set("connection", "close")
+        w.respond(_INTERNAL_ERROR, _PLAIN, 500)
+    except Exception:
+        w.abort()
 
 
 def _answer_framework_exception(w: Writer, exc: BaseException) -> BaseException | None:
@@ -75,6 +92,7 @@ def _answer_framework_exception(w: Writer, exc: BaseException) -> BaseException 
     """
     try:
         if isinstance(exc, RequestBodyError):
+            _clear_error_headers(w)
             if exc.status_code == 408:
                 # The upload stalled; the connection is not worth keeping
                 # (RFC 9110 15.5.9: a 408 carries the close option).
@@ -142,6 +160,7 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
                     w.end()
                 except Exception as end_exc:
                     if record:
+                        span.fail(str(end_exc) or type(end_exc).__name__)
                         span.exception(end_exc)
                     else:
                         _log.exception("Failed to finish streamed response")

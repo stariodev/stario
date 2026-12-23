@@ -1,7 +1,7 @@
 """Low-level helpers for JS literals, object expressions, and modifier strings.
 
-Used by attribute and action builders. `literal()`, `string_literal()`,
-`SignalValue`, `Debounce` and `Throttle` are re-exported from
+Used by attribute and action builders. `literal()`, `SignalValue`,
+`Debounce`, `Throttle`, and `Duration` are re-exported from
 `stario.datastar`; import them from there.
 """
 
@@ -68,13 +68,14 @@ _DURATION_CACHE_MAX = 256
 
 def _plain_json(value: Any) -> Any:
     """`value` with every non-dict Mapping as a dict and every other Sequence
-    (not str or bytes) as a list, recursively, for the JSON encoder."""
+    (not str, bytes, bytearray, or memoryview) as a list, recursively, for the
+    JSON encoder."""
     t = type(value)
     if t is str or t is int or t is float or t is bool or value is None:
         return value
     if isinstance(value, Mapping):
         return {k: _plain_json(v) for k, v in cast(Mapping[Any, Any], value).items()}
-    if isinstance(value, (str, bytes, bytearray)):
+    if isinstance(value, (str, bytes, bytearray, memoryview)):
         return value
     if isinstance(value, Sequence):
         return [_plain_json(v) for v in cast(Sequence[Any], value)]
@@ -110,7 +111,7 @@ def _duration_error(name: str, value: object) -> StarioError:
             millis = number * 1000
             hint = (
                 f"For {number:g} seconds write {name}='{millis:g}ms'."
-                if millis == int(millis)
+                if math.isfinite(millis) and millis == int(millis)
                 else "Durations are whole milliseconds or seconds."
             )
         else:
@@ -333,8 +334,7 @@ def string_literal(value: str) -> str:
     element and an HTML attribute — user text cannot close either early.
 
     ```python
-    from stario.datastar import string_literal
-    from stario.datastar.format import js_object
+    from stario.datastar.format import js_object, string_literal
 
     js_object(filterSignals={"include": string_literal(r"foo.*")})
     # → "{'filterSignals':{'include':'foo.*'}}"  (JS object literal string for options)
@@ -526,7 +526,9 @@ def literal(value: SignalValue) -> str:
                     )
             parts.append(string_literal(key) + ":" + literal(item))
         return "{" + ",".join(parts) + "}"
-    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+    if isinstance(value, Sequence) and not isinstance(
+        value, (bytes, bytearray, memoryview)
+    ):
         return "[" + ",".join(literal(item) for item in value) + "]"
     raise StarioError(
         f"literal() cannot write a {type(value).__name__}",
@@ -610,6 +612,8 @@ def _check_signal_keys(mapping: Mapping[str, Any]) -> bool:
         # non-empty); a plain name just has to be a non-empty str.
         if type(key) is not str or not key:
             check_signal_name(key)
+            if "." in key:
+                dotted = True
         elif "." in key:
             check_signal_name(key)
             dotted = True

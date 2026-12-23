@@ -382,15 +382,30 @@ class Transport(metaclass=Shared):
                     UserWarning,
                     stacklevel=2,
                 )
-        if max_connections_per_host is not None and max_connections_per_host < 1:
-            raise ValueError("max_connections_per_host must be at least 1, or None.")
-        if (
-            max_idle_connections_per_host is not None
-            and max_idle_connections_per_host < 0
-        ):
-            raise ValueError(
-                "max_idle_connections_per_host must be 0 or more, or None."
-            )
+        if max_connections_per_host is not None:
+            if isinstance(max_connections_per_host, bool) or not isinstance(
+                max_connections_per_host, int
+            ):
+                raise TypeError(
+                    "max_connections_per_host must be an int at least 1, or None."
+                )
+            if max_connections_per_host < 1:
+                raise ValueError(
+                    "max_connections_per_host must be at least 1, or None."
+                )
+        if max_idle_connections_per_host is not None:
+            if isinstance(max_idle_connections_per_host, bool) or not isinstance(
+                max_idle_connections_per_host, int
+            ):
+                raise TypeError(
+                    "max_idle_connections_per_host must be an int 0 or more, or None."
+                )
+            if max_idle_connections_per_host < 0:
+                raise ValueError(
+                    "max_idle_connections_per_host must be 0 or more, or None."
+                )
+        if isinstance(max_header_bytes, bool) or not isinstance(max_header_bytes, int):
+            raise TypeError("max_header_bytes must be an int at least 1024.")
         if max_header_bytes < 1024:
             raise ValueError("max_header_bytes must be at least 1024.")
         for name, value in (
@@ -399,7 +414,13 @@ class Transport(metaclass=Shared):
             ("ping_after", ping_after),
             ("ping_timeout", ping_timeout),
         ):
-            if value is not None and not (math.isfinite(value) and value > 0):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError(
+                    f"{name} must be a finite number greater than 0, or None."
+                )
+            if not (math.isfinite(value) and value > 0):
                 raise ValueError(
                     f"{name} must be a finite number greater than 0, or None."
                 )
@@ -537,6 +558,8 @@ class Transport(metaclass=Shared):
                 "IDNA-encodes the host."
             )
         destination = self._destination(state, key)
+        if request.deadline is not None and state.loop.time() >= request.deadline:
+            raise TimeoutError
         request.headers.setdefault("accept-encoding", ACCEPT_ENCODING)
         span = request.span
         deadline = Deadline(

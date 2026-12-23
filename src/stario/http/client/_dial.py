@@ -429,7 +429,9 @@ async def dial[P: asyncio.BaseProtocol](
                 f"{host}:{port} closed the connection before the request",
                 help_text="Check that the server speaks HTTP on this port.",
             )
-        if socket_protocol.buffer:
+        if socket_protocol.buffer and (
+            destination.scheme == "https" or destination.mode != PRIOR
+        ):
             raise ConnectError(
                 f"{host}:{port} sent bytes before the request",
                 help_text="Check that the server speaks HTTP on this port.",

@@ -1,8 +1,9 @@
 """Request-scoped handler bundle: Protocol plus route match and ``alive()``.
 
 Production ``c`` is the Cython ``RequestHandle`` (one per handler call, in front
-of the pooled ``RequestExchange``). TestClient supplies its own
-context. ``Match`` and ``_Alive`` stay as small Python helpers.
+of the pooled ``RequestExchange``). ``TestClient`` runs the production protocol
+and ``RequestHandle`` too. ``StateKey``, ``Match``, and ``_Alive`` stay as small
+Python helpers.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, M
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, overload
 
+from stario.exceptions import StarioError
 from stario.telemetry.core import Span
 from stario_cython.exchange import freeze
 
@@ -33,10 +35,21 @@ class StateKey[T]:
 
     __slots__ = ("name",)
 
+    name: str
+
     def __init__(self, name: str) -> None:
         if not isinstance(name, str) or not name:
-            raise ValueError("StateKey name must be a non-empty string")
-        self.name = name
+            raise StarioError(
+                "StateKey name must be a non-empty string",
+                context={"name": name},
+            )
+        object.__setattr__(self, "name", name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("StateKey is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("StateKey is immutable")
 
     def __repr__(self) -> str:
         return f"StateKey({self.name!r})"
@@ -268,16 +281,22 @@ class _Alive[T]:
             for fut in self._futures:
                 fut.remove_done_callback(self._fire)
 
-        if (
-            exc_type is None
-            or not issubclass(exc_type, asyncio.CancelledError)
-            or not self.expired
-        ):
+        if not self.expired:
             return False
-        # Swallow only our own cancel: after uncancel(), anything left in the
-        # count is a request somebody else made — it must propagate.
         task = self._task
-        return task is not None and task.uncancel() <= self._cancelling
+        if task is None:
+            return False
+        # Always match our cancel() with uncancel(), even if the block caught
+        # CancelledError or raised another exception in finally:, so the task's
+        # cancelling() count never leaks.
+        cancelling = task.uncancel()
+        # Swallow only our own cancel: anything left in the count is a request
+        # somebody else made — it must propagate.
+        return (
+            exc_type is not None
+            and issubclass(exc_type, asyncio.CancelledError)
+            and cancelling <= self._cancelling
+        )
 
 
 type Handler = Callable[[Context, "Writer"], Awaitable[None]]

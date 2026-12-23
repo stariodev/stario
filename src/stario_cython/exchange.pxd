@@ -427,6 +427,7 @@ cdef class RequestExchange:
     cdef bint _h2_got_method
     cdef bint _h2_got_path
     cdef bint _h2_got_authority
+    cdef bint _h2_got_host
     cdef bint _h2_dispatched
     cdef bint _h2_headers_done
     cdef bint _h2_headers_sent
@@ -483,7 +484,7 @@ cdef class RequestExchange:
         object compression,
         int max_body_size,
         double body_timeout,
-    ) noexcept
+    )
     cdef void bind_http2(self, int32_t stream_id) noexcept
     cdef object _h2_date_value(self)
     cdef void _h2_respond(self, object body, object content_type, int status, Py_ssize_t nbytes)

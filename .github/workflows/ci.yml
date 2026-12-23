@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, cython-core]
+    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:

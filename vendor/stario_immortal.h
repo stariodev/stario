@@ -98,14 +98,15 @@ static inline int stario_immortalize_owned(PyObject* op) {
         return 0;
     }
     /* The shared field counts references taken by other threads (above
-       its two flag bits). Zero, or only the base that deferred reference
-       counting puts there when the object is made (functions), means none;
-       of the flags only "may have weak references" (a dict holds it) is
-       allowed. */
+       its two flag bits). Only immortalize truly unshared objects owned by
+       this thread: all shared flag bits (including _Py_REF_MAYBE_WEAKREF)
+       must be zero, and the shared count must be zero or only the base
+       that deferred reference counting puts there when the object is made
+       (functions). */
     Py_ssize_t shared = _Py_atomic_load_ssize_relaxed(&op->ob_ref_shared);
     Py_ssize_t count = shared >> _Py_REF_SHARED_SHIFT;
     if (!_Py_IsOwnedByCurrentThread(op)
-            || (shared & _Py_REF_SHARED_FLAG_MASK & ~_Py_REF_MAYBE_WEAKREF) != 0
+            || (shared & _Py_REF_SHARED_FLAG_MASK) != 0
             || (count != 0 && count != PY_SSIZE_T_MAX / 8)) {
         return 0;
     }

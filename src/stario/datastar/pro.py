@@ -12,11 +12,13 @@ h.Div(pro.persist(include=["draft"]), pro.animate("$x"))
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from collections.abc import Mapping
+from typing import Any, Literal, cast
 
-from stario.datastar.actions import IntlType, _js_number, _quote_strings
+from stario.datastar.actions import _js_number
 from stario.datastar.attributes import (
     DatastarAttributes,
+    _code,
     _timing,
     _validate_modifier,
 )
@@ -24,18 +26,28 @@ from stario.datastar.format import (
     Debounce,
     Duration,
     FilterValue,
+    SignalValue,
     Throttle,
-    js_object,
+    literal,
     signal_attr_key,
     string_literal,
     throttle_to_string,
 )
+from stario.exceptions import StarioError
 from stario.markup.escape import escape_attribute_value as escape_attr
 from stario.markup.types import Attrs
+
+IntlType = Literal[
+    "datetime", "number", "pluralRules", "relativeTime", "list", "displayNames"
+]
+_SCROLL_BEHAVIORS = frozenset(("smooth", "instant", "auto"))
+_SCROLL_ALIGNS = frozenset(("start", "center", "end", "nearest"))
 
 
 class DatastarProAttributes(DatastarAttributes):
     """Datastar attribute builder with Datastar Pro attributes."""
+
+    __slots__ = ()
 
     def animate(self, expression: str) -> Attrs:
         """Animate element attributes over time. **Datastar Pro.**"""
@@ -54,11 +66,11 @@ class DatastarProAttributes(DatastarAttributes):
 
     def on_raf(
         self,
-        expression: str,
-        *,
+        *statements: str,
         throttle: Duration | Throttle | None = None,
     ) -> Attrs:
-        """Run an expression on every animation frame. **Datastar Pro.**"""
+        """Run statements on every animation frame. **Datastar Pro.**"""
+        expression = _code("on_raf", statements)
         if throttle is not None:
             return Attrs(
                 f' {self.prefix}on-raf__{throttle_to_string(throttle)}="'
@@ -68,12 +80,12 @@ class DatastarProAttributes(DatastarAttributes):
 
     def on_resize(
         self,
-        expression: str,
-        *,
+        *statements: str,
         debounce: Duration | Debounce | None = None,
         throttle: Duration | Throttle | None = None,
     ) -> Attrs:
         """React to element resize. **Datastar Pro.**"""
+        expression = _code("on_resize", statements)
         key = self._mod_key("on-resize", _timing(None, debounce, throttle))
         return Attrs(f' {key}="{escape_attr(expression)}"')
 
@@ -87,7 +99,9 @@ class DatastarProAttributes(DatastarAttributes):
     ) -> Attrs:
         """Persist signals. **Datastar Pro.**"""
         if storage_key is not None:
-            _validate_modifier("persist", "storage_key", storage_key)
+            _validate_modifier(
+                "persist", "storage_key", storage_key, reject_uppercase=True
+            )
         key = (
             self.prefix + "persist"
             if storage_key is None
@@ -130,17 +144,29 @@ class DatastarProAttributes(DatastarAttributes):
         """Scroll this element into view. **Datastar Pro.**"""
         modifiers: list[str] = []
         if behavior is not None:
-            modifiers.append(
-                _validate_modifier("scroll_into_view", "behavior", behavior)
-            )
+            if type(behavior) is not str or behavior not in _SCROLL_BEHAVIORS:
+                raise StarioError(
+                    f"Invalid scroll_into_view behavior: {behavior!r}",
+                    context={"behavior": repr(behavior)[:100]},
+                    help_text="Use 'smooth', 'instant', or 'auto'.",
+                )
+            modifiers.append(behavior)
         if horizontal is not None:
-            modifiers.append(
-                "h" + _validate_modifier("scroll_into_view", "horizontal", horizontal)
-            )
+            if type(horizontal) is not str or horizontal not in _SCROLL_ALIGNS:
+                raise StarioError(
+                    f"Invalid scroll_into_view horizontal alignment: {horizontal!r}",
+                    context={"horizontal": repr(horizontal)[:100]},
+                    help_text="Use 'start', 'center', 'end', or 'nearest'.",
+                )
+            modifiers.append("h" + horizontal)
         if vertical is not None:
-            modifiers.append(
-                "v" + _validate_modifier("scroll_into_view", "vertical", vertical)
-            )
+            if type(vertical) is not str or vertical not in _SCROLL_ALIGNS:
+                raise StarioError(
+                    f"Invalid scroll_into_view vertical alignment: {vertical!r}",
+                    context={"vertical": repr(vertical)[:100]},
+                    help_text="Use 'start', 'center', 'end', or 'nearest'.",
+                )
+            modifiers.append("v" + vertical)
         if focus:
             modifiers.append("focus")
         return Attrs(f" {self._mod_key('scroll-into-view', modifiers)}")
@@ -160,14 +186,19 @@ def clipboard(text: str, is_base64: bool = False) -> str:
 def intl(
     type: IntlType | str,
     value: str,
-    options: dict[str, Any] | None = None,
+    options: Mapping[str, Any] | None = None,
     locale: str | list[str] | None = None,
 ) -> str:
     """Build `@intl(...)`. **Datastar Pro.**"""
     intl_type = type
     action = f"@intl({string_literal(str(intl_type))}, {value}"
     if options is not None:
-        action += f", {js_object(_quote_strings(options))}"
+        if not isinstance(options, Mapping):
+            raise StarioError(
+                f"intl() options must be a mapping, not {options.__class__.__name__}",
+                context={"options": repr(options)[:100]},
+            )
+        action += f", {literal(cast(SignalValue, options))}"
     elif locale is not None:
         action += ", undefined"
     if locale is not None:
@@ -219,6 +250,7 @@ view_transition = data.view_transition
 
 __all__ = [
     "DatastarProAttributes",
+    "IntlType",
     "animate",
     "clipboard",
     "custom_validity",

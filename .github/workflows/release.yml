@@ -144,10 +144,12 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           ls dist
           test -f "dist/stario-${version}.tar.gz"
-          ls dist/stario-${version}-cp314-cp314-manylinux*_x86_64.whl
-          ls dist/stario-${version}-cp314-cp314-manylinux*_aarch64.whl
-          ls dist/stario-${version}-cp314-cp314-macosx_*_arm64.whl
-          ls dist/stario-${version}-cp314-cp314-win_amd64.whl
+          for tag in cp314-cp314 cp314-cp314t cp315-cp315 cp315-cp315t; do
+            ls dist/stario-${version}-${tag}-manylinux*_x86_64.whl
+            ls dist/stario-${version}-${tag}-manylinux*_aarch64.whl
+            ls dist/stario-${version}-${tag}-macosx_*_arm64.whl
+            ls dist/stario-${version}-${tag}-win_amd64.whl
+          done
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   github:

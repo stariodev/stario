@@ -412,7 +412,7 @@ cdef inline object _content_type_bytes(object value):
     return value
 
 
-def encode_header_value(str value):
+def encode_header_value(str value not None):
     """Validate and return wire bytes for a header value."""
     return _encode_value(value)
 
@@ -480,6 +480,9 @@ cdef class Headers:
                 self._names[w] = self._names[i]
                 self._values[w] = self._values[i]
             w += 1
+        for i in range(w, self._n):
+            self._names[i] = None
+            self._values[i] = None
         return w
 
     cdef void _store_at(self, Py_ssize_t index, object wire, object line):
@@ -545,6 +548,10 @@ cdef class Headers:
         )
 
     cdef void c_clear(self) noexcept:
+        cdef Py_ssize_t i
+        for i in range(self._n):
+            self._names[i] = None
+            self._values[i] = None
         self._n = 0
 
     cdef bint c_empty(self) noexcept:
@@ -566,33 +573,30 @@ cdef class Headers:
         return False
 
     cdef void c_merge_vary(self, object token):
-        cdef object existing = self.c_get(b"vary")
-        cdef object stripped
+        cdef Py_ssize_t i
+        cdef object value
+        cdef object raw_part
         cdef object part
-        cdef object token_lower
-        cdef bint has_value
-        if existing is None:
-            self.c_set(b"vary", token)
-            return
-        stripped = existing.strip()
-        if not stripped:
-            self.c_set(b"vary", token)
-            return
-        if stripped == b"*":
-            return
-        token_lower = token.lower()
-        has_value = False
-        for raw_part in existing.split(b","):
-            part = raw_part.strip()
-            if not part:
+        cdef object token_lower = token.lower()
+        cdef list kept = []
+        cdef bint has_vary = False
+        for i in range(self._n):
+            if not _wire_is(self._names[i], "vary", 4):
                 continue
-            has_value = True
-            if part == b"*" or part.lower() == token_lower:
-                return
-        if has_value:
-            self.c_set(b"vary", existing.rstrip() + b", " + token)
-        else:
+            has_vary = True
+            value = _bare_bytes(self._values[i], 2)
+            for raw_part in value.split(b","):
+                part = raw_part.strip()
+                if not part:
+                    continue
+                if part == b"*" or part.lower() == token_lower:
+                    return
+                kept.append(part)
+        if not has_vary or not kept:
             self.c_set(b"vary", token)
+            return
+        kept.append(token)
+        self.c_set(b"vary", b", ".join(kept))
 
     cdef int _add_ba(
         self,
@@ -736,13 +740,13 @@ cdef class Headers:
             self._write_pair_at(buf, length, i)
         return 0
 
-    def add(self, str name, str value):
+    def add(self, str name not None, str value not None):
         self.c_add(_encode_name(name), _encode_value(value))
 
     def unsafe_add(self, bytes name not None, bytes value not None):
         self.c_add(name, value)
 
-    def set(self, str name, str value):
+    def set(self, str name not None, str value not None):
         self.c_set(_encode_name(name), _encode_value(value))
 
     def unsafe_set(self, bytes name not None, bytes value not None):
@@ -752,7 +756,7 @@ cdef class Headers:
         """Append `token` to `Vary` unless it, or `*`, is already listed."""
         self.c_merge_vary(token)
 
-    def setdefault(self, str name, str value):
+    def setdefault(self, str name not None, str value not None):
         cdef object key = _encode_name(name)
         cdef object existing = self.c_get(key)
         cdef object encoded
@@ -762,7 +766,7 @@ cdef class Headers:
         self.c_set(key, encoded)
         return encoded.decode("latin-1")
 
-    def get(self, str name, default=None):
+    def get(self, str name not None, default=None):
         cdef object wire = self.c_get(_encode_name(name))
         if wire is None:
             return default
@@ -774,7 +778,7 @@ cdef class Headers:
             return default
         return value
 
-    def getlist(self, str name):
+    def getlist(self, str name not None):
         return [
             value.decode("latin-1")
             for value in self.unsafe_getlist(_encode_name(name))
@@ -804,8 +808,15 @@ cdef class Headers:
         out._n = n
         return out
 
+    def __copy__(self):
+        return self.copy()
+
+    def __deepcopy__(self, memo):
+        return self.copy()
+
     def merge(self, Headers other not None):
         """Replace any header present in `other`, preserving multi-value entries."""
+        cdef Py_ssize_t old_n = self._n
         cdef Py_ssize_t on = other._n
         cdef Py_ssize_t i, j, w
         cdef object name, oname
@@ -813,7 +824,7 @@ cdef class Headers:
         if other is self or on == 0:
             return
         w = 0
-        for i in range(self._n):
+        for i in range(old_n):
             name = self._names[i]
             hit = False
             for j in range(on):
@@ -830,8 +841,11 @@ cdef class Headers:
         for j in range(on):
             self._store_at(self._n, other._names[j], other._values[j])
             self._n += 1
+        for i in range(self._n, old_n):
+            self._names[i] = None
+            self._values[i] = None
 
-    def remove(self, str name):
+    def remove(self, str name not None):
         self.c_remove(_encode_name(name))
 
     def unsafe_remove(self, bytes name not None):

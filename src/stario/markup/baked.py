@@ -8,6 +8,7 @@ See the module docstring on `baked()` and tests in `test_markup.py`.
 """
 
 import inspect
+import keyword
 from collections.abc import Callable
 from functools import update_wrapper
 from typing import Any, cast, overload
@@ -31,22 +32,25 @@ type BakedNode = HtmlElement | BakeSlot | Tag
 
 
 class _KeepNewlineSlot:
-    __slots__ = ("slot",)
+    __slots__ = ("parts",)
 
-    def __init__(self, slot: BakeSlot) -> None:
-        self.slot = slot
+    def __init__(self, parts: tuple[BakeSlot | SafeString, ...]) -> None:
+        self.parts = parts
 
 
 type PlanSegment = SafeString | BakeSlot | _KeepNewlineSlot | AttrSlot | RawSlot
 
-_LEADING_NEWLINE_TAGS = frozenset(("<textarea", "<pre", "<listing"))
+_LEADING_NEWLINE_TAGS = frozenset(("textarea", "pre", "listing"))
 
 
-def _splice_child_keep_nl(value: Any) -> str:
-    rendered = splice_child(value)
+def _keep_leading_nl(rendered: str) -> str:
     if rendered and rendered[0] in ("\n", "\r"):
         return "\n" + rendered
     return rendered
+
+
+def _splice_child_keep_nl(value: Any) -> str:
+    return _keep_leading_nl(splice_child(value))
 
 
 def _reject_unsupported_parameter_kinds(sig: inspect.Signature) -> None:
@@ -79,7 +83,9 @@ def _reject_unused_parameters(
         if segment_type is BakeSlot:
             used.add(slot_name(cast(BakeSlot, segment)))
         elif segment_type is _KeepNewlineSlot:
-            used.add(slot_name(cast(_KeepNewlineSlot, segment).slot))
+            for part in cast(_KeepNewlineSlot, segment).parts:
+                if type(part) is BakeSlot:
+                    used.add(slot_name(part))
         elif segment_type is AttrSlot:
             used.add(cast(AttrSlot, segment).name)
         elif segment_type is RawSlot:
@@ -124,9 +130,11 @@ def _flatten_node_into_segments(
             segments.append(node)
 
         case SafeString():
-            pending.append(node.rendered)
+            if node.rendered:
+                pending.append(node.rendered)
         case str():
-            pending.append(escape_text(node))
+            if node:
+                pending.append(escape_text(node))
         case bool():
             raise _static_boolean_error(builder_qualname, str(node))
         case int() | float():
@@ -157,26 +165,53 @@ def _flatten_node_into_segments(
             else:
                 if attrs is not None:
                     pending.append(">")
-                keep_nl = tag_start.rstrip(">").lower() in _LEADING_NEWLINE_TAGS
-                for child in cast(list[BakedNode], children):
-                    if (
-                        keep_nl
-                        and child is not None
-                        and not (type(child) is str and not child)
-                    ):
-                        keep_nl = False
-                        if type(child) is BakeSlot:
+                if element.name.lower() in _LEADING_NEWLINE_TAGS:
+                    inner_pending: list[str] = []
+                    inner_segments: list[PlanSegment] = []
+                    for child in cast(list[BakedNode], children):
+                        _flatten_node_into_segments(
+                            child,
+                            inner_pending,
+                            inner_segments,
+                            builder_qualname=builder_qualname,
+                        )
+                    if inner_pending:
+                        inner_segments.append(SafeString("".join(inner_pending)))
+                    stop = 0
+                    if inner_segments and type(inner_segments[0]) is BakeSlot:
+                        leading: list[BakeSlot | SafeString] = []
+                        for idx, seg in enumerate(inner_segments):
+                            seg_type = type(seg)
+                            if seg_type is BakeSlot:
+                                leading.append(cast(BakeSlot, seg))
+                                stop = idx + 1
+                            elif seg_type is SafeString:
+                                if cast(SafeString, seg).rendered[0] in ("\n", "\r"):
+                                    leading.append(cast(SafeString, seg))
+                                    stop = idx + 1
+                                break
+                            else:
+                                break
+                        if pending:
+                            segments.append(SafeString("".join(pending)))
+                            pending.clear()
+                        segments.append(_KeepNewlineSlot(tuple(leading)))
+                    for seg in inner_segments[stop:]:
+                        if type(seg) is SafeString:
+                            pending.append(cast(SafeString, seg).rendered)
+                        else:
                             if pending:
                                 segments.append(SafeString("".join(pending)))
                                 pending.clear()
-                            segments.append(_KeepNewlineSlot(cast(BakeSlot, child)))
-                            continue
-                    _flatten_node_into_segments(
-                        child,
-                        pending,
-                        segments,
-                        builder_qualname=builder_qualname,
-                    )
+                            segments.append(seg)
+                else:
+                    for child in cast(list[BakedNode], children):
+                        _flatten_node_into_segments(
+                            child,
+                            pending,
+                            segments,
+                            builder_qualname=builder_qualname,
+                        )
                 pending.append(tail)
 
         case list() as child_list:
@@ -387,6 +422,7 @@ def _generate_splice_function(
         "__stario_attr": splice_attribute,
         "__stario_child": splice_child,
         "__stario_child_nl": _splice_child_keep_nl,
+        "__stario_keep_nl": _keep_leading_nl,
         "__stario_raw": _splice_raw,
     }
 
@@ -438,8 +474,25 @@ def _generate_splice_function(
                     f"__stario_raw({raw_slot.tag!r}, ({', '.join(parts_src)},))"
                 )
             elif segment_type is _KeepNewlineSlot:
-                nl_slot = cast(_KeepNewlineSlot, segment)
-                expr_parts.append(f"__stario_child_nl({slot_name(nl_slot.slot)})")
+                nl_parts = cast(_KeepNewlineSlot, segment).parts
+                if len(nl_parts) == 1 and type(nl_parts[0]) is BakeSlot:
+                    expr_parts.append(
+                        f"__stario_child_nl({slot_name(cast(BakeSlot, nl_parts[0]))})"
+                    )
+                else:
+                    inner_exprs: list[str] = []
+                    for part_index, part in enumerate(nl_parts):
+                        if type(part) is BakeSlot:
+                            inner_exprs.append(
+                                f"{{__stario_child({slot_name(cast(BakeSlot, part))})}}"
+                            )
+                        else:
+                            nl_name = f"__stario_nl_{plan_index}_{part_index}"
+                            namespace[nl_name] = shared_str(
+                                cast(SafeString, part).rendered
+                            )
+                            inner_exprs.append(f"{{{nl_name}}}")
+                    expr_parts.append(f"__stario_keep_nl(f'{''.join(inner_exprs)}')")
             else:
                 slot = cast(BakeSlot, segment)
                 expr_parts.append(f"__stario_child({slot_name(slot)})")
@@ -454,8 +507,13 @@ def _generate_splice_function(
             fields = "".join("{" + part + "}" for part in expr_parts)
             body.append(f'    return __stario_SafeString(f"{fields}")')
 
+    builder_name = builder.__name__
     function_name = (
-        builder.__name__ if builder.__name__.isidentifier() else "_baked_splice"
+        builder_name
+        if builder_name.isidentifier()
+        and not keyword.iskeyword(builder_name)
+        and not builder_name.startswith("__stario")
+        else "_baked_splice"
     )
     source = f"def {function_name}({', '.join(parameters_src)}):\n" + "\n".join(body)
     exec(compile(source, f"<stario @baked {builder.__qualname__}>", "exec"), namespace)

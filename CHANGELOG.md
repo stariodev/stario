@@ -28,6 +28,10 @@ speeds up server, SSE, and HTTP client hot paths.
 - **Plain `str` HTML is rejected**: `w.html(str)` and `SSE.patch_elements(str)`
   raise `StarioError` instead of warning. Pass an element, `SafeString`, or
   `bytes`.
+- **Removed `TestStreamResponse.iter_events(rules=...)`**: `TestStreamResponse.iter_events()`
+  now always parses server-sent events using WHATWG rules (matching
+  `Response.iter_events()` and `TestResponse.iter_events()`), with no `rules=`
+  argument or 5.9 fallback.
 - **Removed 5.9 `stario.testing` shim modules** (`cookies`, `encode`, `request`,
   `types`, `wire`, `_events59`), `stario_cython.xxh64` (use
   `stario_cython.codecs.xxh64`), and 5.x `TestClient` compatibility hooks in
@@ -38,17 +42,23 @@ speeds up server, SSE, and HTTP client hot paths.
 - **Explicit middleware grouping (`app.use(*mw)` + `with app.group(*mw):`)**:
   `app.use()` is now global-only (no path prefix parameter) and returns `self`;
   use `with app.group(*mw):` to apply middleware to explicit route blocks.
+  `app.not_found()` and `app.method_not_allowed()` inherit middleware from
+  active `with app.group(*mw):` blocks (in addition to global `app.use()`).
   Added `app.routes() -> tuple[RouteEntry, ...]` for route introspection.
 - **Typed per-request state (`StateKey[T]`)**: removed untyped
   `c.state: dict[str, Any]` in favor of identity-keyed `c.get(key, default)`,
-  `c.set(key, value)`, `c.require(key)`, and `c.delete(key)`.
+  `c.set(key, value)`, `c.require(key)`, and `c.delete(key)`. `StateKey`
+  instances are immutable and enforce runtime type checks when a type is
+  supplied.
 - **Strict RFC 8259 JSON & `read_json(c.req, Schema)`**: default `loads()`
   rejects `NaN`, `Infinity`, and `-Infinity` with `ValueError`. Added
   `read_json(req, schema=None, *, max_size=None)` raising `RequestBodyError`
   (415/413/408/400), and added `Literal[...]` + finite `float` validation to
-  both `read_json` and `read_signals`.
+  both `read_json` and `read_signals`, including `NotRequired`/`Required` under
+  PEP 563 (`from __future__ import annotations`) and PEP 695 `type` aliases.
 - **Direct peer IP (`c.req.peer: str`)**: added normalized peer IP string on
-  `Request` (`""` on Unix sockets and in-memory transports; never rewritten
+  `Request` (`""` on Unix sockets and in-memory transports; IPv4-mapped IPv6
+  addresses such as `::ffff:127.0.0.1` unwrapped to IPv4; never rewritten
   from `X-Forwarded-*`).
 - **Fail-fast cookies and threaded server config**: `set_cookie()` and
   `SignedCookie` raise `StarioError` when `samesite="none"` without explicit
@@ -76,24 +86,48 @@ speeds up server, SSE, and HTTP client hot paths.
   `stario_zstd_decoder_push_bounded` against zero-progress stalls; skipped
   copying HTTP/1.1 trailer bytes in `client.pyx`; fixed H2 send-stall detection
   to track actual unsent-byte drainage (closes 1-byte `WINDOW_UPDATE` bypass);
-  aborted rejected TLS connections at `max_connections`.
+  aborted rejected TLS connections at `max_connections`; guarded
+  `stario_cython.codecs` entry points with `not None` checks and made `xxh64`
+  thread-safe; hardened HTTP/2 send-stall, GOAWAY, and recursion handling;
+  cleared response headers in `invoke.py` before error-recovery fallback
+  responses.
 - **Origin, cookie, config, and shutdown hardening**: `same_origin()` rejects
   `Origin` values containing `/`, `@`, `?`, `#`, or whitespace and matches
   default ports against the scheme of `Origin`; `Accept-Encoding` rejects
   `q=nan`/`q=inf` as `0.0`; `styles()` rejects empty CSS property names;
   `@baked` preserves dynamic leading newlines inside `<textarea>`, `<pre>`,
-  and `<listing>`; `JsonTracer` rejects non-finite `flush_interval` and handles
-  lone surrogates per-line without dropping the batch; `ServerConfig` /
-  `RequestPolicy` / `Transport` reject non-finite timeouts; TLS listeners set
-  `ssl_shutdown_timeout`; `cancel_pending()` bounds shutdown wait;
-  `_serve_reuseport` drains the leader listener on startup errors and shares
-  one monotonic join deadline across worker threads; `filesystem._stream`
-  checks `writer.disconnected` and aborts if a file shrinks mid-stream;
-  `Relay.receive()` re-queues messages on cancel/deliver races and
-  `invalidate_inbox()` clears buffered items thread-safely; `LoopState._open()`
-  aborts connections opened concurrently with `close()`; `Client.derive()`
-  preserves duplicate headers; `Attrs` enforces immutability via `__cinit__`
-  and free-threaded safe `_bind()`/`_styles_checked()` flags.
+  and `<listing>`; `JsonTracer` rejects non-finite `flush_interval`, handles
+  lone surrogates per-line without dropping the batch, and falls back cleanly
+  on ASCII/encoding errors; UUIDv7 generation remains monotonic under
+  wall-clock regression; `ServerConfig` / `RequestPolicy` / `Client` /
+  `Transport` / `TestClient` / `check_pages` reject `bool`, non-finite, and
+  out-of-range timeouts and limits; TLS listeners set `ssl_shutdown_timeout`;
+  `cancel_pending()` bounds shutdown wait; `_serve_reuseport` drains the leader
+  listener on startup errors and shares one monotonic join deadline across
+  worker threads; `filesystem._stream` checks `writer.disconnected` and aborts
+  if a file shrinks mid-stream; `Relay.receive()` re-queues messages on
+  cancel/deliver races and `invalidate_inbox()` clears buffered items
+  thread-safely; `LoopState._open()` aborts connections opened concurrently
+  with `close()` and `LoopState.acquire()` fixes waiter and `kinds` leaks;
+  `Client` stops calling `freeze_owned` on user middleware closures at runtime,
+  preserves multi-value headers across `_merge_headers` / `derive()` /
+  `build_request()` and RFC 6265 §5.4 cookie order across paths in `_hop()`,
+  preserves client default `Cookie` headers on same-origin redirects, checks
+  already-expired deadlines before acquiring pooled connections, allows early
+  `SETTINGS` frames on cleartext HTTP/2 (`cleartext_http2=True`), normalizes
+  URL scheme case for HTTP/2 and HTTP proxies, skips decoding multi-line
+  `Content-Encoding` headers, rejects explicit proxy port `:0`, holds
+  `Response._reading` across `sleep(0)` during decompression, and formats
+  exchange `TimeoutError` messages inside `Client.stream()`; `AppTransport` /
+  `AppBody` tracks `body.task` after deferred streamed uploads and syncs queued
+  handler done-callbacks before returning; `TestClient` uses a bounded
+  post-cancel cleanup grace on `shutdown_timeout=0`, fixes `__aenter__` /
+  `__aexit__` leak and cancel safety, handles `Max-Age <= 0` / past `Expires`
+  cookie deletion and 307/308 streamed-body redirects; `check_pages()` inspects
+  5xx spans after exiting `client.stream()`; `TestTracer.find_span(...,
+  root_id=...)` matches finished child spans while their root span is still
+  open; `Attrs` enforces immutability via `__cinit__` and free-threaded safe
+  `_bind()`/`_styles_checked()` flags.
 
 ### Performance & footprint
 

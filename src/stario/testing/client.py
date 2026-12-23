@@ -3,21 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-import http.cookies
+import math
 import time
-from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Self, TypedDict, Unpack
+from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 from uuid import UUID
 
 from stario.http.app import App
 from stario.http.bootstrap import AppRun, Bootstrap
 from stario.http.client._client import UNSET, Client, _merge_headers
-from stario.http.client._cookies import parse_set_cookie
+from stario.http.client._cookies import _expiry, _unquote, parse_set_cookie
 from stario.http.client._encode import (
     CookieMap,
     FileData,
@@ -67,18 +67,51 @@ def _http_date_now() -> bytes:
     ).encode("ascii")
 
 
-class TestRequestKeywords(TypedDict, total=False):
-    """Keyword arguments shared by `TestClient.get`, `post`, etc."""
+if TYPE_CHECKING:
+    from typing import TypedDict, Unpack
 
-    params: QueryParamInput | None
-    headers: HeaderMap | None
-    cookies: CookieMap | None
-    json: Any | None
-    data: FormData | bytes | str | None
-    files: FileData | None
-    content: bytes | str | None
-    follow_redirects: bool | None
-    timeout: float | None
+    from stario.http.client._client import RedirectRule
+
+    class TestRequestKeywords(TypedDict, total=False):
+        """Keyword arguments shared by `TestClient.get`, `post`, etc."""
+
+        params: QueryParamInput | None
+        headers: HeaderMap | None
+        cookies: CookieMap | None
+        json: Any | None
+        data: FormData | bytes | str | None
+        files: FileData | None
+        content: bytes | str | AsyncIterable[bytes] | None
+        follow_redirects: RedirectRule | None
+        timeout: float | None
+
+
+def _check_positive_timeout(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number greater than 0, or None.")
+    if not (math.isfinite(value) and value > 0):
+        raise ValueError(f"{name} must be a finite number greater than 0, or None.")
+    return value
+
+
+def _check_non_negative_timeout(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number >= 0, or None.")
+    if not (math.isfinite(value) and value >= 0):
+        raise ValueError(f"{name} must be a finite number >= 0, or None.")
+    return value
+
+
+def _check_max_redirects(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("max_redirects must be an int 0 or more.")
+    if value < 0:
+        raise ValueError("max_redirects must be 0 or more.")
+    return value
 
 
 @dataclass(slots=True, frozen=True)
@@ -119,13 +152,16 @@ class _TestTransport(AppTransport):
     async def __call__(self, request: Request) -> Response:
         response = await super().__call__(request)
         body = response._body
-        if isinstance(body, AppBody) and body.span_id is None:
-            # A streamed body with a declared length: the server opens the
-            # request's span only when the first body bytes arrive.
-            body.span_id = self._test_tracer.last_created
-            if body.span_id is None:
-                await response._abort()
-                raise RuntimeError("The protocol did not open a request span.")
+        if isinstance(body, AppBody):
+            span_id = body.span_id
+            if span_id is None:
+                # A streamed body with a declared length: the server opens the
+                # request's span only when the first body bytes arrive.
+                span_id = self._test_tracer.last_created
+                if span_id is None:
+                    await response._abort()
+                    raise RuntimeError("The protocol did not open a request span.")
+                body.span_id = span_id
         return response
 
     def _before_send(self) -> None:
@@ -138,13 +174,15 @@ class _TestTransport(AppTransport):
 
 
 def _apply_set_cookies(jar: dict[str, str], lines: Iterable[str]) -> None:
+    now = time.time()
     for line in lines:
         parsed = parse_set_cookie(line)
         if parsed is None:
             continue
         name, wire, attrs = parsed
-        value = http.cookies._unquote(wire)  # type: ignore[attr-defined]
-        if attrs.get("max-age") == "0" or value == "":
+        value = _unquote(wire)
+        expires = _expiry(attrs, now)
+        if (expires is not None and expires <= now) or value == "":
             jar.pop(name, None)
         else:
             jar[name] = value
@@ -219,13 +257,14 @@ class _TestClientCore(Client):
         except ValueError:
             return None
         method, content = request.method, request.content
-        headers = Headers()
-        for name, value in request.headers.unsafe_items():
-            headers.unsafe_add(name, value)
+        headers = request.headers.copy()
         headers.remove("cookie")  # set again from the jar for the next hop
         if response.status_code in (301, 302, 303) and method != "HEAD":
             method, content = "GET", None
             headers.remove("content-type")
+            headers.remove("content-length")
+        if content is not None and not isinstance(content, bytes):
+            return None  # a streamed body cannot be sent again
         return Request(
             method,
             target,
@@ -297,10 +336,10 @@ class TestClient:
 
     Cookies are a flat jar (`client.cookies`, a dict): every cookie goes
     with every request, whatever its host, and a `Set-Cookie` with an empty
-    value or `Max-Age=0` removes one. A `host` header is sent as given, so
-    routes on `//{sub}.example.com/...` can be tested; the URL stays
-    `base_url`. Redirects keep the 5.x rules: 301 / 302 / 303 turn any method
-    but HEAD into GET, and headers and cookies follow every hop.
+    value, `Max-Age<=0`, or a past `Expires` removes one. A `host` header is
+    sent as given, so routes on `//{sub}.example.com/...` can be tested; the
+    URL stays `base_url`. Redirects keep the 5.x rules: 301 / 302 / 303 turn
+    any method but HEAD into GET, and headers and cookies follow every hop.
 
     Buffered requests — `get` / `post` / … return a `TestResponse` once the
     handler has finished: the whole body is in `content` and the request span
@@ -309,17 +348,17 @@ class TestClient:
 
     Streaming — `stream` yields a `TestStreamResponse` as soon as headers are
     in; read with `iter_bytes` / `iter_events`. Leaving the block hangs up
-    (the handler sees `c.disconnected`) and waits for the handler to finish,
-    up to the request's deadline (`timeout`, or `request_timeout`); a
-    handler still running then is cancelled. An error that leaves the
-    block cancels the handler at once.
+    (the handler sees `c.disconnected`) and waits up to
+    `DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT` (5 s, cut to the request's deadline
+    if shorter) for the handler to finish; a handler still running then is
+    cancelled. An error that leaves the block cancels the handler at once.
 
     `timeout` / `request_timeout` cap one exchange. Past it the client hangs
     up, cancels that handler, and raises `TimeoutError`. `timeout=None` on a
-    call means "the default" here (`request_timeout`); on `stario.Client` it
-    means "no limit". `base_url` and `max_redirects` are read on every
-    request. Both `TestResponse.iter_events()` and
-    `TestStreamResponse.iter_events()` follow WHATWG SSE rules.
+    call disables the timeout, matching `stario.Client`. `base_url` and
+    `max_redirects` are read on every request. Both
+    `TestResponse.iter_events()` and `TestStreamResponse.iter_events()`
+    follow WHATWG SSE rules.
 
     Exit — open connections close, the `server.shutdown` span opens, the
     app's shutdown is signaled (so `app.shutting_down` work loops wake), and
@@ -340,7 +379,7 @@ class TestClient:
         base_url: str = "http://testserver",
         headers: HeaderMap | None = None,
         cookies: CookieMap | None = None,
-        follow_redirects: bool = True,
+        follow_redirects: RedirectRule = True,
         max_redirects: int = 20,
         compression: CompressionConfig | None = None,
         requests: RequestPolicy | None = None,
@@ -390,15 +429,19 @@ class TestClient:
         self.default_headers.setdefault("user-agent", "stario-testclient")
         self.default_headers.setdefault("accept", "*/*")
         self.exchanges: list[TestExchange] = []
-        self.max_redirects = max_redirects
+        self.max_redirects = _check_max_redirects(max_redirects)
         self.tracer = TestTracer()
         self.compression = (
             compression if compression is not None else CompressionConfig()
         )
         self.requests = requests if requests is not None else RequestPolicy()
-        self.request_timeout = request_timeout
+        self.request_timeout = _check_positive_timeout(
+            "request_timeout", request_timeout
+        )
         self.http2 = http2
-        self._shutdown_timeout = shutdown_timeout
+        self._shutdown_timeout = _check_non_negative_timeout(
+            "shutdown_timeout", shutdown_timeout
+        )
         # One registry for every connection this client opens. Timeouts are
         # off on these protocols, so it never ticks; it holds the Date line.
         self._connections = Connections()
@@ -413,12 +456,14 @@ class TestClient:
         if self._entered:
             raise RuntimeError("TestClient is already entered.")
         self.tracer.__enter__()
+        cm_entered = False
         try:
             if self._bootstrap is not None:
                 self._async_app_cm = aload_run(
                     self._bootstrap, app_factory=self._app_factory, tracer=self.tracer
                 )
                 self._run = await self._async_app_cm.__aenter__()
+                cm_entered = True
                 self._app = self._run.app
             self._connections.pin_date(b"date: " + _http_date_now() + b"\r\n")
             assert self._app is not None
@@ -440,8 +485,18 @@ class TestClient:
             )
             self._entered = True
             return self
-        except BaseException:
-            self.tracer.__exit__(None, None, None)
+        except BaseException as exc:
+            try:
+                if cm_entered and self._async_app_cm is not None:
+                    await self._async_app_cm.__aexit__(
+                        type(exc), exc, exc.__traceback__
+                    )
+            finally:
+                if self._bootstrap is not None:
+                    self._async_app_cm = None
+                    self._run = None
+                    self._app = None
+                self.tracer.__exit__(type(exc), exc, exc.__traceback__)
             raise
 
     async def __aexit__(
@@ -455,28 +510,37 @@ class TestClient:
                 transport = protocol.transport
                 if transport is not None and not transport.is_closing():
                     transport.close()
-            if self._app is not None:
-                # Signal before draining so `while not app.shutting_down`
-                # loops exit on their own. Bootstrap teardown signals again —
-                # signal_shutdown() is idempotent.
-                span, owned = self._begin_shutdown(
-                    self._app, failed=exc_type is not None
-                )
-                cancelled = await self._drain(
-                    self._shutdown_timeout, open_span=None if span is None else span.id
-                )
-                if span is not None:
-                    span.attr("server.shutdown.cancelled_tasks", len(cancelled))
-                    record_cancelled(span, cancelled)
-                    for what in self._stuck:
-                        span.event("server.shutdown.still_running", {"what": what})
-                    if owned:
-                        span.end()
-            if self._async_app_cm is not None:
-                await self._async_app_cm.__aexit__(exc_type, exc_val, exc_tb)
-                self._async_app_cm = None
-                self._run = None
-                self._app = None
+            try:
+                if self._app is not None:
+                    # Signal before draining so `while not app.shutting_down`
+                    # loops exit on their own. Bootstrap teardown signals again —
+                    # signal_shutdown() is idempotent.
+                    span, owned = self._begin_shutdown(
+                        self._app, failed=exc_type is not None
+                    )
+                    cancelled: list[str] = []
+                    try:
+                        cancelled = await self._drain(
+                            self._shutdown_timeout,
+                            open_span=None if span is None else span.id,
+                        )
+                    finally:
+                        if span is not None:
+                            span.attr("server.shutdown.cancelled_tasks", len(cancelled))
+                            record_cancelled(span, cancelled)
+                            for what in self._stuck:
+                                span.event(
+                                    "server.shutdown.still_running", {"what": what}
+                                )
+                            if owned:
+                                span.end()
+            finally:
+                if self._async_app_cm is not None:
+                    cm = self._async_app_cm
+                    self._async_app_cm = None
+                    self._run = None
+                    self._app = None
+                    await cm.__aexit__(exc_type, exc_val, exc_tb)
         finally:
             self._entered = False
             self._client = None
@@ -545,8 +609,8 @@ class TestClient:
             raise RuntimeError(
                 "TestClient has no wired app (enter `async with TestClient(...)` before drain_tasks)."
             )
+        grace = _check_non_negative_timeout("timeout", timeout)
         loop = asyncio.get_running_loop()
-        grace = None if timeout is None else max(timeout, 0.0)
         deadline = None if grace is None else loop.time() + grace
         cancelled: list[str] = []
         self._stuck = []
@@ -564,10 +628,13 @@ class TestClient:
                     break
                 remaining = None if deadline is None else deadline - loop.time()
                 if remaining is not None and remaining <= 0:
-                    cancelled += await self._cancel(pending, grace or 0.0)
+                    # Wait with a bounded post-cancel cleanup grace so normal
+                    # tasks receive CancelledError and close their spans even
+                    # when shutdown_timeout=0 (or very small).
+                    cleanup_grace = DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
+                    cancelled += await self._cancel(pending, cleanup_grace)
                     given_up.update(task for task in pending if not task.done())
-                    # Spans of what was just cancelled get the grace again.
-                    deadline = loop.time() + (grace or 0.0)
+                    deadline = loop.time() + cleanup_grace
                     break
                 wait_timeout = 0.05 if remaining is None else min(0.05, remaining)
                 await asyncio.wait(
@@ -577,7 +644,7 @@ class TestClient:
                 )
             if not self.tracer.has_open_spans(besides=open_span):
                 return cancelled
-            if deadline is not None and loop.time() >= deadline:
+            if turns > 0 and deadline is not None and loop.time() >= deadline:
                 # A handler still running after its exchange ended (one that
                 # ignored cancellation): leave, and say so.
                 self._stuck.append("a request span that never ended")
@@ -594,8 +661,7 @@ class TestClient:
         names = [task_name(task) for task in pending]
         for task in pending:
             task.cancel()
-        if grace > 0:
-            await asyncio.wait(pending, timeout=grace)
+        await asyncio.wait(pending, timeout=grace)
         for task in pending:
             if not task.done():
                 self._stuck.append(f"task {task_name(task)!r}")
@@ -630,7 +696,9 @@ class TestClient:
             )
         # Keep dynamic base_url / max_redirects assignment working between calls.
         object.__setattr__(client, "base_url", self.base_url)
-        object.__setattr__(client, "max_redirects", self.max_redirects)
+        object.__setattr__(
+            client, "max_redirects", _check_max_redirects(self.max_redirects)
+        )
         merged = Headers()
         _merge_headers(merged, self.default_headers)
         _merge_headers(merged, headers)
@@ -648,19 +716,23 @@ class TestClient:
         json: Any | None = None,
         data: FormData | bytes | str | None = None,
         files: FileData | None = None,
-        content: bytes | str | None = None,
+        content: bytes | str | AsyncIterable[bytes] | None = None,
         timeout: float | None = UNSET,
     ) -> AsyncGenerator[TestStreamResponse]:
         """Start a request and yield `TestStreamResponse` once headers are available.
 
         Does not follow redirects (inspect `Location` yourself). Leaving the
-        block hangs up this connection and waits for the handler coroutine,
-        up to the deadline (then it is cancelled).
+        block hangs up this connection and waits up to
+        `DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT` (5 s, cut to the request's deadline
+        if shorter) for the handler coroutine to finish (then it is cancelled).
         `timeout` caps the whole exchange, including body iteration after
         headers (`timeout=None` disables the timeout, matching `Client`).
         Known `Content-Encoding`s are decoded as the body arrives.
         """
         client, url, merged = self._prepare(url, headers)
+        resolved_timeout = _check_positive_timeout(
+            "timeout", self.request_timeout if timeout is UNSET else timeout
+        )
         async with client.stream(
             method,
             url,
@@ -672,7 +744,7 @@ class TestClient:
             files=files,
             content=content,
             follow_redirects=False,
-            timeout=self.request_timeout if timeout is UNSET else timeout,
+            timeout=resolved_timeout,
         ) as response:
             yield TestStreamResponse._of(
                 response, _app_body(response), _client_request(response.request)
@@ -689,8 +761,8 @@ class TestClient:
         json: Any | None = None,
         data: FormData | bytes | str | None = None,
         files: FileData | None = None,
-        content: bytes | str | None = None,
-        follow_redirects: bool | None = None,
+        content: bytes | str | AsyncIterable[bytes] | None = None,
+        follow_redirects: RedirectRule | None = None,
         timeout: float | None = UNSET,
     ) -> TestResponse:
         """Issue an arbitrary HTTP method and return a fully buffered `TestResponse`.
@@ -700,6 +772,9 @@ class TestClient:
         `drain_tasks`). `timeout=None` disables the timeout, matching `Client`.
         """
         client, url, merged = self._prepare(url, headers)
+        resolved_timeout = _check_positive_timeout(
+            "timeout", self.request_timeout if timeout is UNSET else timeout
+        )
         hops: list[Response] = []
         token = _HOPS.set(hops)
         try:
@@ -718,7 +793,7 @@ class TestClient:
                     if follow_redirects is None
                     else follow_redirects
                 ),
-                timeout=self.request_timeout if timeout is UNSET else timeout,
+                timeout=resolved_timeout,
             )
         except BaseException:
             # A chain that fails (too many redirects, a timeout): the hops

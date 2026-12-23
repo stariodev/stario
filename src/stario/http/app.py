@@ -206,6 +206,7 @@ class App(Router):
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError as exc:
+                coro.close()
                 raise StarioError(
                     "app.create_task() requires a running event loop",
                     help_text="Call app.create_task() from async code while the app is running.",

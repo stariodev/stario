@@ -24,8 +24,9 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
-from stario.markup import baked, classes, data, render, render_bytes, styles
 from stario import h
+from stario.markup import baked, classes, render, render_bytes, styles
+from stario.markup.attributes import prefixed
 from stario.markup.escape import escape_attribute_value, escape_text
 from stario.markup.types import Attrs
 
@@ -100,8 +101,12 @@ def _attrs_main() -> None:
     bench("per-token (current)", lambda: styles(style_unique), n=50000)
     bench("batch at end", lambda: _styles_batch(style_unique), n=50000)
 
-    print("\ndata() — per-attribute only (no single value to batch):")
-    bench("data() helper", lambda: data(data_common), n=50000)
+    print("\nprefixed() — per-attribute only (no single value to batch):")
+    bench(
+        "prefixed('data', ...) helper",
+        lambda: prefixed("data", data_common),
+        n=50000,
+    )
     bench("flat Tag dict (same attrs)", lambda: h.Div(data_flat), n=50000)
     print()
 
@@ -115,7 +120,10 @@ def main() -> None:
         "Div(classes(5 tokens))",
         lambda: h.Div(classes("btn", "btn-primary", "rounded", "shadow", "px-4")),
     )
-    bench("Div(data(2 keys))", lambda: h.Div(data({"id": 1, "k": "x"})))
+    bench(
+        "Div(prefixed('data', 2 keys))",
+        lambda: h.Div(prefixed("data", {"id": 1, "k": "x"})),
+    )
     bench(
         "Div(styles(2 props))",
         lambda: h.Div(styles({"color": "red", "margin-top": "4px"})),

@@ -48,7 +48,7 @@ def start_h2_request(
     """
     if target is None or authority is None:
         target, authority = wire_target(request.url)
-    scheme = request.url.partition(":")[0].encode("ascii")
+    scheme = request.url.partition(":")[0].lower().encode("ascii")
     content = request.content
     stream_body: AsyncIterable[bytes] | None = None
     body: bytes | None

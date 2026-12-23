@@ -550,6 +550,7 @@ static int gzip_deflate(
             return -1;
         }
         if (
+            flush != Z_FINISH &&
             gzip->strm.avail_in == 0 && remaining == 0 &&
             gzip->strm.avail_out > 0
         ) {
@@ -965,6 +966,8 @@ static int zstd_decode_into(
         *finished = 0;
     }
     for (;;) {
+        size_t prev_in;
+        size_t prev_used;
         if (
             *used == *cap &&
             grow_buffer(buf, cap, *used) != 0
@@ -974,6 +977,8 @@ static int zstd_decode_into(
         output.dst = *buf;
         output.size = *cap;
         output.pos = *used;
+        prev_in = input.pos;
+        prev_used = *used;
         remaining = ZSTD_decompressStream(dctx, &output, &input);
         if (ZSTD_isError(remaining)) {
             return zstd_failure(remaining);
@@ -985,12 +990,21 @@ static int zstd_decode_into(
                 *finished = 1;
                 return 0;
             }
+            if (input.pos == prev_in && *used == prev_used) {
+                return -1;
+            }
             continue;
         }
         if (input.pos == input.size && output.pos < output.size) {
             return 0;
         }
-        if (output.pos == output.size && grow_buffer(buf, cap, *used) != 0) {
+        if (output.pos == output.size) {
+            if (grow_buffer(buf, cap, *used) != 0) {
+                return -1;
+            }
+            continue;
+        }
+        if (input.pos == prev_in && *used == prev_used) {
             return -1;
         }
     }
@@ -1439,6 +1453,14 @@ int stario_zstd_decoder_push_borrowed(
     }
     *out = NULL;
     *out_len = 0;
+    /* Unbounded mode bypasses bounded frame-size tracking: disable it for
+       any in-progress frame so mixing max_length=0 and max_length>0 never
+       compares a partial count or feeds mid-frame bytes as a header. */
+    if (in_len > 0) {
+        decoder->hdr_len = 0;
+        decoder->size_state = 2;
+        decoder->produced = 0;
+    }
     failed = zstd_decode_into(
         decoder->dctx,
         &decoder->out,
@@ -1450,6 +1472,15 @@ int stario_zstd_decoder_push_borrowed(
     );
     if (failed != 0) {
         return failed;
+    }
+    if (decoder->finished) {
+        decoder->hdr_len = 0;
+        decoder->size_state = 0;
+        decoder->produced = 0;
+    } else if (used > 0) {
+        decoder->hdr_len = 0;
+        decoder->size_state = 2;
+        decoder->produced = 0;
     }
     *out = decoder->out;
     *out_len = used;

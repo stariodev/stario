@@ -73,9 +73,12 @@ async def read_signals(
     then knows each key and its type. Stario checks the top level of the
     blob against the class and raises `RequestBodyError` (400) when:
 
-    - a required key is missing;
-    - a value of a `str`, `int`, `float` or `bool` key (or a union of these
-      with `None`) has another JSON type. An `int` passes for `float`.
+    - a required key is missing (honoring `total=False`, `Required`, and
+      `NotRequired`);
+    - a value of a `str`, `int`, `float`, `bool`, `None`, or `Literal[...]`
+      key (or a union of these) has another JSON type or value. An `int`
+      passes for `float`, non-finite floats are rejected, and `bool` does not
+      pass for `int`.
 
     Stario does not check other values (lists, nested objects, `FileSignal`)
     or keys the class does not name; they pass through unchanged.

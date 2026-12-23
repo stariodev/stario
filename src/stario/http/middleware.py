@@ -28,6 +28,13 @@ def catch_errors(
             "catch_errors requires at least one exception type",
             help_text="Pass one or more exception classes, e.g. catch_errors(MyError, respond=...).",
         )
+    for exc_type in exc_types:
+        if not (isinstance(exc_type, type) and issubclass(exc_type, BaseException)):
+            raise StarioError(
+                "catch_errors exception types must be BaseException subclasses",
+                context={"got": repr(exc_type)},
+                help_text="Pass exception classes, e.g. catch_errors(MyError, respond=...).",
+            )
 
     def middleware(handler: Handler) -> Handler:
         async def wrapped(c: Context, w: Writer) -> None:
@@ -113,7 +120,7 @@ def same_origin(
     state. Use it on every app with a cookie login:
 
     ```python
-    app.use("/", same_origin(exempt=["/hooks"]))
+    app.use(same_origin(exempt=["/hooks"]))
     ```
 
     For methods other than GET/HEAD/OPTIONS/TRACE:
@@ -216,9 +223,11 @@ def security_headers(
             "security_headers frame must be 'DENY', 'SAMEORIGIN' or None",
             context={"frame": frame},
         )
-    if hsts is not None and hsts < 0:
+    if hsts is not None and (
+        isinstance(hsts, bool) or not isinstance(hsts, int) or hsts < 0
+    ):
         raise StarioError(
-            "security_headers hsts must be >= 0",
+            "security_headers hsts must be an int >= 0 or None",
             context={"hsts": hsts},
         )
     from stario_cython.exchange import encode_header_value

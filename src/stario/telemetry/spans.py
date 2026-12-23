@@ -22,7 +22,8 @@ __all__ = [
     "RecordingSpan",
 ]
 
-# CPython 3.14 `uuid.uuid7` (RFC 9562 Method 1). stdlib uuid7 is 3.14-only.
+# UUIDv7 layout (RFC 9562 Method 1), using a per-thread random pool to avoid
+# a syscall per span.
 _RFC_4122_VERSION_7_FLAGS = 0x70008000000000000000
 # One `os.urandom` syscall feeds this many bytes of ids (10 per fresh id).
 _RANDOM_POOL_BYTES = 640
@@ -57,8 +58,9 @@ def _span_id() -> UUID:
     pool = state.pool
     pos = state.pos
     if last_timestamp is not None and timestamp_ms <= last_timestamp:
-        if timestamp_ms < last_timestamp:
-            timestamp_ms = last_timestamp + 1
+        # Clock regression or same millisecond (RFC 9562 §6.2): hold the last
+        # timestamp and advance the monotonic counter instead of drifting ahead.
+        timestamp_ms = last_timestamp
         counter = state.last_counter + 1
         if counter <= 0x3FF_FFFF_FFFF:
             # Same millisecond: next counter, 4 fresh random bytes of tail.

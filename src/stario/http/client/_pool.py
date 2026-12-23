@@ -40,6 +40,7 @@ from stario.http.client._dial import H1_ONLY, PRIOR, Destination, dial
 from stario.http.client._errors import ClientError, ProtocolError
 from stario_cython.client import (
     FIRED_CONNECT,
+    FIRED_IDLE,
     FIRED_UNREAD,
     ClientProtocol,
     Deadline,
@@ -97,7 +98,7 @@ def timeout_error(deadline: Deadline, *, ended: bool = False) -> TimeoutError:
         return TimeoutError(
             "No connection within connect_timeout (DNS, TCP and TLS together)."
         )
-    if deadline.fired == 2:  # FIRED_IDLE
+    if deadline.fired == FIRED_IDLE:
         return TimeoutError(
             f"No bytes moved for {deadline.idle}s (stall_timeout); the exchange was ended."
         )
@@ -211,8 +212,7 @@ class LoopState:
                 self.kinds[key] = fixed
             kind = self.kinds.get(key)
             if kind != "h1":
-                pending: asyncio.Future[None] | None = None
-                own = False  # `pending` is this request's own waiter
+                wait_settings = False
                 for conn in self.h2.get(key, ()):
                     if conn.can_take and (conn.settings_received or not conn.active):
                         return conn, conn.streams_opened > 0
@@ -224,18 +224,19 @@ class LoopState:
                     ):
                         conn.no_reuse()
                         raise _no_streams()
-                    if conn.usable and not conn.settings_received and pending is None:
+                    if conn.usable and not conn.settings_received:
                         # Until its first SETTINGS the server's stream limit is
                         # unknown: one stream goes at once, the rest wait for
                         # the real limit rather than open another connection.
-                        pending, own = self._key_waiter(key), True
-                if pending is None:
-                    pending = self.dialing.get(key)
+                        wait_settings = True
+                pending = (
+                    self._key_waiter(key) if wait_settings else self.dialing.get(key)
+                )
                 if pending is not None:
                     try:
                         await waiting(deadline, shield(pending), idle=False)
                     except BaseException:
-                        if own:
+                        if wait_settings:
                             self._waiter_left(key, pending)
                         raise
                     continue
@@ -267,13 +268,14 @@ class LoopState:
                         if not dialed.done():
                             dialed.set_result(None)
                 if isinstance(conn, H2Connection):
+                    if conn.closed:
+                        raise _lost_at_once(conn)
                     self.kinds[key] = "h2"
                     if conn.can_take:
                         return conn, False
-                    if conn.closed:
-                        raise _lost_at_once(conn)
                     continue  # the server's first SETTINGS allow no stream yet
-                self.kinds[key] = "h1"
+                if not conn.closed:
+                    self.kinds[key] = "h1"
                 return conn, False
             await self._wait_for_slot(key, deadline)
 
@@ -323,16 +325,12 @@ class LoopState:
             if conn.closed:
                 conn.on_lost = None
                 self._lost_h2(conn)
-            elif self.closed:
-                conn.abort()
             return conn
         conn.idle_close_after = self.idle_connection_timeout or 0.0
         conn.on_lost = self._lost
         if conn.closed:  # lost between the handshake and here
             conn.on_lost = None
             self._lost(conn)
-        elif self.closed:
-            conn.close()
         return conn
 
     async def _wait_for_slot(self, key: Key, deadline: Deadline) -> None:

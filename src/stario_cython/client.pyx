@@ -1853,18 +1853,30 @@ cdef class H2Stream:
 
     cdef int _on_header(self, const uint8_t* name, size_t nlen, const uint8_t* value, size_t vlen):
         cdef Py_ssize_t limit = self.connection._max_header_bytes
+        cdef Py_ssize_t add
         cdef int status = 0
         cdef size_t i
         self.received = True
         self._moved()
-        self._header_bytes += <Py_ssize_t>(nlen + vlen + H2_FIELD_OVERHEAD)
-        if self._header_bytes > limit:
+        if (
+            nlen > <size_t>(PY_SSIZE_T_MAX - H2_FIELD_OVERHEAD)
+            or vlen > <size_t>(PY_SSIZE_T_MAX - H2_FIELD_OVERHEAD) - nlen
+        ):
             self.failure = (
                 f"The response {'trailers are' if self._trailers else 'head is'} larger "
                 f"than max_header_bytes ({limit} bytes, counted as decoded, with "
                 f"{H2_FIELD_OVERHEAD} bytes per field)"
             )
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
+        add = <Py_ssize_t>nlen + <Py_ssize_t>vlen + H2_FIELD_OVERHEAD
+        if add > limit - self._header_bytes:
+            self.failure = (
+                f"The response {'trailers are' if self._trailers else 'head is'} larger "
+                f"than max_header_bytes ({limit} bytes, counted as decoded, with "
+                f"{H2_FIELD_OVERHEAD} bytes per field)"
+            )
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
+        self._header_bytes += add
         if self._trailers:
             return 0
         if nlen > 0 and name[0] == 58:  # b":"
@@ -1891,6 +1903,10 @@ cdef class H2Stream:
         cdef int status = self._status
         if self._trailers or self.headers is not None:
             return 0
+        if status == 101:
+            self.failure = "The server switched protocols (101), which HTTP/2 forbids"
+            self.connection._reset(self, NGHTTP2_PROTOCOL_ERROR)
+            return -1
         if 100 <= status < 200:
             self._interims += 1
             self._pairs = []
@@ -1946,18 +1962,27 @@ cdef class H2Stream:
         self.closed = True
         self.error_code = code
         if not self.done and self.failure is None:
-            if self._not_sent or (code == NGHTTP2_REFUSED_STREAM and not self.received):
-                self.retry = True
-                self.failure = (
-                    "The server refused the stream (REFUSED_STREAM) before "
-                    "processing the request"
-                    if not self._not_sent else
-                    "The request could not be sent on this connection"
+            if (
+                self._not_sent
+                or (code == NGHTTP2_REFUSED_STREAM and not self.received)
+                or (
+                    conn.goaway
+                    and self.stream_id > conn.goaway_last_id
+                    and not self.received
                 )
+            ):
+                self.retry = True
                 if conn.goaway and self.stream_id > conn.goaway_last_id:
                     self.failure = (
                         "The server is going away (GOAWAY) and did not process "
                         "this request"
+                    )
+                elif self._not_sent:
+                    self.failure = "The request could not be sent on this connection"
+                else:
+                    self.failure = (
+                        "The server refused the stream (REFUSED_STREAM) before "
+                        "processing the request"
                     )
             elif why is not None:
                 self.failure = why
@@ -2151,6 +2176,7 @@ cdef class H2Connection(Ticked):
     cdef readonly bint settings_received
     cdef bint _in_recv
     cdef bint _in_send
+    cdef bint _failing
     cdef bint _writing
     cdef bint _feeding
     cdef bint _writing_paused
@@ -2398,7 +2424,11 @@ cdef class H2Connection(Ticked):
                     n = nghttp2_session_mem_send(self._session, &data)
                     if n < 0:
                         self._in_send = False
-                        self._fail("HTTP/2 connection error: " + (self._last_error or _lib_error(<int>n)))
+                        self._fail(
+                            "HTTP/2 connection error: "
+                            + (self._last_error or _lib_error(<int>n)),
+                            send=False,
+                        )
                         return
                     if n == 0:
                         break
@@ -2439,11 +2469,19 @@ cdef class H2Connection(Ticked):
             pending = self._pending_in.popleft()
             self._feed(pending)
 
-    cdef void _fail(self, object why):
+    cdef void _fail(self, object why, bint send=True):
         """A connection-level error: every stream on it fails with ``why``."""
+        if self._failing:
+            return
+        self._failing = True
         if self.failure is None:
             self.failure = why
-        if self._session != NULL and self.transport is not None and not self.transport.is_closing():
+        if (
+            send
+            and self._session != NULL
+            and self.transport is not None
+            and not self.transport.is_closing()
+        ):
             # nghttp2 may have queued a GOAWAY saying why: try to send it.
             self._in_send = False
             self._flush_now()
@@ -2803,6 +2841,7 @@ cdef class EventReader:
     cdef Py_ssize_t _held      # bytes held for the event: data, type (not the open line)
     cdef Py_ssize_t _event_len
     cdef Py_ssize_t _limit
+    cdef bint _failed
 
     def __cinit__(self, Py_ssize_t limit=DEFAULT_MAX_EVENT_BYTES):
         if limit <= 0:
@@ -2829,6 +2868,8 @@ cdef class EventReader:
         if PyBytes_GET_SIZE(data) == 0:
             return
         with cython.critical_section(self):
+            if self._failed:
+                return
             if self._piece is None:
                 self._piece = data
                 self._pos = 0
@@ -2873,59 +2914,96 @@ cdef class EventReader:
         with cython.critical_section(self):
             self._limit = value
 
+    cdef void _fail_too_large(self) noexcept:
+        self._failed = True
+        self._piece = None
+        self._pos = 0
+        if self._more is not None:
+            self._more.clear()
+            self._more = None
+        if self._line != NULL:
+            PyMem_Free(self._line)
+            self._line = NULL
+        self._line_len = 0
+        self._line_cap = 0
+        self._first = None
+        self._rest = None
+        self._event = ""
+        self._held = 0
+        self._event_len = 0
+        self._bom = -1
+        self._after_cr = False
+
     cdef object _next(self):
         cdef object piece
         cdef const char* p
         cdef Py_ssize_t n, pos, i, after
+        cdef bint trailing_cr
         cdef unsigned char c
         cdef object event
+        if self._failed:
+            raise EventTooLarge(
+                f"A server-sent event is larger than {self._limit} bytes"
+            )
         while self._piece is not None:
             piece = self._piece  # holds the bytes while `p` points into them
             p = PyBytes_AS_STRING(piece)
             n = PyBytes_GET_SIZE(piece)
             pos = self._pos
-            if self._bom >= 0:
-                pos = self._skip_bom(p, n, pos)
-            if self._after_cr and pos < n:
-                self._after_cr = False
-                if p[pos] == 10:
-                    pos += 1
-            while pos < n:
-                i = pos
-                while i < n:
-                    c = <unsigned char>p[i]
-                    if c == 10 or c == 13:
+            try:
+                if self._bom >= 0:
+                    pos = self._skip_bom(p, n, pos)
+                if self._after_cr and pos < n:
+                    self._after_cr = False
+                    if p[pos] == 10:
+                        pos += 1
+                while pos < n:
+                    i = pos
+                    while i < n:
+                        c = <unsigned char>p[i]
+                        if c == 10 or c == 13:
+                            break
+                        i += 1
+                    if i == n:
+                        # The line goes on in the next piece: keep its bytes.
+                        self._keep(p + pos, n - pos)
+                        pos = n
                         break
-                    i += 1
-                if i == n:
-                    # The line goes on in the next piece: keep its bytes.
-                    self._keep(p + pos, n - pos)
-                    pos = n
-                    break
-                if p[i] == 13:
-                    if i + 1 < n:
-                        after = i + 2 if p[i + 1] == 10 else i + 1
+                    trailing_cr = False
+                    if p[i] == 13:
+                        if i + 1 < n:
+                            after = i + 2 if p[i + 1] == 10 else i + 1
+                        else:
+                            after = i + 1
+                            trailing_cr = True
                     else:
                         after = i + 1
+                    if self._line_len:
+                        self._keep(p + pos, i - pos)
+                        try:
+                            event = self._line_done(self._line, self._line_len)
+                        finally:
+                            self._line_len = 0
+                            # The line is done: keep a buffer only while one is open.
+                            PyMem_Free(self._line)
+                            self._line = NULL
+                            self._line_cap = 0
+                    else:
+                        self._check(i - pos)
+                        event = self._line_done(p + pos, i - pos)
+                    if trailing_cr:
                         self._after_cr = True
-                else:
-                    after = i + 1
-                if self._line_len:
-                    self._keep(p + pos, i - pos)
-                    event = self._line_done(self._line, self._line_len)
-                    self._line_len = 0
-                    # The line is done: keep a buffer only while one is open.
-                    PyMem_Free(self._line)
-                    self._line = NULL
-                    self._line_cap = 0
-                else:
-                    self._check(i - pos)
-                    event = self._line_done(p + pos, i - pos)
-                pos = after
-                if event is not None:
-                    self._advance(pos, n)
-                    return event
-            self._advance(pos, n)
+                    pos = after
+                    if event is not None:
+                        self._advance(pos, n)
+                        return event
+                self._advance(pos, n)
+            except EventTooLarge:
+                self._fail_too_large()
+                raise
+            except BaseException:
+                self._advance(pos, n)
+                raise
         return None
 
     cdef inline void _advance(self, Py_ssize_t pos, Py_ssize_t n):
@@ -2954,7 +3032,11 @@ cdef class EventReader:
         return pos
 
     cdef int _check(self, Py_ssize_t more) except -1:
-        if self._held + self._line_len + more > self._limit:
+        if (
+            self._held > self._limit
+            or self._line_len > self._limit - self._held
+            or more > self._limit - self._held - self._line_len
+        ):
             raise EventTooLarge(
                 f"A server-sent event is larger than {self._limit} bytes"
             )
@@ -2969,7 +3051,12 @@ cdef class EventReader:
         if n > PY_SSIZE_T_MAX - self._line_len:
             raise MemoryError()
         if self._line_len + n > self._line_cap:
-            cap = self._line_cap * 2 if self._line_cap else 64
+            if not self._line_cap:
+                cap = 64
+            elif self._line_cap > PY_SSIZE_T_MAX // 2:
+                cap = self._line_len + n
+            else:
+                cap = self._line_cap * 2
             while cap < self._line_len + n:
                 if cap > PY_SSIZE_T_MAX // 2:
                     cap = self._line_len + n

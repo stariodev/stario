@@ -123,7 +123,6 @@ class Node:
         "endpoints",
         "exact",
         "method_not_allowed_handler",
-        "middleware",
         "not_found_custom",
         "not_found_handler",
         "wildcard",
@@ -134,7 +133,6 @@ class Node:
         self.not_found_handler: Handler | None = None
         self.not_found_custom = not_found_custom
         self.method_not_allowed_handler: MethodNotAllowedHandler | None = None
-        self.middleware: tuple[Middleware, ...] = ()
         self.exact: dict[str, Node] = {}
         self.wildcard_name: str | None = None
         self.wildcard: Node | None = None
@@ -151,19 +149,45 @@ def _step_node(node: Node, kind: str, name: str) -> Node | None:
     return node.wildcard if node.wildcard_name == name else None
 
 
-def _collect_path_middleware(
-    tree: Node,
-    path_segments: tuple[Segment, ...],
-) -> list[Middleware]:
-    middlewares: list[Middleware] = list(tree.middleware)
-    current = tree
-    for seg in path_segments:
-        child = _step_node(current, seg.kind, seg.name)
-        if child is None:
-            break
-        current = child
-        middlewares.extend(current.middleware)
-    return middlewares
+def _validate_middleware(
+    middleware: Sequence[Middleware],
+    *,
+    caller: str,
+) -> tuple[Middleware, ...]:
+    if isinstance(middleware, str):
+        raise StarioError(
+            f"{caller} middleware must be a sequence of callables, not a string",
+            context={"prefix": middleware},
+            help_text="Pass middleware callables `(handler) -> handler` in a sequence.",
+        )
+    validated: list[Middleware] = []
+    for mw in middleware:
+        if isinstance(mw, str):
+            if caller == "app.use()":
+                raise StarioError(
+                    "app.use() takes global middleware only; path prefixes are not supported",
+                    context={"prefix": mw},
+                    help_text="Use `app.use(mw)` for global middleware, or `with app.group(mw):` to group routes explicitly.",
+                )
+            if caller == "app.group()":
+                raise StarioError(
+                    "app.group() takes middleware only, not a path prefix",
+                    context={"prefix": mw},
+                    help_text="Keep full paths on each Route and pass middleware to `with app.group(mw):`.",
+                )
+            raise StarioError(
+                f"{caller} middleware must be callable, not a string",
+                context={"prefix": mw},
+                help_text="Pass middleware callables `(handler) -> handler`.",
+            )
+        if not callable(mw):
+            raise StarioError(
+                f"{caller} middleware must be callable",
+                context={"got": type(mw).__name__},
+                help_text="Pass middleware callables `(handler) -> handler`.",
+            )
+        validated.append(mw)
+    return tuple(validated)
 
 
 def _wrap(handler: Handler, middleware: Sequence[Middleware]) -> Handler:
@@ -187,7 +211,13 @@ def _memoized_na(
     def resolve(allowed: frozenset[str]) -> Handler:
         handler = built.get(allowed)
         if handler is None:
-            handler = built[allowed] = _wrap(factory(allowed), middleware)
+            resolved = factory(allowed)
+            wrapped = _wrap(resolved, middleware)
+            if wrapped is not resolved:
+                require_async_handler(
+                    wrapped, what="Composed method-not-allowed handler"
+                )
+            handler = built[allowed] = wrapped
         return handler
 
     return resolve
@@ -356,12 +386,12 @@ class Router:
         """Copy of the three trees with global and per-route middleware folded into every handler."""
         global_mw = self._global_middleware
         return _Composed(
-            self._compose_node(self._path, chain=global_mw),
+            self._compose_node(self._path, chain=global_mw, is_root=True),
             {
-                host: self._compose_node(tree, chain=global_mw)
+                host: self._compose_node(tree, chain=global_mw, is_root=True)
                 for host, tree in self._hosts_exact.items()
             },
-            self._compose_node(self._hosts_param, chain=global_mw),
+            self._compose_node(self._hosts_param, chain=global_mw, is_root=True),
             self._has_param_hosts,
             self._host_routing,
         )
@@ -371,25 +401,25 @@ class Router:
         node: Node,
         *,
         chain: tuple[Middleware, ...] = (),
-        not_found: Handler | None = None,
-        not_found_custom: bool = False,
-        method_na: MethodNotAllowedHandler | None = None,
+        is_root: bool = False,
     ) -> Node:
         """One new `Node` with global middleware and custom 404/405 applied."""
-        if node.not_found_handler is not None:
-            not_found = node.not_found_handler
-            not_found_custom = node.not_found_custom
+        out = Node(not_found_custom=node.not_found_custom)
+        if node.not_found_handler is not None or (is_root and chain):
+            base_nf = node.not_found_handler or default_not_found
+            wrapped_nf = _wrap(base_nf, chain)
+            if wrapped_nf is not base_nf:
+                require_async_handler(wrapped_nf, what="Composed not-found handler")
+            out.not_found_handler = wrapped_nf
         if node.method_not_allowed_handler is not None:
-            method_na = node.method_not_allowed_handler
-
-        out = Node(not_found_custom=not_found_custom)
-        if chain or not_found is not None:
-            out.not_found_handler = _wrap(not_found or default_not_found, chain)
-        if method_na is not None and not chain:
-            out.method_not_allowed_handler = method_na
-        elif chain or method_na is not None:
+            out.method_not_allowed_handler = (
+                _memoized_na(node.method_not_allowed_handler, chain)
+                if chain
+                else node.method_not_allowed_handler
+            )
+        elif is_root and chain:
             out.method_not_allowed_handler = _memoized_na(
-                method_na or method_not_allowed_handler, chain
+                method_not_allowed_handler, chain
             )
         if node.endpoints:
             out.endpoints = {}
@@ -409,26 +439,14 @@ class Router:
                 out.endpoints["HEAD"] = get
 
         for name, child in node.exact.items():
-            out.exact[name] = self._compose_node(
-                child,
-                chain=chain,
-                not_found=not_found,
-                not_found_custom=not_found_custom,
-                method_na=method_na,
-            )
+            out.exact[name] = self._compose_node(child, chain=chain)
         for kind, cname, cnode in (
             ("wildcard", node.wildcard_name, node.wildcard),
             ("catchall", node.catchall_name, node.catchall),
         ):
             if cnode is None or cname is None:
                 continue
-            composed = self._compose_node(
-                cnode,
-                chain=chain,
-                not_found=not_found,
-                not_found_custom=not_found_custom,
-                method_na=method_na,
-            )
+            composed = self._compose_node(cnode, chain=chain)
             if kind == "wildcard":
                 out.wildcard_name = cname
                 out.wildcard = composed
@@ -455,8 +473,17 @@ class Router:
             current = _descend_or_create(current, segment)
         return current
 
+    def _active_group_middleware(self) -> tuple[Middleware, ...]:
+        return tuple(mw for layer in self._group_stack for mw in layer)
+
     def _policy_node(self, pattern: str) -> Node:
         route = Route(pattern)
+        if route.method:
+            raise StarioError(
+                "Policy pattern must not include an HTTP method",
+                context={"pattern": pattern, "method": route.method},
+                help_text="Pass a path or host prefix like '/api' or '//api.example.com/'.",
+            )
         if any(segment.kind == "catchall" for segment in route.host_segments):
             raise StarioError(
                 "Catchall host policy is not supported",
@@ -478,34 +505,24 @@ class Router:
                 "app.use() cannot be called inside `with app.group(...):`",
                 help_text="Register global middleware at the top level, or pass group middleware to `with app.group(...):`.",
             )
-        if middleware and isinstance(middleware[0], str):
-            raise StarioError(
-                "app.use() takes global middleware only; path prefixes are not supported",
-                context={"prefix": middleware[0]},
-                help_text="Use `app.use(mw)` for global middleware, or `with app.group(mw):` to group routes explicitly.",
-            )
-        if not middleware:
+        validated = _validate_middleware(middleware, caller="app.use()")
+        if not validated:
             return self
-        self._global_middleware = self._global_middleware + tuple(middleware)
+        self._global_middleware = self._global_middleware + validated
         self._invalidate_lookup()
         return self
 
     @contextmanager
     def group(self, *middleware: Middleware) -> Generator[None]:
-        """Attach `middleware` to every route registered inside this `with` block.
+        """Attach `middleware` to every route and custom 404/405 registered inside this `with` block.
 
         Groups nest: outer group middleware runs before inner group middleware,
         and both run after global `app.use()` middleware and before per-route
         `middleware=` passed to `app.add()`.
         """
         self._check_frozen()
-        if middleware and isinstance(middleware[0], str):
-            raise StarioError(
-                "app.group() takes middleware only, not a path prefix",
-                context={"prefix": middleware[0]},
-                help_text="Keep full paths on each Route and pass middleware to `with app.group(mw):`.",
-            )
-        self._group_stack.append(tuple(middleware))
+        validated = _validate_middleware(middleware, caller="app.group()")
+        self._group_stack.append(validated)
         try:
             yield
         finally:
@@ -515,7 +532,11 @@ class Router:
         self._check_frozen()
         require_async_handler(handler, what="Not-found handler")
         node = self._policy_node(pattern)
-        node.not_found_handler = handler
+        group_mw = self._active_group_middleware()
+        wrapped = _wrap(handler, group_mw)
+        if wrapped is not handler:
+            require_async_handler(wrapped, what="Composed not-found handler")
+        node.not_found_handler = wrapped
         node.not_found_custom = True
         self._invalidate_lookup()
 
@@ -525,14 +546,21 @@ class Router:
         handler: MethodNotAllowedHandler,
     ) -> None:
         self._check_frozen()
+        if not callable(handler):
+            raise StarioError(
+                "Method-not-allowed handler must be callable",
+                context={"got": type(handler).__name__},
+                help_text="Register a factory `(allowed: frozenset[str]) -> Handler`.",
+            )
 
         def checked(allowed: frozenset[str]) -> Handler:
             resolved = handler(allowed)
             require_async_handler(resolved, what="Method-not-allowed handler")
             return resolved
 
+        group_mw = self._active_group_middleware()
         self._policy_node(pattern).method_not_allowed_handler = _memoized_na(
-            checked, ()
+            checked, group_mw
         )
         self._invalidate_lookup()
 
@@ -545,6 +573,7 @@ class Router:
     ) -> None:
         self._check_frozen()
         require_async_handler(handler)
+        route_mw = _validate_middleware(middleware, caller="app.add()")
         if route is EMPTY_ROUTE:
             raise StarioError("Cannot register the unmatched route")
         if not route.method:
@@ -563,8 +592,8 @@ class Router:
                 context={"method": method, "target": route.target},
             )
 
-        group_mw = tuple(mw for layer in self._group_stack for mw in layer)
-        combined_mw = (*group_mw, *middleware)
+        group_mw = self._active_group_middleware()
+        combined_mw = (*group_mw, *route_mw)
         endpoint = Endpoint(handler=handler, route=route, middleware=combined_mw)
         if current.endpoints is None:
             current.endpoints = {method: endpoint}

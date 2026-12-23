@@ -17,11 +17,12 @@ import asyncio
 from stario import serve
 from stario.http.bootstrap import bootstrap_run
 from stario.http.compression import CompressionConfig
-from stario.http.config import RequestPolicy, ServerConfig, server_config_from_env
+from stario.http.config import RequestPolicy, ServerConfig
 from stario.http.redirect import normalized_location
 from stario.http.server import Server
 
-asyncio.run(serve(bootstrap))
+config = ServerConfig.from_env()
+asyncio.run(serve(bootstrap, config=config))
 ```
 
 Outside calls live in `stario.http.client` (`Client`, `Transport`).

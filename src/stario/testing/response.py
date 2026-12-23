@@ -103,9 +103,10 @@ class TestStreamResponse(Response):
 
     Use `body`, `iter_bytes`, `iter_lines` or `iter_events` (WHATWG SSE rules)
     to read the body as the handler writes it. Leaving the `stream` context
-    hangs up the connection (the handler sees `c.disconnected`) and waits for
-    the handler to finish, up to the request's deadline; a handler still running
-    then is cancelled.
+    hangs up the connection (the handler sees `c.disconnected`) and waits up
+    to `DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT` (5 s, cut to the request's deadline
+    if shorter) for the handler to finish; a handler still running then is
+    cancelled.
     """
 
     __test__ = False

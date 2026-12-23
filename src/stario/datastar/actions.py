@@ -19,12 +19,12 @@ from a cache.
 `include=` / `exclude=` take a list of signal paths (each matches itself and
 its children) or a `str` regex. An `exclude=` never lets a local `_` signal
 leave the browser. Retry times are durations with a unit: `"2s"`.
-Datastar Pro actions (`clipboard`, `intl`, `fit`) say so in their docstring.
+Datastar Pro actions (`clipboard`, `intl`, `fit`) live in `stario.datastar.pro`.
 """
 
 import math
 from collections.abc import Mapping
-from typing import Any, Literal, TypedDict, Unpack, cast
+from typing import Literal, TypedDict, Unpack, cast
 
 from stario.exceptions import StarioError
 from stario_cython.markup import (
@@ -52,9 +52,6 @@ _FETCH = fragment_cache()
 ContentType = Literal["json", "form"]
 RequestCancellation = Literal["auto", "cleanup", "disabled"]
 Retry = Literal["auto", "error", "always", "never"]
-IntlType = Literal[
-    "datetime", "number", "pluralRules", "relativeTime", "list", "displayNames"
-]
 
 
 class FetchOptions(TypedDict, total=False):
@@ -96,17 +93,6 @@ def _js_number(option: str, value: object, *, integer: bool = False) -> str:
         + f", not {value_type.__name__}",
         context={"option": option, "value": repr(value)[:100]},
     )
-
-
-def _quote_strings(value: Any) -> Any:
-    """`value` with every str, at any depth, as a JS string literal."""
-    if isinstance(value, str):
-        return string_literal(value)
-    if isinstance(value, dict):
-        return {k: _quote_strings(v) for k, v in cast(dict[Any, Any], value).items()}
-    if isinstance(value, (list, tuple)):
-        return [_quote_strings(v) for v in cast(list[Any], value)]
-    return value
 
 
 def _frozen(value: object) -> object:

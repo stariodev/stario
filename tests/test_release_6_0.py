@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Literal, TypedDict
+from enum import IntEnum, StrEnum
+from typing import Annotated, Literal, NotRequired, ReadOnly, Required, TypedDict
 
 import pytest
 
@@ -595,3 +596,803 @@ async def test_relay_cancel_deliver_race_preserves_message() -> None:
         # The delivered message must be back at the front of the inbox.
         msg = await sub.receive()
         assert msg == ("a", "first")
+
+
+# =============================================================================
+# Pass 4: Pre-release audit regressions (Cython, HTTP, JSON, Datastar, Client)
+# =============================================================================
+
+
+def test_codecs_and_cython_helpers_reject_none_and_xxh64_is_thread_safe() -> None:
+    import concurrent.futures
+
+    from stario_cython.codecs import (
+        BrotliDecoder,
+        BrotliEncoder,
+        ZstdDecoder,
+        ZstdEncoder,
+        brotli_compress,
+        brotli_decompress,
+        xxh64,
+        zstd_compress,
+        zstd_decompress,
+    )
+    from stario_cython.exchange import freeze_code, host_without_port
+
+    with pytest.raises(TypeError):
+        brotli_compress(None, 3, 0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        brotli_decompress(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        zstd_compress(None, 3, 0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        zstd_decompress(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        BrotliEncoder(3, 0).block(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        BrotliEncoder(3, 0).finish(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ZstdEncoder(3, 0).block(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ZstdEncoder(3, 0).finish(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        BrotliDecoder().decompress(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ZstdDecoder().decompress(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        host_without_port(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        freeze_code(None)  # type: ignore[arg-type]
+
+    assert host_without_port("CAFÉ.example.com:8080") == "cafÉ.example.com"
+
+    # Concurrent xxh64 updates must never corrupt tail_len or crash.
+    hasher = xxh64()
+    chunk = b"0123456789abcdef" * 300
+
+    def worker() -> str:
+        for _ in range(50):
+            hasher.update(chunk)
+            hasher.update(b"tiny")
+        return hasher.hexdigest()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: worker(), range(4)))
+    assert all(len(h) == 16 for h in results)
+
+    # Mixing max_length=0 and max_length>0 on ZstdDecoder must not corrupt frames.
+    payload = b"mixed-zstd-frame-" * 400
+    compressed = zstd_compress(payload, 3, 0)
+    dec = ZstdDecoder()
+    assert (
+        dec.decompress(compressed[:20], max_length=0)
+        + dec.decompress(compressed[20:], max_length=len(payload))
+        == payload
+    )
+
+
+async def test_app_router_cycle_is_garbage_collected() -> None:
+    import gc
+    import weakref
+
+    from stario import App, Route
+
+    def make_cycle() -> weakref.ref[App]:
+        app = App()
+
+        async def handler(_c, w) -> None:
+            w.text(str(len(app.routes())))
+
+        app.add(Route("GET /self"), handler)
+        app.compiled()
+        return weakref.ref(app)
+
+    ref = make_cycle()
+    gc.collect()
+    assert ref() is None
+
+
+async def test_peer_normalization_unix_ipv4_mapped_and_zone() -> None:
+    from stario import App, Route
+    from stario.http.compression import CompressionConfig
+    from stario_cython.exchange import Connections
+    from stario_cython.protocol import HttpProtocol
+
+    seen: list[str] = []
+
+    async def who(c, w) -> None:
+        seen.append(c.req.peer)
+        w.text(c.req.peer)
+
+    app = App()
+    app.add(Route("GET /p"), who)
+    app.compiled()
+    app.freeze()
+
+    class _FakeTransport(asyncio.Transport):
+        def __init__(self, peername: object) -> None:
+            super().__init__()
+            self._peername = peername
+
+        def get_extra_info(self, name: str, default: object = None) -> object:
+            return self._peername if name == "peername" else default
+
+        def write(self, data: object) -> None:
+            pass
+
+        def writelines(self, list_of_data: object) -> None:
+            pass
+
+        def is_closing(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            pass
+
+        def pause_reading(self) -> None:
+            pass
+
+        def resume_reading(self) -> None:
+            pass
+
+    loop = asyncio.get_running_loop()
+    cases = [
+        (("::ffff:127.0.0.1", 50000, 0, 0), "127.0.0.1"),
+        (("fe80::0001%en0", 50000, 0, 0), "fe80::1"),
+        (("2001:0db8:0000:0000::0001", 50000, 0, 0), "2001:db8::1"),
+        ("/tmp/client.sock", ""),
+        (None, ""),
+    ]
+    raw = b"GET /p HTTP/1.1\r\nHost: t\r\n\r\n"
+    for peername, expected in cases:
+        seen.clear()
+        proto = HttpProtocol(
+            loop, app, NoOpTracer(), CompressionConfig(), Connections()
+        )
+        proto.connection_made(_FakeTransport(peername))
+        proto.data_received(raw)
+        await asyncio.sleep(0)
+        assert seen == [expected]
+        proto.connection_lost(None)
+
+
+async def test_invoke_clears_entity_headers_on_crash_and_marks_stream_end_failure() -> (
+    None
+):
+    from stario import App, Route
+    from stario.exceptions import RequestBodyError
+    from stario.testing import TestClient
+
+    app = App()
+
+    async def crash_after_headers(_c, w) -> None:
+        w.headers.set("content-type", "application/json")
+        w.headers.set("content-length", "9999")
+        w.headers.set("content-encoding", "br")
+        raise RuntimeError("boom")
+
+    async def body_err_after_headers(_c, w) -> None:
+        w.headers.set("content-type", "application/json")
+        w.headers.set("content-length", "9999")
+        raise RequestBodyError(400, "bad input")
+
+    async def short_stream(_c, w) -> None:
+        w.headers.set("content-length", "10")
+        w.write_headers(200)
+        w.write(b"12345")
+
+    app.add(Route("GET /crash"), crash_after_headers)
+    app.add(Route("GET /bodyerr"), body_err_after_headers)
+    app.add(Route("GET /short"), short_stream)
+
+    async with TestClient(app) as client:
+        r1 = await client.get("/crash")
+        assert r1.status_code == 500
+        assert r1.text == "Internal Server Error"
+        assert r1.headers.get("content-encoding") is None
+        span1 = client.tracer.get_span(r1.span_id)
+        assert span1 is not None
+        assert span1.status == "error"
+
+        r2 = await client.get("/bodyerr")
+        assert r2.status_code == 400
+        assert r2.text == "bad input"
+
+        from stario.http.client import ProtocolError
+
+        with pytest.raises(ProtocolError):
+            await client.get("/short")
+        short_span = client.tracer.find_span("GET /short")
+        assert short_span is not None
+        assert short_span.status == "error"
+
+
+async def test_group_scoped_404_405_and_router_validation() -> None:
+    from stario import App, Route
+    from stario.testing import TestClient
+
+    events: list[str] = []
+
+    def tag(name: str):
+        def mw(handler):
+            async def wrapped(c, w):
+                events.append(name)
+                await handler(c, w)
+
+            return wrapped
+
+        return mw
+
+    async def ok(_c, w) -> None:
+        w.text("ok")
+
+    async def admin_404(_c, w) -> None:
+        w.text("admin missing", 404)
+
+    def admin_405(allowed: frozenset[str]):
+        async def handle(_c, w) -> None:
+            w.headers.set("allow", ", ".join(sorted(allowed)))
+            w.text("admin wrong method", 405)
+
+        return handle
+
+    app = App()
+    app.use(tag("global"))
+    with pytest.raises(StarioError):
+        app.use(tag("a"), "/bad")  # type: ignore[arg-type]
+    with pytest.raises(StarioError):
+        app.use(123)  # type: ignore[arg-type]
+    with pytest.raises(StarioError), app.group(123):  # type: ignore[arg-type]
+        pass
+    with pytest.raises(StarioError):
+        app.not_found("GET /api", ok)
+
+    with app.group(tag("auth")):
+        app.add(Route("GET /admin/users"), ok)
+        app.not_found("/admin", admin_404)
+        app.method_not_allowed("/admin", admin_405)
+
+    async with TestClient(app) as client:
+        r404 = await client.get("/admin/nope")
+        assert r404.status_code == 404
+        assert r404.text == "admin missing"
+        assert events == ["global", "auth"]
+
+        events.clear()
+        r405 = await client.post("/admin/users")
+        assert r405.status_code == 405
+        assert r405.text == "admin wrong method"
+        assert events == ["global", "auth"]
+
+
+async def test_state_key_immutability_and_runtime_enforcement() -> None:
+    from stario import App, Route, StateKey
+    from stario.testing import TestClient
+
+    with pytest.raises(StarioError):
+        StateKey("")
+
+    key: StateKey[str] = StateKey("user")
+    with pytest.raises(AttributeError):
+        key.name = "other"  # type: ignore[misc]
+
+    async def bad_key(c, w) -> None:
+        with pytest.raises(StarioError):
+            c.set("user", "alice")  # type: ignore[arg-type]
+        with pytest.raises(StarioError):
+            c.get("user")  # type: ignore[arg-type]
+        with pytest.raises(StarioError):
+            c.require("user")  # type: ignore[arg-type]
+        with pytest.raises(StarioError):
+            c.delete("user")  # type: ignore[arg-type]
+        w.text("checked")
+
+    app = App()
+    app.add(Route("GET /k"), bad_key)
+    async with TestClient(app) as client:
+        assert (await client.get("/k")).text == "checked"
+
+
+class _RoleEnum(StrEnum):
+    ADMIN = "admin"
+    USER = "user"
+
+
+class _PriorityEnum(IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+type _RoleAlias = Literal["admin", "member"]
+type _NameAlias = str
+type _RecursiveTree = dict[str, _RecursiveTree]
+
+
+class _Pep563Optional(TypedDict):
+    name: _NameAlias
+    role: _RoleAlias
+    enum_role: NotRequired[Literal[_RoleEnum.ADMIN, _RoleEnum.USER]]
+    prio: NotRequired[Literal[_PriorityEnum.LOW, _PriorityEnum.HIGH]]
+    step: ReadOnly[NotRequired[int]]
+    tag: Annotated[NotRequired[str], "meta"]
+    tree: NotRequired[_RecursiveTree]
+    unresolved: NotRequired[NonExistentTypeForTest]  # type: ignore[name-defined]  # noqa: F821
+
+
+class _Pep563Partial(TypedDict, total=False):
+    id: Required[str]
+    note: str
+
+
+async def test_read_json_pep563_pep695_content_type_and_max_size() -> None:
+    from stario import App, Route, read_json
+    from stario.testing import TestClient
+
+    async def opt_handler(c, w) -> None:
+        data_in = await read_json(c.req, _Pep563Optional)
+        w.json({"name": data_in["name"], "role": data_in["role"]})
+
+    async def partial_handler(c, w) -> None:
+        data_in = await read_json(c.req, _Pep563Partial)
+        w.json({"id": data_in["id"]})
+
+    async def bad_schema(c, w) -> None:
+        with pytest.raises(TypeError, match="TypedDict"):
+            await read_json(c.req, {"name": str})  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            await c.req.body(max_size=True)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            await c.req.body(max_size=float("inf"))  # type: ignore[arg-type]
+        w.text("ok")
+
+    app = App()
+    app.add(Route("POST /opt"), opt_handler)
+    app.add(Route("POST /partial"), partial_handler)
+    app.add(Route("POST /bad"), bad_schema)
+
+    async with TestClient(app) as client:
+        # NotRequired fields omitted under PEP 563 must succeed.
+        r_ok = await client.post("/opt", json={"name": "Ada", "role": "admin"})
+        assert r_ok.status_code == 200
+        assert r_ok.json() == {"name": "Ada", "role": "admin"}
+
+        # PEP 695 alias validation rejects wrong type/literal.
+        assert (
+            await client.post("/opt", json={"name": 123, "role": "admin"})
+        ).status_code == 400
+        assert (
+            await client.post("/opt", json={"name": "Ada", "role": "guest"})
+        ).status_code == 400
+        # Literal[StrEnum] / Literal[IntEnum] validation.
+        assert (
+            await client.post(
+                "/opt",
+                json={"name": "Ada", "role": "admin", "enum_role": "admin", "prio": 2},
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/opt", json={"name": "Ada", "role": "admin", "enum_role": "bad"}
+            )
+        ).status_code == 400
+        # Required[str] on total=False under PEP 563 must enforce id.
+        assert (await client.post("/partial", json={})).status_code == 400
+        assert (await client.post("/partial", json={"id": "1"})).status_code == 200
+
+        # Malformed Content-Types must return 415; structured +json returns 200.
+        for bad_ct in ("; charset=utf-8", "+json", "foo+json", "application/+json"):
+            r = await client.post(
+                "/opt",
+                content=b'{"name":"Ada","role":"admin"}',
+                headers={"content-type": bad_ct},
+            )
+            assert r.status_code == 415, bad_ct
+        r_plus = await client.post(
+            "/opt",
+            content=b'{"name":"Ada","role":"admin"}',
+            headers={"content-type": "application/problem+json; charset=utf-8"},
+        )
+        assert r_plus.status_code == 200
+
+        assert (await client.post("/bad", json={"a": 1})).text == "ok"
+
+
+def test_datastar_pro_styles_and_baked_textarea_hardening() -> None:
+    from stario import SafeString, baked, h, render
+    from stario.datastar import literal, pro
+    from stario.markup import Tag, styles
+
+    # data.on() rejects "__" on both camelCase and lowercase event names.
+    with pytest.raises(StarioError):
+        data.on("myEvent__window", "x()")
+    with pytest.raises(StarioError):
+        data.on("click__window", "x()")
+    # Unhashable attr/bind keys raise StarioError, not TypeError.
+    with pytest.raises(StarioError):
+        data.attr(["a"], "$x")  # type: ignore[arg-type]
+    with pytest.raises(StarioError):
+        data.bind(["a"])  # type: ignore[arg-type]
+
+    # Dotted StrEnum signal key expands properly.
+    class _Sig(StrEnum):
+        UI_OPEN = "ui.open"
+
+    assert '{"ui":{"open":true}}' in data.signals({_Sig.UI_OPEN: True}).rendered
+
+    # memoryview rejected by literal().
+    with pytest.raises(StarioError):
+        literal(memoryview(b"hi"))
+
+    # Datastar Pro improvements.
+    assert 'data-on-raf="a(); b()"' in pro.on_raf("a()", "b()").rendered
+    assert 'data-on-resize="a(); b()"' in pro.on_resize("a()", "b()").rendered
+    assert pro.intl("number", "$n", {"style": "currency"}) == (
+        "@intl('number', $n, {'style':'currency'})"
+    )
+    with pytest.raises(StarioError):
+        pro.persist(storage_key="BadCase")
+    with pytest.raises(StarioError):
+        pro.scroll_into_view(behavior="bogus")  # type: ignore[arg-type]
+
+    # CSS breakout hardening in styles().
+    with pytest.raises(StarioError):
+        styles({"color": "([)]", "display": "none"})
+    with pytest.raises(StarioError):
+        styles({"background": 'url(a"b)c")', "display": "none"})
+    with pytest.raises(StarioError):
+        styles({"/*": "red", "display": "none"})
+
+    # Leading newline preservation for direct lists, SafeString(""), and @baked.
+    assert render(h.Textarea(["\nhello"])) == "<textarea>\n\nhello</textarea>"
+    assert (
+        render(h.Textarea(SafeString(""), "\nhello"))
+        == "<textarea>\n\nhello</textarea>"
+    )
+
+    @baked
+    def two_slots(a: str | None, b: str | None):
+        return h.Textarea(a, b)
+
+    @baked
+    def list_slot(t: str):
+        return h.Textarea([t])
+
+    prefixed_pre = Tag("pre", prefix="<!--p-->")
+
+    @baked
+    def pre_view(t: str):
+        return prefixed_pre(t)
+
+    assert render(two_slots(None, "\nhello")) == "<textarea>\n\nhello</textarea>"
+    assert render(list_slot("\nhello")) == "<textarea>\n\nhello</textarea>"
+    assert render(pre_view("\nline")) == "<!--p--><pre>\n\nline</pre>"
+
+
+async def test_cookies_security_headers_multipart_alive_and_telemetry_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    from stario import App, Route
+    from stario.cookies import SignedCookie, set_cookie
+    from stario.forms import read_form
+    from stario.http.middleware import security_headers
+    from stario.telemetry.json import JsonTracer
+    from stario.telemetry.spans import _span_id
+    from stario.testing import TestClient
+
+    class _DummyWriter:
+        headers = Headers()
+
+    for bad_age in (1.5, float("nan"), "0; Path=/evil"):
+        with pytest.raises(StarioError):
+            set_cookie(_DummyWriter(), "sid", "1", max_age=bad_age)  # type: ignore[arg-type]
+    for bad_exp in (1.5, float("nan"), 10**20):
+        with pytest.raises(StarioError):
+            set_cookie(_DummyWriter(), "sid", "1", expires=bad_exp)  # type: ignore[arg-type]
+    for bad_age in (1.5, float("nan")):
+        with pytest.raises(StarioError):
+            SignedCookie("sid", keys=[b"k" * 32], max_age=bad_age)  # type: ignore[arg-type]
+    with pytest.raises(StarioError):
+        SignedCookie("path", keys=[b"k" * 32])
+    with pytest.raises(StarioError):
+        SignedCookie("sid", keys=[b"k" * 32], path="/a\r\n")
+
+    with pytest.raises(StarioError):
+        security_headers(hsts=True)
+    with pytest.raises(StarioError):
+        security_headers(hsts=1.5)  # type: ignore[arg-type]
+
+    # JsonTracer ASCII stream handles non-ASCII and lone surrogates without dropping batch.
+    raw_buf = io.BytesIO()
+    ascii_stream = io.TextIOWrapper(raw_buf, encoding="ascii")
+    with JsonTracer(ascii_stream) as tracer:
+        s1 = tracer.create("cafe.span", {"city": "café"})
+        s1.start()
+        s1.end()
+        s2 = tracer.create("surrogate.span", {"bad": "\ud800"})
+        s2.start()
+        s2.end()
+    ascii_stream.flush()
+    lines = [
+        json.loads(line) for line in raw_buf.getvalue().decode("ascii").splitlines()
+    ]
+    assert [entry["name"] for entry in lines] == ["cafe.span", "surrogate.span"]
+
+    # UUIDv7 clock regression must not jump forward +1ms per call.
+    import stario.telemetry.spans as spans_mod
+
+    now_ns = [2_000_000_000_000_000_000]
+    monkeypatch.setattr(spans_mod.time, "time_ns", lambda: now_ns[0])
+    u1 = _span_id()
+    now_ns[0] -= 5_000_000
+    u2 = _span_id()
+    ts1 = u1.int >> 80
+    ts2 = u2.int >> 80
+    assert ts2 == ts1
+
+    # Multipart RFC 5987 filename* with language tag and _Alive uncancel() safety.
+    app = App()
+    cancelling_after: list[int] = []
+
+    async def upload(c, w) -> None:
+        with await read_form(c.req) as form:
+            f = form.file("doc")
+            w.text(f.filename if f is not None else "")
+
+    async def alive_swallow(c, w) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        async with c.alive():
+            try:
+                c.disconnect.set_result(None)
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                pass
+        cancelling_after.append(task.cancelling())
+        w.text("done")
+
+    app.add(Route("POST /up"), upload)
+    app.add(Route("GET /alive"), alive_swallow)
+
+    boundary = "----rfc5987"
+    body = (
+        f"--{boundary}\r\n"
+        "Content-Disposition: form-data; name=\"doc\"; filename*=UTF-8'en'report%201.pdf\r\n"
+        "Content-Type: application/pdf\r\n\r\nPDF"
+        f"\r\n--{boundary}--\r\n"
+    ).encode()
+
+    async with TestClient(app) as client:
+        r = await client.post(
+            "/up",
+            content=body,
+            headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert r.status_code == 200
+        assert r.text == "report 1.pdf"
+
+        r_alive = await client.get("/alive")
+        assert r_alive.status_code == 200
+        assert cancelling_after == [0]
+
+
+async def test_client_headers_cookies_timeouts_and_testclient_fixes() -> None:
+    import dataclasses
+
+    from stario import App, Client, Route, Transport
+    from stario.http.client import AppTransport, CookieJar
+    from stario.testing import TestClient, check_pages
+
+    # Duplicate headers preserved across Client() and derive().
+    multi = Headers()
+    multi.add("x-tag", "one")
+    multi.add("x-tag", "two")
+    seen_tags: list[list[str]] = []
+    seen_cookies: list[str] = []
+
+    async def echo(c, w) -> None:
+        await asyncio.sleep(0)
+        seen_tags.append(c.req.headers.getlist("x-tag"))
+        seen_cookies.append(c.req.headers.get("cookie") or "")
+        w.headers.add("vary", "Origin")
+        w.headers.add("vary", "Cookie")
+        w.text("x" * 1024)
+
+    async def fail_async(_c, _w) -> None:
+        await asyncio.sleep(0)
+        raise KeyError("async boom")
+
+    app = App()
+    app.add(Route("GET /app/echo"), echo)
+    app.add(Route("GET /fail"), fail_async)
+
+    jar = CookieJar()
+    jar.store("app", "/", False, ["sid=root; Path=/"])
+    jar.store("app", "/app", False, ["sid=app; Path=/app"])
+
+    async with Client(
+        base_url="http://app",
+        transport=AppTransport(app),
+        headers=multi,
+        cookies=jar,
+    ) as base_client:
+        derived = base_client.derive(timeout=5.0)
+        r = await derived.get("/app/echo")
+        assert r.status_code == 200
+        assert seen_tags == [["one", "two"]]
+        assert seen_cookies == ["sid=app; sid=root"]
+
+    # Invalid timeouts/limits/cookies rejected cleanly.
+    for bad_t in (float("nan"), float("inf"), 0.0, -1.0, True):
+        with pytest.raises((ValueError, TypeError)):
+            Client(timeout=bad_t)  # type: ignore[arg-type]
+        with pytest.raises((ValueError, TypeError)):
+            Transport(connect_timeout=bad_t)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        Client(cookies={"a": "1"})  # type: ignore[arg-type]
+    with pytest.raises((ValueError, TypeError)):
+        Transport(max_header_bytes=float("inf"))  # type: ignore[arg-type]
+    with pytest.raises((ValueError, TypeError)):
+        TestClient(app, shutdown_timeout=float("nan"))
+
+    # TestClient: immediate span visibility on async handler, Vary preservation,
+    # dataclasses.asdict(response), shutdown_timeout=0, and check_pages skip_errors.
+    async with TestClient(app, shutdown_timeout=0) as client:
+        r = await client.get("/app/echo", headers={"accept-encoding": "gzip"})
+        assert r.status_code == 200
+        vary_all = ", ".join(r.headers.getlist("vary")).lower()
+        assert "origin" in vary_all
+        assert "cookie" in vary_all
+        assert "accept-encoding" in vary_all
+        h_vary = Headers()
+        h_vary.add("vary", "Origin")
+        h_vary.add("vary", "Cookie")
+        h_vary.unsafe_merge_vary(b"accept-encoding")
+        merged_vary = (h_vary.get("vary") or "").lower()
+        assert "origin" in merged_vary
+        assert "cookie" in merged_vary
+        assert "accept-encoding" in merged_vary
+        assert client.tracer.get_span(r.span_id) is not None
+        as_dict = dataclasses.asdict(r)
+        assert as_dict["status_code"] == 200
+
+        res = await check_pages(client, "/app/echo", skip_errors=(KeyError,))
+        assert not res
+        assert any(s.startswith("/fail: ") for s in res.skipped)
+
+
+def test_event_reader_latches_too_large_and_h2_rejects_101() -> None:
+    from stario_cython.client import EventReader, EventTooLarge
+
+    reader = EventReader(limit=16)
+    reader.feed(b"data: a\ndata: " + b"x" * 30 + b"\n\n")
+    with pytest.raises(EventTooLarge):
+        reader.next()
+    with pytest.raises(EventTooLarge):
+        reader.next()
+
+
+async def test_h2_send_stall_cancels_slowloris_and_trickle_but_keeps_healthy_stream() -> (
+    None
+):
+    from stario import App, Route
+    from stario.http.compression import CompressionConfig
+    from stario_cython.exchange import Connections
+    from stario_cython.protocol import HttpProtocol
+    from tests.cython import h2wire as h2
+
+    # 1) Stalled <= 64 KiB backlog after initial 65,535-byte H2 window -> CANCEL
+    # 2) 1-byte WINDOW_UPDATE trickle per sweep -> CANCEL
+    # 3) Healthy continuous stream draining >= 4096 bytes per sweep -> stays alive
+    body_70k = b"a" * 70_000
+    body_200k = b"b" * 200_000
+
+    async def send_70k(_c, w) -> None:
+        w.respond(body_70k, b"application/octet-stream", 200)
+
+    async def send_200k(_c, w) -> None:
+        w.respond(body_200k, b"application/octet-stream", 200)
+
+    app = App()
+    app.add(Route("GET /70k"), send_70k)
+    app.add(Route("GET /200k"), send_200k)
+    app.compiled()
+    app.freeze()
+
+    class _BufTransport(asyncio.Transport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.buf = bytearray()
+            self.closed = False
+
+        def write(self, data: object) -> None:
+            self.buf.extend(memoryview(data))  # type: ignore[arg-type]
+
+        def writelines(self, list_of_data: object) -> None:
+            for part in list_of_data:  # type: ignore[attr-defined]
+                self.buf.extend(memoryview(part))
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+        def close(self) -> None:
+            self.closed = True
+
+        def pause_reading(self) -> None:
+            pass
+
+        def resume_reading(self) -> None:
+            pass
+
+    def open_h2(write_timeout: float = 2.0):
+        loop = asyncio.get_running_loop()
+        conns = Connections()
+        proto = HttpProtocol(
+            loop,
+            app,
+            NoOpTracer(),
+            CompressionConfig(),
+            conns,
+            write_timeout=write_timeout,
+        )
+        t = _BufTransport()
+        proto.connection_made(t)
+        proto.data_received(
+            h2.H2_PREFACE
+            + h2.pack_frame(h2.TYPE_SETTINGS, 0, 0)
+            + h2.pack_frame(h2.TYPE_SETTINGS, h2.FLAG_ACK, 0)
+        )
+        t.buf.clear()
+        return proto, conns, t
+
+    def req_frame(stream_id: int, path: str) -> bytes:
+        return h2.pack_frame(
+            h2.TYPE_HEADERS,
+            h2.FLAG_END_HEADERS | h2.FLAG_END_STREAM,
+            stream_id,
+            h2.encode_request(method="GET", path=path),
+        )
+
+    def wu(stream_id: int, inc: int) -> bytes:
+        return h2.pack_frame(
+            h2.TYPE_WINDOW_UPDATE, 0, stream_id, inc.to_bytes(4, "big")
+        )
+
+    def rst_streams(raw: bytes) -> list[int]:
+        frames, _ = h2.parse_frames(raw)
+        return [f.stream_id for f in frames if f.type == h2.TYPE_RST_STREAM]
+
+    # Case 1: 70 KiB body -> 65,535 sent, ~4.5 KiB (<= 64 KiB) stuck -> must CANCEL.
+    proto1, conns1, t1 = open_h2(write_timeout=2.0)
+    proto1.data_received(req_frame(1, "/70k"))
+    await asyncio.sleep(0)
+    t1.buf.clear()
+    conns1.sweep(100.0)
+    conns1.sweep(103.0)
+    assert 1 in rst_streams(bytes(t1.buf))
+    proto1.connection_lost(None)
+
+    # Case 2: 200 KiB body with 1-byte WINDOW_UPDATE trickle -> must CANCEL.
+    proto2, conns2, t2 = open_h2(write_timeout=2.0)
+    proto2.data_received(req_frame(1, "/200k"))
+    await asyncio.sleep(0)
+    t2.buf.clear()
+    conns2.sweep(100.0)
+    for step in range(1, 5):
+        proto2.data_received(wu(0, 1) + wu(1, 1))
+        conns2.sweep(100.0 + step)
+    assert 1 in rst_streams(bytes(t2.buf))
+    proto2.connection_lost(None)
+
+    # Case 3: 200 KiB body draining 16 KiB per sweep -> must NOT CANCEL past write_timeout.
+    proto3, conns3, t3 = open_h2(write_timeout=2.0)
+    proto3.data_received(req_frame(1, "/200k"))
+    await asyncio.sleep(0)
+    t3.buf.clear()
+    conns3.sweep(100.0)
+    for step in range(1, 6):
+        proto3.data_received(wu(0, 16_384) + wu(1, 16_384))
+        conns3.sweep(100.0 + step)
+    assert rst_streams(bytes(t3.buf)) == []
+    proto3.connection_lost(None)

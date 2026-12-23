@@ -711,6 +711,8 @@ async def _stream(writer: Writer, fd: int, start: int, length: int) -> None:
     offset = start
     remaining = length
     while remaining:
+        if writer.disconnected:
+            return
         chunk = await _read_span(fd, min(STREAM_SPAN, remaining), offset)
         if not chunk:
             break

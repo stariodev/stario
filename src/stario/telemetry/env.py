@@ -60,6 +60,16 @@ def _load_symbol(spec: str, *, label: str) -> object:
     return current
 
 
+def _stdout_is_tty() -> bool:
+    stdout = sys.stdout
+    if stdout is None:
+        return False
+    try:
+        return bool(stdout.isatty())
+    except OSError, ValueError:
+        return False
+
+
 def tracer_from_env() -> Tracer:
     """Read `STARIO_TRACER` and optional `STARIO_TRACERS_*` settings.
 
@@ -73,7 +83,7 @@ def tracer_from_env() -> Tracer:
     builtin = effective.lower()
     try:
         if builtin == "auto":
-            if sys.stdout.isatty():
+            if _stdout_is_tty():
                 return _tty_tracer_from_env()
             from .json import json_tracer_from_env
 

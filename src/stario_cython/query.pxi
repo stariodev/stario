@@ -305,12 +305,18 @@ cdef class ParsedQuery:
 
     cdef int _grow_params(self, Py_ssize_t need) except -1:
         cdef Py_ssize_t cap = self._pcap
+        cdef Py_ssize_t max_cap = PY_SSIZE_T_MAX // <Py_ssize_t>sizeof(RawQueryParam)
         cdef void* p
         if cap >= need:
             return 0
+        if need > max_cap:
+            raise MemoryError()
         if cap == 0:
             cap = QUERY_PARAM_INIT
         while cap < need:
+            if cap > max_cap // 2:
+                cap = need
+                break
             cap *= 2
         if self._params == NULL:
             p = PyMem_Malloc(<size_t>cap * sizeof(RawQueryParam))

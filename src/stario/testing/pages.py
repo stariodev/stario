@@ -32,6 +32,7 @@ first to check those pages.
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from html.parser import HTMLParser
@@ -39,8 +40,9 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from stario.testing.client import TestClient
-    from stario.testing.response import TestStreamResponse
 
 type SkipErrors = Iterable[type[BaseException]]
 type PageCheck = Callable[[TestClient, str, HtmlPage], Awaitable[list[str]]]
@@ -109,9 +111,9 @@ def _duplicate_ids(url: str, page: HtmlPage) -> list[str]:
     return found
 
 
-def _failure(client: TestClient, r: TestStreamResponse) -> tuple[str, str]:
-    """The type name and first message line of the exception behind `r`."""
-    span = client.tracer.get_span(r.span_id)
+def _failure(client: TestClient, span_id: UUID) -> tuple[str, str]:
+    """The type name and first message line of the exception behind `span_id`."""
+    span = client.tracer.get_span(span_id)
     for event in span.events if span is not None else ():
         if event.name == "exception":
             message = str(event.attributes.get("exc.message", "")).splitlines()[:1]
@@ -136,7 +138,7 @@ def _route_urls(client: TestClient) -> list[str]:
         for entry in client.app.routes()
         if entry.route.method == "GET"
         and not entry.route.host
-        and "{" not in entry.route.target
+        and not entry.route.has_params
     ]
 
 
@@ -148,6 +150,10 @@ class _Checker:
         checks: Iterable[PageCheck],
         timeout: float,
     ) -> None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError("timeout must be a finite number greater than 0")
+        if not (math.isfinite(timeout) and timeout > 0):
+            raise ValueError("timeout must be a finite number greater than 0")
         self.client = client
         self.skip_errors = tuple(skip_errors)
         self.checks = tuple(checks)
@@ -166,40 +172,54 @@ class _Checker:
         """
         client, result = self.client, self.result
         where = f" (linked from {linked_from})" if linked_from else ""
+        status = 0
+        span_id: UUID | None = None
+        location = ""
+        html: str | None = None
         try:
             async with client.stream(
                 "GET", url, headers=_IDENTITY, timeout=self.timeout
             ) as r:
-                if r.status_code >= 500:
-                    exc_type, message = _failure(client, r)
-                    if exc_type and self._skip_reason(exc_type):
-                        result.skipped.append(
-                            f"{url}: needs a service that is not running "
-                            f"({exc_type}: {message})"
-                        )
-                        return None
-                    result.pages.append(url)
-                    cause = f"{exc_type}: {message}" if exc_type else "see the log"
-                    result.append(f"{url}: answers {r.status_code} ({cause}){where}")
-                    return []
-                result.pages.append(url)
-                if r.status_code >= 400:
-                    if linked_from is not None:
-                        result.append(f"{url}: answers {r.status_code}{where}")
-                    return []
-                if 300 <= r.status_code < 400:
-                    target = _app_url(r.headers.get("location") or "")
-                    return [target] if target else []
-                content_type = r.headers.get("content-type") or ""
-                if r.status_code != 200 or "text/html" not in content_type:
-                    return []  # JSON, a file, a stream: not a page
-                html = (await r.body()).decode("utf-8", "replace")
+                status = r.status_code
+                span_id = r.span_id
+                if 300 <= status < 400:
+                    location = r.headers.get("location") or ""
+                elif status == 200:
+                    content_type = (r.headers.get("content-type") or "").lower()
+                    if "text/html" in content_type:
+                        html = (await r.body()).decode("utf-8", "replace")
         except TimeoutError:
             result.skipped.append(
                 f"{url}: sent no page within {self.timeout:g} s (a stream that "
                 "waits for news?). Pass timeout= to wait longer."
             )
             return []
+        if status >= 500:
+            # Inspect the span after exiting `client.stream()` so async 5xx
+            # handlers have finished and closed their request span.
+            exc_type, message = (
+                _failure(client, span_id) if span_id is not None else ("", "")
+            )
+            if exc_type and self._skip_reason(exc_type):
+                result.skipped.append(
+                    f"{url}: needs a service that is not running "
+                    f"({exc_type}: {message})"
+                )
+                return None
+            result.pages.append(url)
+            cause = f"{exc_type}: {message}" if exc_type else "see the log"
+            result.append(f"{url}: answers {status} ({cause}){where}")
+            return []
+        result.pages.append(url)
+        if status >= 400:
+            if linked_from is not None:
+                result.append(f"{url}: answers {status}{where}")
+            return []
+        if 300 <= status < 400:
+            target = _app_url(location)
+            return [target] if target else []
+        if html is None:
+            return []  # JSON, a file, a stream: not a page
         page = _parse(html)
         result += _duplicate_ids(url, page)
         for check in self.checks:
@@ -245,8 +265,9 @@ async def check_pages(
     - `routes`: also check each GET route without a path parameter
       (default `True`).
     - `skip_errors`: exception classes of a service the test does not run,
-      for example `(httpx.ConnectError,)`. A page that answers 5xx because
-      of one is skipped, not failed. The default `()` fails on every 5xx.
+      for example `(stario.http.client.ConnectError,)`. A page that answers
+      5xx because of one is skipped, not failed. The default `()` fails on
+      every 5xx.
     - `checks`: more checks to run on each HTML page. Each is an async
       function `check(client, url, page) -> list[str]`; `page` is an
       `HtmlPage`.
@@ -256,6 +277,8 @@ async def check_pages(
     Raises `unittest.SkipTest` when the first start page needs a service
     in `skip_errors`.
     """
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError("check_pages(limit=) must be an integer at least 1")
     if limit < 1:
         raise ValueError("check_pages(limit=) must be at least 1")
     checker = _Checker(client, skip_errors, checks, timeout)

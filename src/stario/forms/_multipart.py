@@ -168,16 +168,21 @@ def _parse_part_headers_uncached(block: bytes) -> PartStart:
     if filename is not None:
         filename = _unescape_quoted(filename)
     elif "filename*" in params:
-        # RFC 5987 (charset''percent-encoded), which RFC 7578 forbids but
-        # some non-browser clients still send.
+        # RFC 5987/8187 (charset'lang'percent-encoded), which RFC 7578 forbids
+        # but some non-browser clients still send.
         # Only the charsets RFC 8187 requires: the client must not choose
         # the codec (punycode decodes in quadratic time; idna raises).
-        charset, _, encoded = params["filename*"].partition("''")
-        if charset.strip().lower() not in _LATIN1_CHARSETS:
-            charset = "utf-8"
-        from urllib.parse import unquote
+        raw = params["filename*"]
+        charset, sep1, rest = raw.partition("'")
+        _, sep2, encoded = rest.partition("'")
+        if sep1 and sep2:
+            if charset.strip().lower() not in _LATIN1_CHARSETS:
+                charset = "utf-8"
+            from urllib.parse import unquote
 
-        filename = unquote(encoded, encoding=charset, errors="replace")
+            filename = unquote(encoded, encoding=charset, errors="replace")
+        else:
+            filename = ""
     return PartStart(_unescape_quoted(params["name"]), filename, content_type)
 
 

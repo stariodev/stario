@@ -322,6 +322,8 @@ def test_worker_loop_needing_arguments_fails_clearly() -> None:
     """A loop class that can't be built without arguments names itself."""
 
     class NeedsArgs(asyncio.SelectorEventLoop):
+        _closed = True
+
         def __init__(self, required: int) -> None:
             super().__init__()
 

@@ -18,8 +18,8 @@ from stario.datastar import (
 `ModuleScript()` loads the Datastar client; `debug_inspector()` shows the
 page's live signals while you develop.
 
-`string_literal()` quotes text as a JavaScript string. `SignalValue` is
-the type of a signal value going out.
+`literal()` formats a Python value as a JavaScript literal. `SignalValue`
+is the type of a signal value going out.
 
 `at` and `data` are the stock `DatastarActions` / `DatastarAttributes`
 instances. Import the classes when you need a separate namespace (tests or

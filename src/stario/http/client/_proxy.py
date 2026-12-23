@@ -68,9 +68,15 @@ class Proxy:
                 "and no TLS to the proxy."
             )
         try:
-            port = parts.port or 80
+            port = parts.port
         except ValueError:
             raise ValueError(f"The proxy {shown!r} has an invalid port.") from None
+        if port == 0:
+            raise ValueError(
+                f"The proxy {shown!r} names port 0; no proxy listens there."
+            )
+        if port is None:
+            port = 80
         if not parts.hostname:
             raise ValueError(f"The proxy {shown!r} has no host.")
         self.host = parts.hostname

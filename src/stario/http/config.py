@@ -115,6 +115,11 @@ class RequestPolicy:
                 "max_pipelined_requests must be at least 1",
                 help_text="Use 1 to disable pipelining beyond the in-flight request.",
             )
+        if max_pipelined_requests > 2_147_483_647:
+            raise StarioError(
+                "max_pipelined_requests must be at most 2^31-1",
+                help_text="The Cython protocol stores this cap as a 32-bit int.",
+            )
 
         self.max_header_bytes = max_header_bytes
         self.max_body_bytes = max_body_bytes
@@ -340,8 +345,14 @@ def _warn_unread_port() -> None:
     # Stario never reads PORT. A platform that sets it (Heroku, Render,
     # Railway, Cloud Run) waits on that port, so say so instead of failing a
     # health check without a word. PORT=8000 is the port Stario takes anyway.
+    if os.environ.get("STARIO_UNIX_SOCKET", "").strip():
+        return
     port = os.environ.get("PORT", "").strip()
-    if port and port != str(DEFAULT_PORT) and not os.environ.get("STARIO_PORT"):
+    if (
+        port
+        and port != str(DEFAULT_PORT)
+        and not os.environ.get("STARIO_PORT", "").strip()
+    ):
         warnings.warn(
             f"PORT={port} is set, but Stario reads only STARIO_PORT and "
             f"listens on {DEFAULT_PORT}. To use the platform's port, set "

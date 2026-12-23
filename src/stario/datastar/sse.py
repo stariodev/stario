@@ -16,7 +16,6 @@ from typing import Any, Literal
 from stario.exceptions import StarioError, StarioRuntime
 from stario.http.redirect import normalized_location
 from stario.http.writer import Writer
-from stario.json import JsonValue
 from stario.json import dumps as json_dumps
 from stario.json import dumps_bytes as json_dumps_bytes
 from stario.markup.render import render_bytes
@@ -31,7 +30,6 @@ from .format import (
     require_mapping,
 )
 
-type JsonObject = Mapping[str, JsonValue]
 type PatchMode = Literal[
     "outer", "inner", "replace", "prepend", "append", "before", "after"
 ]

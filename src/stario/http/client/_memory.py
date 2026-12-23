@@ -22,7 +22,7 @@ stream dispatch, flow control) runs.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable, Iterable
+from collections.abc import Iterable
 from typing import Any
 
 from stario.http.client._errors import ClientError
@@ -126,17 +126,23 @@ class AppBody:
     transport: _End
     task: asyncio.Task[Any] | None
     span_id: Any
-    grace: float | None
+    _eager_done: bool
 
-    def _init_app(self, transport: _End, grace: float | None) -> None:
+    def _init_app(self, transport: _End) -> None:
         self.transport = transport
-        # How long `close` waits for the handler; None: until the deadline.
-        self.grace = grace
         # The handler task (None when the protocol answered without a
         # handler, e.g. a 308 or 400 target).
         self.task = None
+        # True when `task` completed synchronously during dispatch (so its
+        # `on_handler_done` ran inline) or after we have synced its callbacks.
+        self._eager_done = False
         # The server's request span; set by `TestClient`, which has the tracer.
         self.span_id = None
+
+    def _attach_task(self, task: asyncio.Task[Any] | None, *, sync: bool) -> None:
+        if self.task is None and task is not None:
+            self.task = task
+            self._eager_done = sync and task.done()
 
     @property
     def disconnected(self) -> bool:
@@ -154,56 +160,70 @@ class AppBody:
         """
         task = self.task
         try:
-            if task is not None and not task.done():
-                timeout = None
-                if deadline is not None:
-                    timeout = max(0.0, deadline - asyncio.get_running_loop().time())
-                await asyncio.wait({task}, timeout=timeout)
-                if not task.done():
-                    await self._end_task(0.0)
-                    raise TimeoutError
+            if task is not None:
+                if task.done():
+                    if not self._eager_done:
+                        # Let queued done-callbacks (`tasks.discard`,
+                        # `on_handler_done` -> `span.end()`) finish first.
+                        await asyncio.sleep(0)
+                        self._eager_done = True
+                else:
+                    timeout = None
+                    if deadline is not None:
+                        timeout = max(0.0, deadline - asyncio.get_running_loop().time())
+                    await asyncio.wait({task}, timeout=timeout)
+                    if not task.done():
+                        await self._end_task(0.0)
+                        raise TimeoutError
+                    self._eager_done = True
         finally:
             self.hang_up()
 
     async def close(self, deadline: float | None, failed: bool = False) -> None:
         """Hang up; the handler gets a grace to end, then is cancelled.
 
-        The grace is the server's graceful shutdown time (`AppTransport`) or
-        the rest of the exchange (`TestClient`, as in 5.9), cut to the
-        deadline; after an error (`failed`) there is none, so the error is
+        The grace is `DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT` (cut to the deadline
+        if shorter); after an error (`failed`) there is none, so the error is
         reported at once.
         """
         self.hang_up()
-        grace = 0.0 if failed else self.grace
+        grace = 0.0 if failed else DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
         if deadline is not None:
             left = max(0.0, deadline - asyncio.get_running_loop().time())
-            grace = left if grace is None else min(grace, left)
+            grace = min(grace, left)
         await self._end_task(grace)
 
-    async def _end_task(self, grace: float | None) -> None:
-        """Wait `grace` seconds (None: as long as it runs), then cancel."""
+    async def _end_task(self, grace: float) -> None:
+        """Wait `grace` seconds, then cancel."""
         task = self.task
-        if task is None or task.done():
+        if task is None:
+            return
+        if task.done():
+            if not self._eager_done:
+                await asyncio.sleep(0)
+                self._eager_done = True
             return
         try:
-            if grace is None or grace > 0:
+            if grace > 0:
                 await asyncio.wait({task}, timeout=grace)
         finally:
             # Also when this wait is itself cancelled: the handler never
             # outlives its exchange.
             if not task.done():
                 task.cancel()
-        # A handler that swallows the cancel gets the grace once more, then
-        # this exchange ends with an error instead of waiting forever.
-        await asyncio.wait({task}, timeout=DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT)
         if not task.done():
-            coro = task.get_coro()
-            name = getattr(coro, "__qualname__", None) or task.get_name()
-            raise ClientError(
-                f"The handler {name!r} ignored cancellation and is still running.",
-                help_text="Let asyncio.CancelledError propagate out of the handler "
-                "(re-raise it after cleanup).",
-            )
+            # A handler that swallows the cancel gets the grace once more, then
+            # this exchange ends with an error instead of waiting forever.
+            await asyncio.wait({task}, timeout=DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT)
+            if not task.done():
+                coro = task.get_coro()
+                name = getattr(coro, "__qualname__", None) or task.get_name()
+                raise ClientError(
+                    f"The handler {name!r} ignored cancellation and is still running.",
+                    help_text="Let asyncio.CancelledError propagate out of the handler "
+                    "(re-raise it after cleanup).",
+                )
+        self._eager_done = True
         if not task.cancelled():
             task.exception()  # retrieved, so asyncio does not log it as lost
 
@@ -211,19 +231,17 @@ class AppBody:
 class AppH1Body(AppBody, H1Body):
     """An in-memory HTTP/1.1 exchange."""
 
-    def __init__(
-        self, protocol: ClientProtocol, transport: _End, grace: float | None
-    ) -> None:
+    def __init__(self, protocol: ClientProtocol, transport: _End) -> None:
         H1Body.__init__(self, protocol)
-        self._init_app(transport, grace)
+        self._init_app(transport)
 
 
 class AppH2Body(AppBody, H2Body):
     """An in-memory HTTP/2 exchange (one stream on its own connection)."""
 
-    def __init__(self, stream: Any, transport: _End, grace: float | None) -> None:
+    def __init__(self, stream: Any, transport: _End) -> None:
         H2Body.__init__(self, stream)
-        self._init_app(transport, grace)
+        self._init_app(transport)
 
 
 class AppTransport:
@@ -281,12 +299,6 @@ class AppTransport:
     def _after_send(self, body: AppBody) -> None:
         """Hook: runs right after the head (and a bytes body) reached the app."""
 
-    def _start_h1(
-        self, client: ClientProtocol, request: Request
-    ) -> AsyncIterable[bytes] | None:
-        """Hook: write the HTTP/1.1 head (and a bytes body) of `request`."""
-        return start_request(client, request, host=self._host(request))
-
     def _server(self, loop: asyncio.AbstractEventLoop) -> HttpProtocol:
         return HttpProtocol(
             loop,
@@ -303,25 +315,28 @@ class AppTransport:
             return await self._call_h2(request)
         loop = asyncio.get_running_loop()
         server = self._server(loop)
-        client = ClientProtocol(loop)
+        client = ClientProtocol(loop, max_header_bytes=1 << 20)
         pipe = _Pipe(loop, client, server)
         client_end = _End(pipe, server)
         server.connection_made(_End(pipe, client))
         client.connection_made(client_end)
-        body = AppH1Body(client, client_end, DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT)
+        body = AppH1Body(client, client_end)
         try:
             self._before_send()
             # The app parses synchronously: the request span and the handler
             # task exist (or have already finished) when this returns.
-            stream = self._start_h1(client, request)
-            body.task = server.last_task
+            stream = start_request(client, request, host=self._host(request))
+            body._attach_task(server.last_task, sync=True)
             self._after_send(body)
             if stream is not None:
                 await send_chunks(
                     client, stream, request.deadline, request.stall_timeout
                 )
+                body._attach_task(server.last_task, sync=False)
             await body.head(request.deadline, request.stall_timeout)
+            body._attach_task(server.last_task, sync=False)
         except BaseException:
+            body._attach_task(server.last_task, sync=False)
             await body.close(request.deadline, failed=True)
             raise
         headers = client.headers
@@ -349,16 +364,19 @@ class AppTransport:
             # The app parses synchronously: the request span and the handler
             # task exist (or have already finished) when this returns.
             stream, upload = start_h2_request(conn, request, host=self._host(request))
-            body = AppH2Body(stream, client_end, DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT)
-            body.task = server.last_task
+            body = AppH2Body(stream, client_end)
+            body._attach_task(server.last_task, sync=True)
             self._after_send(body)
             if upload is not None:
                 await send_h2_body(
                     stream, upload, request.deadline, request.stall_timeout
                 )
+                body._attach_task(server.last_task, sync=False)
             await body.head(request.deadline, request.stall_timeout)
+            body._attach_task(server.last_task, sync=False)
         except BaseException:
             if body is not None:
+                body._attach_task(server.last_task, sync=False)
                 await body.close(request.deadline, failed=True)
             else:
                 client_end.close()

@@ -5,9 +5,15 @@ asset fingerprints."""
 cimport cython
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
 from cpython.pycapsule cimport PyCapsule_New
-from libc.stdint cimport uint32_t, uint64_t
+from libc.stdint cimport uint64_t
 from cpython.buffer cimport PyBUF_FORMAT, PyBUF_ND, PyBuffer_Release, PyObject_GetBuffer
-from libc.string cimport memcpy
+from libc.string cimport memcpy, memset
+
+cdef extern from "Python.h":
+    ctypedef struct PyMutex:
+        pass
+    void PyMutex_Lock(PyMutex* m) noexcept nogil
+    void PyMutex_Unlock(PyMutex* m) noexcept nogil
 
 from stario.exceptions import StarioError, StarioRuntime
 
@@ -62,7 +68,7 @@ cdef inline const unsigned char* _bytes_ptr(bytes data, size_t* n) noexcept:
     return <const unsigned char*>PyBytes_AS_STRING(data)
 
 
-def brotli_compress(bytes data, int level=4, int window=0) -> bytes:
+def brotli_compress(bytes data not None, int level=4, int window=0) -> bytes:
     """Whole buffer in one call (no stream encoder)."""
     cdef const unsigned char* out = NULL
     cdef size_t out_len = 0
@@ -93,7 +99,7 @@ def brotli_decoder_version() -> tuple:
     )
 
 
-def brotli_decompress(bytes data) -> bytes:
+def brotli_decompress(bytes data not None) -> bytes:
     cdef const unsigned char* out = NULL
     cdef size_t out_len = 0
     cdef const unsigned char* ptr
@@ -110,7 +116,7 @@ def brotli_decompress(bytes data) -> bytes:
     return _owned_bytes(out, out_len)
 
 
-def zstd_compress(bytes data, int level=3, int window=0) -> bytes:
+def zstd_compress(bytes data not None, int level=3, int window=0) -> bytes:
     cdef StarioZstd* enc = stario_zstd_acquire(level, window, 0, 0)
     cdef const unsigned char* out = NULL
     cdef size_t out_len = 0
@@ -133,7 +139,7 @@ def zstd_compress(bytes data, int level=3, int window=0) -> bytes:
         stario_zstd_release(enc)
 
 
-def zstd_decompress(bytes data) -> bytes:
+def zstd_decompress(bytes data not None) -> bytes:
     cdef const unsigned char* out = NULL
     cdef size_t out_len = 0
     cdef const unsigned char* ptr
@@ -171,7 +177,7 @@ cdef class BrotliEncoder:
             stario_brotli_release(self._enc)
             self._enc = NULL
 
-    def block(self, bytes data) -> bytes:
+    def block(self, bytes data not None) -> bytes:
         cdef const unsigned char* out = NULL
         cdef size_t out_len = 0
         cdef const unsigned char* ptr
@@ -184,7 +190,7 @@ cdef class BrotliEncoder:
                 raise StarioError("brotli stream failed")
             return _owned_bytes(out, out_len)
 
-    def finish(self, bytes data=b"") -> bytes:
+    def finish(self, bytes data not None = b"") -> bytes:
         cdef const unsigned char* out = NULL
         cdef size_t out_len = 0
         cdef const unsigned char* ptr
@@ -217,7 +223,7 @@ cdef class ZstdEncoder:
             stario_zstd_release(self._enc)
             self._enc = NULL
 
-    def block(self, bytes data) -> bytes:
+    def block(self, bytes data not None) -> bytes:
         cdef const unsigned char* out = NULL
         cdef size_t out_len = 0
         cdef const unsigned char* ptr
@@ -230,7 +236,7 @@ cdef class ZstdEncoder:
                 raise StarioError("zstd stream failed")
             return _owned_bytes(out, out_len)
 
-    def finish(self, bytes data=b"") -> bytes:
+    def finish(self, bytes data not None = b"") -> bytes:
         cdef const unsigned char* out = NULL
         cdef size_t out_len = 0
         cdef const unsigned char* ptr
@@ -270,7 +276,7 @@ cdef class BrotliDecoder:
             stario_brotli_decoder_free(self._dec)
             self._dec = NULL
 
-    def decompress(self, bytes data, Py_ssize_t max_length=0) -> bytes:
+    def decompress(self, bytes data not None, Py_ssize_t max_length=0) -> bytes:
         cdef const unsigned char* out = NULL
         cdef size_t out_len = 0
         cdef size_t consumed = 0
@@ -325,11 +331,13 @@ cdef class ZstdDecoder:
 
     cdef object _failure(self, int code):
         if code == -2:
-            return StarioError(
-                "zstd frame window is larger than "
-                f"{1 << self._window_log_max} bytes (window_log_max "
-                f"{self._window_log_max})"
-            )
+            if self._window_log_max > 0:
+                return StarioError(
+                    "zstd frame window is larger than "
+                    f"{(<uint64_t>1) << self._window_log_max} bytes "
+                    f"(window_log_max {self._window_log_max})"
+                )
+            return StarioError("zstd frame window exceeds decoder limit")
         return StarioError("zstd decompression failed")
 
     def __dealloc__(self):
@@ -337,7 +345,7 @@ cdef class ZstdDecoder:
             stario_zstd_decoder_free(self._dec)
             self._dec = NULL
 
-    def decompress(self, bytes data, Py_ssize_t max_length=0) -> bytes:
+    def decompress(self, bytes data not None, Py_ssize_t max_length=0) -> bytes:
         cdef const unsigned char* out = NULL
         cdef size_t out_len = 0
         cdef size_t consumed = 0
@@ -385,15 +393,25 @@ cdef inline uint64_t _rotl(uint64_t x, int r) noexcept nogil:
 
 
 cdef inline uint64_t _rd64(const unsigned char *p) noexcept nogil:
-    cdef uint64_t v
-    memcpy(&v, p, 8)
-    return v
+    return (
+        <uint64_t>p[0]
+        | (<uint64_t>p[1] << 8)
+        | (<uint64_t>p[2] << 16)
+        | (<uint64_t>p[3] << 24)
+        | (<uint64_t>p[4] << 32)
+        | (<uint64_t>p[5] << 40)
+        | (<uint64_t>p[6] << 48)
+        | (<uint64_t>p[7] << 56)
+    )
 
 
 cdef inline uint64_t _rd32(const unsigned char *p) noexcept nogil:
-    cdef uint32_t v
-    memcpy(&v, p, 4)
-    return v
+    return (
+        <uint64_t>p[0]
+        | (<uint64_t>p[1] << 8)
+        | (<uint64_t>p[2] << 16)
+        | (<uint64_t>p[3] << 24)
+    )
 
 
 # The buffer protocol directly, not a typed memoryview: a memoryview
@@ -429,11 +447,13 @@ cdef int _check_byte_buffer(Py_buffer* view) except -1:
 @cython.final
 @cython.no_gc
 cdef class xxh64:
+    cdef PyMutex _lock
     cdef uint64_t v1, v2, v3, v4, total
     cdef unsigned char tail[32]
     cdef Py_ssize_t tail_len
 
     def __cinit__(self):
+        memset(&self._lock, 0, sizeof(PyMutex))
         self.v1, self.v2, self.v3, self.v4 = _P1 + _P2, _P2, 0, -_P1
 
     def __init__(self, data=None):
@@ -453,26 +473,36 @@ cdef class xxh64:
         return self
 
     cdef void _feed(self, const unsigned char* p, Py_ssize_t n) noexcept:
-        cdef Py_ssize_t i = 0
         if n == 0:
             return
-        self.total += n
-        with nogil:
-            if self.tail_len + n < 32:
-                memcpy(self.tail + self.tail_len, p, n)
-                self.tail_len += n
-            else:
-                if self.tail_len:
-                    i = 32 - self.tail_len
-                    memcpy(self.tail + self.tail_len, p, i)
-                    self._stripe(self.tail)
-                    self.tail_len = 0
-                while i + 32 <= n:
-                    self._stripe(p + i)
-                    i += 32
-                if i < n:
-                    memcpy(self.tail, p + i, n - i)
-                    self.tail_len = n - i
+        if n >= 4096:
+            with nogil:
+                PyMutex_Lock(&self._lock)
+                self._feed_locked(p, n)
+                PyMutex_Unlock(&self._lock)
+        else:
+            PyMutex_Lock(&self._lock)
+            self._feed_locked(p, n)
+            PyMutex_Unlock(&self._lock)
+
+    cdef void _feed_locked(self, const unsigned char* p, Py_ssize_t n) noexcept nogil:
+        cdef Py_ssize_t i = 0
+        self.total += <uint64_t>n
+        if n < 32 - self.tail_len:
+            memcpy(self.tail + self.tail_len, p, <size_t>n)
+            self.tail_len += n
+        else:
+            if self.tail_len:
+                i = 32 - self.tail_len
+                memcpy(self.tail + self.tail_len, p, <size_t>i)
+                self._stripe(self.tail)
+                self.tail_len = 0
+            while i <= n - 32:
+                self._stripe(p + i)
+                i += 32
+            if i < n:
+                memcpy(self.tail, p + i, <size_t>(n - i))
+                self.tail_len = n - i
 
     cdef inline void _stripe(self, const unsigned char *p) noexcept nogil:
         self.v1 = _rotl(self.v1 + _rd64(p) * _P2, 31) * _P1
@@ -481,6 +511,13 @@ cdef class xxh64:
         self.v4 = _rotl(self.v4 + _rd64(p + 24) * _P2, 31) * _P1
 
     cdef uint64_t _digest(self) noexcept:
+        cdef uint64_t h
+        PyMutex_Lock(&self._lock)
+        h = self._digest_locked()
+        PyMutex_Unlock(&self._lock)
+        return h
+
+    cdef uint64_t _digest_locked(self) noexcept nogil:
         cdef uint64_t h
         cdef Py_ssize_t n = self.tail_len, i = 0
         if self.total >= 32:

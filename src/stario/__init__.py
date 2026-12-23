@@ -7,12 +7,13 @@ The root carries the names a handler file needs:
 from stario import App, Context, Route, Span, Writer, h
 ```
 
-- **Per-handler:** `App`, `Context`, `Writer`, `Route`, `h`, `classes`
+- **Per-handler:** `App`, `Context`, `Writer`, `Route`, `Match`, `StateKey`, `read_json`, `h`, `classes`
+- **Routing / inspection:** `RouteEntry`, `Handler`, `Middleware`
 - **Markup:** `HtmlElement` (annotations), `SafeString`, `baked`, `render`
-- **Control flow:** `RedirectException`, `catch_errors` middleware (`stario.http.middleware`)
+- **Error mapping:** `catch_errors` middleware (`stario.http.middleware`)
 - **Bootstrap / filesystem:** `Assets`, `Files`, `Span`
 - **Process:** `serve` — async HTTP server; wrap with `asyncio.run` or `uvloop.run`; `ServerConfig`
-- **Middleware / realtime:** `Handler`, `Middleware`, `Relay`
+- **Realtime:** `Relay`
 - **Types:** `JsonValue`
 - **Outside calls:** `Client`, `Transport`
 
@@ -25,8 +26,9 @@ Other feature areas stay in their modules: `stario.datastar` (`at`, `data`,
 `Attrs`), `stario.cookies`, `stario.forms`, and `stario.http` (`Router`,
 `Headers`, `run_app`).
 
-Register endpoints on `App` with `app.add(Route("GET /"), home)`. Scope middleware
-with `app.use("/api", mw)` on a path prefix.
+Register endpoints on `App` with `app.add(Route("GET /"), home)`. Attach global
+middleware with `app.use(mw)` and group routes explicitly with
+`with app.group(mw):`.
 """
 
 # Type-checker declarations live in `__init__.pyi` so `import stario` does not

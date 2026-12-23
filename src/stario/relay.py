@@ -167,13 +167,15 @@ class RelaySubscription[T]:
         with self._inbox_lock:
             if self.active:
                 raise StarioRuntime("subscription is already active")
-            self.generation += 1
             self.dropped = 0
             # Reused handle: start clean so a prior enter's messages never surface.
             self._items.clear()
             self.loop = loop
             self._waiter = None
             self._wake_pending = False
+            # Bump generation after loop is written so lock-free readers that see
+            # this generation also see the new loop.
+            self.generation += 1
         # Join the registry while still inactive; publish skips until active is set.
         relay = self._relay
         with relay.lock:
@@ -187,15 +189,29 @@ class RelaySubscription[T]:
         with self._inbox_lock:
             self.active = True
 
-    def invalidate_inbox(self) -> None:
-        """Mark inactive, bump generation, and cancel any blocked receive."""
+    def _detach_inbox_locked(
+        self, expected_generation: int | None = None
+    ) -> tuple[bool, Future[Msg[T]] | None, AbstractEventLoop | None]:
+        """Under `_inbox_lock`, invalidate if generation matches; return waiter to cancel."""
         with self._inbox_lock:
+            if (
+                expected_generation is not None
+                and self.generation != expected_generation
+            ):
+                return False, None, None
             self.active = False
             self.generation += 1
             self._items.clear()
             waiter = self._waiter
             self._waiter = None
             loop = self.loop
+        return True, waiter, loop
+
+    @staticmethod
+    def _cancel_waiter(
+        waiter: Future[Msg[T]] | None,
+        loop: AbstractEventLoop | None,
+    ) -> None:
         # Cancelling a Future schedules its callbacks via loop.call_soon, which
         # raises RuntimeError on a closed loop. A closed loop means the awaiting
         # coroutine is already gone (this happens when publish() reaps a dead
@@ -216,6 +232,13 @@ class RelaySubscription[T]:
                 with suppress(RuntimeError):
                     loop.call_soon_threadsafe(waiter.cancel)
 
+    def invalidate_inbox(self, *, expected_generation: int | None = None) -> bool:
+        """Mark inactive, bump generation, and cancel any blocked receive."""
+        detached, waiter, loop = self._detach_inbox_locked(expected_generation)
+        if detached:
+            self._cancel_waiter(waiter, loop)
+        return detached
+
     async def receive(self) -> Msg[T]:
         """Wait for the next message on an active subscription."""
         loop = get_running_loop()
@@ -232,6 +255,7 @@ class RelaySubscription[T]:
             # Single-consumer handle: a second concurrent receive() is a usage bug.
             if self._waiter is not None:
                 raise StarioRuntime("subscription already has a pending receive")
+            generation = self.generation
             waiter = loop.create_future()
             self._waiter = waiter
         try:
@@ -244,13 +268,24 @@ class RelaySubscription[T]:
             with self._inbox_lock:
                 if self._waiter is waiter:
                     self._waiter = None
-                elif waiter.done() and not waiter.cancelled() and self.active:
+                elif (
+                    waiter.done()
+                    and not waiter.cancelled()
+                    and self.active
+                    and self.generation == generation
+                ):
                     msg = waiter.result()
                     items = self._items
                     if isinstance(items, dict):
                         subject = msg[0]
-                        if subject not in items:
+                        if subject in items or (
+                            self._maxsize is not None and len(items) >= self._maxsize
+                        ):
+                            self.dropped += 1
+                        else:
                             self._items = {subject: msg, **items}
+                    elif self._maxsize is not None and len(items) >= self._maxsize:
+                        self.dropped += 1
                     else:
                         items.appendleft(msg)
             raise
@@ -400,10 +435,21 @@ class Relay[T]:
         self._prefixes = tuple(sorted(counts, reverse=True))
         self._keys.clear()
 
-    def drop_subscription(self, subscription: RelaySubscription[T]) -> None:
-        # Wake/cancel any blocked receive first, then remove from the registry.
-        subscription.invalidate_inbox()
+    def drop_subscription(
+        self,
+        subscription: RelaySubscription[T],
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
+        # Invalidate inbox and remove from the registry under `self.lock` so a
+        # concurrent re-entry on another loop cannot interleave between checking
+        # the generation and removing `subscription` from `self.subs`.
         with self.lock:
+            detached, waiter, loop = subscription._detach_inbox_locked(
+                expected_generation
+            )
+            if not detached:
+                return
             for pattern in subscription.patterns:
                 subs = self.subs.get(pattern)
                 if subs is None:
@@ -414,6 +460,7 @@ class Relay[T]:
                     # Drop empty buckets so the registry doesn't accumulate dead keys.
                     del self.subs[pattern]
                     self._count_prefix(pattern, -1)
+        subscription._cancel_waiter(waiter, loop)
 
     def publish(self, subject: str, data: T) -> None:
         """Deliver `(subject, data)` to every subscriber whose pattern matches.
@@ -479,7 +526,7 @@ class Relay[T]:
         deferred: list[tuple[RelaySubscription[T], int, AbstractEventLoop]] | None = (
             None
         )
-        dead: list[RelaySubscription[T]] | None = None
+        dead: list[tuple[RelaySubscription[T], int]] | None = None
 
         # Patterns are de-duplicated at subscribe time, so each subscription
         # matches at most one bucket — no per-subject de-dup needed.
@@ -487,20 +534,20 @@ class Relay[T]:
             for subscription in snap:
                 # Inbox fields (active/loop/generation) are guarded by
                 # _inbox_lock, not lock. Reading them here is a lock-free
-                # snapshot; deliver re-validates under _inbox_lock, so a stale
-                # read only skips, or harmlessly schedules, one delivery.
+                # snapshot; deliver/enqueue/drop re-validate under _inbox_lock,
+                # so a stale read only skips, or harmlessly checks, one entry.
                 if not subscription.active:
                     continue
+                generation = subscription.generation
                 loop = subscription.loop
                 if loop is None:
                     continue
-                generation = subscription.generation
                 if loop is caller_loop:
                     subscription.deliver(msg, generation)
                 elif loop.is_closed():
                     if dead is None:
                         dead = []
-                    dead.append(subscription)
+                    dead.append((subscription, generation))
                 else:
                     if deferred is None:
                         deferred = []
@@ -508,8 +555,8 @@ class Relay[T]:
 
         # Subscribers whose loop has closed are unreachable — reap them.
         if dead is not None:
-            for subscription in dead:
-                self.drop_subscription(subscription)
+            for subscription, generation in dead:
+                self.drop_subscription(subscription, expected_generation=generation)
 
         # Cross-loop subscribers: buffer here, hop onto the owning loop only
         # when a blocked receive() needs waking (one hop per burst, not per
@@ -517,7 +564,7 @@ class Relay[T]:
         if deferred is not None:
             for subscription, generation, loop in deferred:
                 if loop.is_closed():
-                    self.drop_subscription(subscription)
+                    self.drop_subscription(subscription, expected_generation=generation)
                     continue
                 if not subscription.enqueue(msg, generation):
                     continue
@@ -527,7 +574,7 @@ class Relay[T]:
                     # Lost a race with loop shutdown; only swallow the closed-loop case.
                     if not loop.is_closed():
                         raise
-                    self.drop_subscription(subscription)
+                    self.drop_subscription(subscription, expected_generation=generation)
 
     def subscribe(
         self,

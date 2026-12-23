@@ -17,9 +17,10 @@ Failure types:
   outside `async with`. `str(exc)` keeps structured context and help text.
 
 - `RequestBodyError` — request body read failed (413 payload too large, 408
-  upload stall, or 400 unparsable body). Raised by the Cython exchange or
-  body helpers such as `read_signals`. Uncaught in a handler with
-  nothing sent, the protocol answers with that status and `detail` as the body.
+  upload stall, 415 unsupported media type, or 400 unparsable body). Raised by
+  the Cython exchange or body helpers such as `read_json` and `read_signals`.
+  Uncaught in a handler with nothing sent, the protocol answers with that
+  status and `detail` as the body.
 
 - `ClientDisconnected` — a request body read found the client gone (an
   HTTP/1.1 disconnect, an HTTP/2 reset or a lost connection). Writes never
