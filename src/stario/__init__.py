@@ -126,7 +126,6 @@ _LAZY = {
 # The submodules that `import stario` loaded before every name became lazy,
 # so `import stario; stario.http.Router` keeps working.
 for _sub in (
-    "_env",
     "exceptions",
     "filesystem",
     "http",

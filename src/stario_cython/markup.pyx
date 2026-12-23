@@ -858,7 +858,7 @@ cdef object _bad_attr_value_error(object key, object value):
         help_text=(
             "HTML attributes support scalar values only: str, SafeString, int, "
             "float, bool, or None (and classes()/styles() as the value of "
-            "'class'/'style'). Use helpers like classes(), styles(), or aria() "
+            "'class'/'style'). Use helpers like classes() or styles() "
             "for common formatting."
         ),
         example='h.Div({"id": "main"})',
@@ -2139,7 +2139,7 @@ def remember_str(dict cache not None, tuple key not None, str text not None):
     return cache.setdefault(stario_shared_tuple(key), stario_shared_str(clean))
 
 
-# ``prefix`` -> {key: "prefix-key"}: validated wire names for aria() / prefixed().
+# ``prefix`` -> {key: "prefix-key"}: validated wire names for prefixed().
 # Same rules as the other caches: refuse new entries past a cap and never
 # clear; insert with setdefault (the first value wins and is never replaced)
 # and read with stario_dict_get_ref.
@@ -2213,15 +2213,10 @@ cdef Attrs _prefixed(object prefix, object attrs):
 def prefixed(prefix, attrs):
     """Return pre-rendered `prefix-name` attribute fragments from a flat mapping.
 
-    Internal primitive for `aria()` and custom prefixes. For other prefixes
-    import from this submodule, e.g. `from stario.markup.attributes import prefixed`.
+    Import from `stario.markup.attributes`, e.g.
+    `from stario.markup.attributes import prefixed`.
     """
     return _prefixed(prefix, attrs)
-
-
-def aria(attrs):
-    """Return pre-rendered `aria-*` attribute fragments from a flat mapping."""
-    return _prefixed("aria", attrs)
 
 
 # ---------------------------------------------------------------------------

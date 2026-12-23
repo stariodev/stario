@@ -8,7 +8,6 @@ from typing import Any, cast
 
 from stario.exceptions import StarioError
 from stario_cython.markup import CLASSES_CACHE_MAX as _CLASSES_CACHE_MAX_C
-from stario_cython.markup import aria as aria
 from stario_cython.markup import classes as classes
 from stario_cython.markup import classes_cache as _classes_cache
 from stario_cython.markup import css_value_problem

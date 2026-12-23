@@ -333,7 +333,7 @@ Three plain-dict caches in `stario_cython/markup.pyx` are safe by
 construction rather than by a lock: `_VALID_KEYS` (attribute name →
 itself), `_classes_cache` (class token tuple → `Attrs`; re-exported as
 `markup.attributes._CLASSES_CACHE`), and `_PREFIXED_KEYS` (prefix →
-{key → `prefix-key`}, for `prefixed()` and `aria()`). All three follow the
+{key → `prefix-key`}, for `prefixed()`). All three follow the
 same rules:
 
 - A cap refuses new entries; nothing clears the dict in place.

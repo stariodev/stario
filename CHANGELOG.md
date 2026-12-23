@@ -44,12 +44,13 @@ speeds up server, SSE, and HTTP client hot paths.
   use `with app.group(*mw):` to apply middleware to explicit route blocks.
   `app.not_found()` and `app.method_not_allowed()` inherit middleware from
   active `with app.group(*mw):` blocks (in addition to global `app.use()`).
-  Added `app.routes() -> tuple[RouteEntry, ...]` for route introspection.
+  Added `app.routes() -> tuple[RouteEntry, ...]` and read-only
+  `app.middleware -> tuple[Middleware, ...]` for introspection.
 - **Typed per-request state (`StateKey[T]`)**: removed untyped
   `c.state: dict[str, Any]` in favor of identity-keyed `c.get(key, default)`,
   `c.set(key, value)`, `c.require(key)`, and `c.delete(key)`. `StateKey`
-  instances are immutable and enforce runtime type checks when a type is
-  supplied.
+  instances are immutable and `RequestHandle` rejects non-`StateKey` keys at
+  runtime.
 - **Strict RFC 8259 JSON & `read_json(c.req, Schema)`**: default `loads()`
   rejects `NaN`, `Infinity`, and `-Infinity` with `ValueError`. Added
   `read_json(req, schema=None, *, max_size=None)` raising `RequestBodyError`
@@ -59,19 +60,31 @@ speeds up server, SSE, and HTTP client hot paths.
 - **Direct peer IP (`c.req.peer: str`)**: added normalized peer IP string on
   `Request` (`""` on Unix sockets and in-memory transports; IPv4-mapped IPv6
   addresses such as `::ffff:127.0.0.1` unwrapped to IPv4; never rewritten
-  from `X-Forwarded-*`).
+  from `X-Forwarded-*`). Added `peer: str = ""` to `AppTransport` and
+  `TestClient` (validated up front and normalized through the production
+  protocol path) for testing peer-IP logic.
 - **Fail-fast cookies and threaded server config**: `set_cookie()` and
   `SignedCookie` raise `StarioError` when `samesite="none"` without explicit
   `secure=True` and reject `bool` for `max_age`; `Server` raises `StarioError`
   when `threads > 1` lacks `SO_REUSEPORT` instead of silently falling back to 1.
-- **Collapsed duplicate API paths**: removed `RedirectException` (use
-  `w.redirect()`), changed `w.redirect(url, status=303)` default from `307` to
-  `303`, removed `stario.markup.data` (use `stario.markup.attributes.prefixed`
-  or `stario.datastar.data`), dropped `string_literal` from
+- **Collapsed duplicate API paths & tightened public facades**: removed
+  `RedirectException` (use `w.redirect()`), changed `w.redirect(url, status=303)`
+  default from `307` to `303`, removed `stario.markup.data` and
+  `stario.markup.aria` (pass flat dicts like `{"aria-expanded": "false"}` or use
+  `stario.markup.attributes.prefixed` / `stario.datastar.data`), removed legacy
+  alias `stario.markup.types.HtmlElementTuple`, dropped `string_literal` from
   `stario.datastar.__all__` (`literal()` is the public name), removed
-  `TimeValue`, `render_nodes_to_string`, and `server_config_from_env` (use
-  `ServerConfig.from_env()`), and moved Datastar Pro-only helpers into
-  `stario.datastar.pro`.
+  `TimeValue`, `render_nodes_to_string`, `server_config_from_env`,
+  `request_policy_from_env`, `compression_config_from_env`, and
+  `json_tracer_from_env` (use `ServerConfig.from_env()`,
+  `RequestPolicy.from_env()`, `CompressionConfig.from_env()`, and
+  `JsonTracer.from_env()`), moved Datastar Pro-only helpers into
+  `stario.datastar.pro`, trimmed internal helpers (`AppRun`, `run_app`,
+  `default_not_found`, `method_not_allowed_handler`, `normalized_location`,
+  `ParsedCookies`) from `stario.http.__all__` (still available in their
+  submodules), removed `_env` from `stario`'s root lazy surface, and prefixed
+  internal `Relay` / `RelaySubscription` attributes and methods with `_` with
+  `__all__ = ["Relay", "RelaySubscription"]`.
 
 ### Security
 
@@ -85,8 +98,8 @@ speeds up server, SSE, and HTTP client hot paths.
   guarded `stario_brotli_decoder_push_bounded` and
   `stario_zstd_decoder_push_bounded` against zero-progress stalls; skipped
   copying HTTP/1.1 trailer bytes in `client.pyx`; fixed H2 send-stall detection
-  to track actual unsent-byte drainage (closes 1-byte `WINDOW_UPDATE` bypass);
-  aborted rejected TLS connections at `max_connections`; guarded
+  to require meaningful forward byte progress (`_h2_sent_total`, closing 1-byte
+  `WINDOW_UPDATE` trickles and `<= 64 KiB` Slowloris stalls); aborted rejected TLS connections at `max_connections`; guarded
   `stario_cython.codecs` entry points with `not None` checks and made `xxh64`
   thread-safe; hardened HTTP/2 send-stall, GOAWAY, and recursion handling;
   cleared response headers in `invoke.py` before error-recovery fallback

@@ -326,6 +326,48 @@ class CompressionConfig:
         }
         return tuple(name for name in self.preference if enabled[name])
 
+    @classmethod
+    def from_env(cls) -> CompressionConfig:
+        """Read `STARIO_COMPRESS_*` codec levels, thresholds, and preference."""
+        try:
+            raw_preference = env_optional_str("STARIO_COMPRESS_PREFERENCE")
+            preference = (
+                None
+                if raw_preference is None
+                else [
+                    name.strip() for name in raw_preference.split(",") if name.strip()
+                ]
+            )
+            raw_stream_window = env_optional_str("STARIO_COMPRESS_STREAM_WINDOW_LOG")
+            stream_window_log: int | None
+            if raw_stream_window is None:
+                stream_window_log = DEFAULT_STREAM_WINDOW_LOG
+            elif raw_stream_window.strip().lower() == "none":
+                stream_window_log = None
+            else:
+                try:
+                    stream_window_log = int(raw_stream_window)
+                except ValueError as exc:
+                    raise ValueError(
+                        "STARIO_COMPRESS_STREAM_WINDOW_LOG must be an integer "
+                        f"or 'none' (got {raw_stream_window!r})."
+                    ) from exc
+            return cls(
+                min_size=env_int("STARIO_COMPRESS_MIN_SIZE", DEFAULT_MIN_SIZE),
+                zstd_level=env_int("STARIO_COMPRESS_ZSTD_LEVEL", DEFAULT_ZSTD_LEVEL),
+                zstd_window_log=env_optional_int("STARIO_COMPRESS_ZSTD_WINDOW_LOG"),
+                brotli_level=env_int(
+                    "STARIO_COMPRESS_BROTLI_LEVEL", DEFAULT_BROTLI_LEVEL
+                ),
+                brotli_window_log=env_optional_int("STARIO_COMPRESS_BROTLI_WINDOW_LOG"),
+                gzip_level=env_int("STARIO_COMPRESS_GZIP_LEVEL", DEFAULT_GZIP_LEVEL),
+                gzip_window_bits=env_optional_int("STARIO_COMPRESS_GZIP_WINDOW_BITS"),
+                stream_window_log=stream_window_log,
+                preference=preference,
+            )
+        except ValueError as exc:
+            raise StarioError(str(exc)) from exc
+
 
 def compress_bytes(config: CompressionConfig, encoding: bytes, data: bytes) -> bytes:
     """Encode `data` as one frame with the level and window `config` sets for `encoding`.
@@ -351,41 +393,3 @@ def compress_bytes(config: CompressionConfig, encoding: bytes, data: bytes) -> b
         f"Unsupported or disabled content encoding: {encoding!r}",
         help_text="Pick an encoding enabled by CompressionConfig levels.",
     )
-
-
-def compression_config_from_env() -> CompressionConfig:
-    """Read `STARIO_COMPRESS_*` codec levels, thresholds, and preference."""
-    try:
-        raw_preference = env_optional_str("STARIO_COMPRESS_PREFERENCE")
-        preference = (
-            None
-            if raw_preference is None
-            else [name.strip() for name in raw_preference.split(",") if name.strip()]
-        )
-        raw_stream_window = env_optional_str("STARIO_COMPRESS_STREAM_WINDOW_LOG")
-        stream_window_log: int | None
-        if raw_stream_window is None:
-            stream_window_log = DEFAULT_STREAM_WINDOW_LOG
-        elif raw_stream_window.strip().lower() == "none":
-            stream_window_log = None
-        else:
-            try:
-                stream_window_log = int(raw_stream_window)
-            except ValueError as exc:
-                raise ValueError(
-                    "STARIO_COMPRESS_STREAM_WINDOW_LOG must be an integer "
-                    f"or 'none' (got {raw_stream_window!r})."
-                ) from exc
-        return CompressionConfig(
-            min_size=env_int("STARIO_COMPRESS_MIN_SIZE", DEFAULT_MIN_SIZE),
-            zstd_level=env_int("STARIO_COMPRESS_ZSTD_LEVEL", DEFAULT_ZSTD_LEVEL),
-            zstd_window_log=env_optional_int("STARIO_COMPRESS_ZSTD_WINDOW_LOG"),
-            brotli_level=env_int("STARIO_COMPRESS_BROTLI_LEVEL", DEFAULT_BROTLI_LEVEL),
-            brotli_window_log=env_optional_int("STARIO_COMPRESS_BROTLI_WINDOW_LOG"),
-            gzip_level=env_int("STARIO_COMPRESS_GZIP_LEVEL", DEFAULT_GZIP_LEVEL),
-            gzip_window_bits=env_optional_int("STARIO_COMPRESS_GZIP_WINDOW_BITS"),
-            stream_window_log=stream_window_log,
-            preference=preference,
-        )
-    except ValueError as exc:
-        raise StarioError(str(exc)) from exc

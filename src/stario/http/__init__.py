@@ -36,20 +36,13 @@ from stario._lazy import install
 
 if TYPE_CHECKING:
     from stario.http.app import App
-    from stario.http.bootstrap import AppRun, run_app
     from stario.http.config import ServerConfig
     from stario.http.context import Context, Handler, Match, Middleware, StateKey
-    from stario.http.dispatch import (
-        RouteEntry,
-        Router,
-        default_not_found,
-        method_not_allowed_handler,
-    )
+    from stario.http.dispatch import RouteEntry, Router
     from stario.http.headers import Headers, RequestHeaders
     from stario.http.middleware import catch_errors, same_origin, security_headers
     from stario.http.query import ParsedQuery
-    from stario.http.redirect import normalized_location
-    from stario.http.request import ParsedCookies, Request
+    from stario.http.request import Request
     from stario.http.route import Route
     from stario.http.writer import Writer
 
@@ -84,8 +77,6 @@ install(
     globals(),
     {
         "App": "stario.http.app",
-        "AppRun": "stario.http.bootstrap",
-        "run_app": "stario.http.bootstrap",
         "ServerConfig": "stario.http.config",
         "Context": "stario.http.context",
         "Handler": "stario.http.context",
@@ -94,16 +85,12 @@ install(
         "StateKey": "stario.http.context",
         "RouteEntry": "stario.http.dispatch",
         "Router": "stario.http.dispatch",
-        "default_not_found": "stario.http.dispatch",
-        "method_not_allowed_handler": "stario.http.dispatch",
         "Headers": "stario.http.headers",
         "RequestHeaders": "stario.http.headers",
         "catch_errors": "stario.http.middleware",
         "same_origin": "stario.http.middleware",
         "security_headers": "stario.http.middleware",
         "ParsedQuery": "stario.http.query",
-        "normalized_location": "stario.http.redirect",
-        "ParsedCookies": "stario.http.request",
         "Request": "stario.http.request",
         "Route": "stario.http.route",
         "Writer": "stario.http.writer",
@@ -138,13 +125,11 @@ install(
 
 __all__ = [
     "App",
-    "AppRun",
     "Context",
     "Handler",
     "Headers",
     "Match",
     "Middleware",
-    "ParsedCookies",
     "ParsedQuery",
     "Request",
     "RequestHeaders",
@@ -155,10 +140,6 @@ __all__ = [
     "StateKey",
     "Writer",
     "catch_errors",
-    "default_not_found",
-    "method_not_allowed_handler",
-    "normalized_location",
-    "run_app",
     "same_origin",
     "security_headers",
 ]

@@ -85,15 +85,15 @@ def tracer_from_env() -> Tracer:
         if builtin == "auto":
             if _stdout_is_tty():
                 return _tty_tracer_from_env()
-            from .json import json_tracer_from_env
+            from .json import JsonTracer
 
-            return json_tracer_from_env()
+            return JsonTracer.from_env()
         if builtin == "tty":
             return _tty_tracer_from_env()
         if builtin == "json":
-            from .json import json_tracer_from_env
+            from .json import JsonTracer
 
-            return json_tracer_from_env()
+            return JsonTracer.from_env()
         if builtin == "noop":
             return NoOpTracer()
     except ValueError as exc:

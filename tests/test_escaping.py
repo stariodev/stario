@@ -11,7 +11,8 @@ from stario import App, Context, Route, SafeString, Writer, baked, h, render
 from stario.datastar import SSE, data, literal
 from stario.exceptions import StarioError
 from stario.json import dumps, dumps_script
-from stario.markup import aria, styles
+from stario.markup import styles
+from stario.markup.attributes import prefixed
 from stario.testing import TestClient
 
 
@@ -100,12 +101,14 @@ class TestUrlSchemes:
 
 
 class TestBooleansArePresence:
-    def test_aria_follows_the_one_rule(self) -> None:
+    def test_prefixed_follows_the_one_rule(self) -> None:
         # True writes the bare name, False and None leave it out. An
         # attribute that takes words gets the word as a string.
-        out = render(h.Button(aria({"expanded": True, "pressed": False, "x": None})))
+        out = render(
+            h.Button(prefixed("aria", {"expanded": True, "pressed": False, "x": None}))
+        )
         assert out == "<button aria-expanded></button>"
-        out = render(h.Button(aria({"expanded": "false"})))
+        out = render(h.Button(prefixed("aria", {"expanded": "false"})))
         assert out == '<button aria-expanded="false"></button>'
 
 

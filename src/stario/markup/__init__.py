@@ -10,13 +10,12 @@ from stario.markup import (
     baked,
     classes,
     styles,
-    aria,
 )
 ```
 
 **Catalogs:** `html`, `svg` — PascalCase tag factories (`h.Div`, `svg.Circle`, …).
 
-**Helpers:** `render`, `baked`, `classes`, `styles`, `aria`.
+**Helpers:** `render`, `baked`, `classes`, `styles`.
 
 **Constructors:** `Comment` — safe HTML comments.
 
@@ -27,11 +26,9 @@ catalogs omit a name), `VoidTag` (custom void elements: attributes only).
 
 **Advanced types** (annotations): `from stario.markup.types import TagAttributes, AttributeValue`.
 
-Custom `prefix-*` attributes beyond `aria`: import the internal helper with
-`from stario.markup.attributes import prefixed`.
-
-For Datastar attributes use `from stario.datastar import data`; for static
-`data-*` HTML attributes pass `{"data-...": ...}` or use `prefixed("data", ...)`.
+For `aria-*` or static `data-*` attributes, pass flat dicts (`{"aria-expanded": "false"}`,
+`{"data-id": "1"}`) or use `from stario.markup.attributes import prefixed`.
+For Datastar attributes use `from stario.datastar import data`.
 
 Lighter import paths when you do not need the full package:
 
@@ -53,7 +50,7 @@ if TYPE_CHECKING:
         tag,
         types,
     )
-    from .attributes import aria, classes, styles
+    from .attributes import classes, styles
     from .baked import baked
     from .render import render, render_bytes
     from .tag import Tag, VoidTag
@@ -65,7 +62,6 @@ if TYPE_CHECKING:
 install(
     globals(),
     {
-        "aria": "stario.markup.attributes",
         "classes": "stario.markup.attributes",
         "styles": "stario.markup.attributes",
         "baked": "stario.markup.baked",
@@ -91,7 +87,6 @@ __all__ = [
     "SafeString",
     "Tag",
     "VoidTag",
-    "aria",
     "baked",
     "classes",
     "html",

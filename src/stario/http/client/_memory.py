@@ -22,6 +22,7 @@ stream dispatch, flow control) runs.
 from __future__ import annotations
 
 import asyncio
+import socket
 from collections.abc import Iterable
 from typing import Any
 
@@ -35,6 +36,34 @@ from stario.telemetry.noop import NoOpTracer
 from stario_cython.client import ClientProtocol, H2Connection
 from stario_cython.exchange import Connections
 from stario_cython.protocol import HttpProtocol
+
+
+def _validate_peer(peer: str) -> tuple[str, int] | None:
+    if not isinstance(peer, str):
+        raise TypeError(f"peer must be a str, not {type(peer).__name__}")
+    if not peer:
+        return None
+    if peer != peer.strip():
+        raise ValueError(
+            f"peer must be an empty string or a valid IPv4/IPv6 address, got {peer!r}"
+        )
+    if ":" in peer:
+        addr, sep, zone = peer.partition("%")
+        if sep and (not zone or any(ch.isspace() for ch in zone)):
+            raise ValueError(
+                f"peer must be an empty string or a valid IPv4/IPv6 address, got {peer!r}"
+            )
+        family = socket.AF_INET6
+    else:
+        addr = peer
+        family = socket.AF_INET
+    try:
+        socket.inet_pton(family, addr)
+    except OSError as exc:
+        raise ValueError(
+            f"peer must be an empty string or a valid IPv4/IPv6 address, got {peer!r}"
+        ) from exc
+    return (peer, 0)
 
 
 class _Pipe:
@@ -70,12 +99,24 @@ class _Pipe:
 class _End(asyncio.Transport):
     """One end of a `_Pipe`; `write` feeds the other end's protocol."""
 
-    __slots__ = ("_peer", "_pipe")
+    __slots__ = ("_peer", "_peername", "_pipe")
 
-    def __init__(self, pipe: _Pipe, peer: Any) -> None:
+    def __init__(
+        self,
+        pipe: _Pipe,
+        peer: Any,
+        *,
+        peername: tuple[str, int] | None = None,
+    ) -> None:
         super().__init__()
         self._pipe = pipe
         self._peer = peer
+        self._peername = peername
+
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
+        if name == "peername" and self._peername is not None:
+            return self._peername
+        return default
 
     def write(self, data: bytes | bytearray | memoryview[Any]) -> None:
         if not self._pipe.closing and self._peer is not None:
@@ -251,6 +292,7 @@ class AppTransport:
     - `requests`: the server's request limits (default `RequestPolicy()`).
     - `tracer`: where the app's request spans go (default: nowhere).
     - `http2`: speak HTTP/2 (prior knowledge) instead of HTTP/1.1.
+    - `peer`: optional IPv4 or IPv6 string exposed as `c.req.peer` (default `""`).
 
     Every request gets its own connection. Server-side timeouts are off, as
     in `TestClient`; the client's own deadlines apply.
@@ -266,9 +308,12 @@ class AppTransport:
         requests: RequestPolicy | None = None,
         tracer: Any = None,
         http2: bool = False,
+        peer: str = "",
     ) -> None:
         self.app = app
         self.http2 = http2
+        self.peer = peer
+        self._peername = _validate_peer(peer)
         self.compression = (
             compression if compression is not None else CompressionConfig()
         )
@@ -318,7 +363,7 @@ class AppTransport:
         client = ClientProtocol(loop, max_header_bytes=1 << 20)
         pipe = _Pipe(loop, client, server)
         client_end = _End(pipe, server)
-        server.connection_made(_End(pipe, client))
+        server.connection_made(_End(pipe, client, peername=self._peername))
         client.connection_made(client_end)
         body = AppH1Body(client, client_end)
         try:
@@ -355,7 +400,7 @@ class AppTransport:
         conn = H2Connection(loop, max_header_bytes=1 << 20)
         pipe = _Pipe(loop, conn, server)
         client_end = _End(pipe, server)
-        server.connection_made(_End(pipe, conn))
+        server.connection_made(_End(pipe, conn, peername=self._peername))
         # Sends the preface and SETTINGS; the server answers at once.
         conn.connection_made(client_end)
         body: AppH2Body | None = None

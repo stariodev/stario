@@ -23,7 +23,7 @@ from stario._env import (
 )
 from stario.exceptions import StarioError
 
-from .compression import CompressionConfig, compression_config_from_env
+from .compression import CompressionConfig
 from .request import (
     DEFAULT_BODY_TIMEOUT,
     DEFAULT_HEADER_TIMEOUT,
@@ -129,41 +129,42 @@ class RequestPolicy:
         self.max_pipelined_requests = max_pipelined_requests
         self.write_timeout = write_timeout
 
+    @classmethod
+    def from_env(cls) -> RequestPolicy:
+        """Read `STARIO_REQUESTS_*` header cap, body read default, and timeouts."""
+        return _config_from_env(
+            lambda: cls(
+                max_header_bytes=env_int(
+                    "STARIO_REQUESTS_MAX_HEADER_BYTES", DEFAULT_MAX_HEADER_BYTES
+                ),
+                max_body_bytes=env_int(
+                    "STARIO_REQUESTS_MAX_BODY_BYTES", DEFAULT_MAX_BODY_SIZE
+                ),
+                header_timeout=env_float(
+                    "STARIO_REQUESTS_HEADER_TIMEOUT", DEFAULT_HEADER_TIMEOUT
+                ),
+                body_timeout=env_float(
+                    "STARIO_REQUESTS_BODY_TIMEOUT", DEFAULT_BODY_TIMEOUT
+                ),
+                keep_alive_timeout=env_float(
+                    "STARIO_REQUESTS_KEEP_ALIVE_TIMEOUT", DEFAULT_KEEP_ALIVE_TIMEOUT
+                ),
+                max_pipelined_requests=env_int(
+                    "STARIO_REQUESTS_MAX_PIPELINED_REQUESTS",
+                    DEFAULT_MAX_PIPELINED_REQUESTS,
+                ),
+                write_timeout=env_float(
+                    "STARIO_REQUESTS_WRITE_TIMEOUT", DEFAULT_WRITE_TIMEOUT
+                ),
+            )
+        )
+
 
 def _config_from_env[T](build: Callable[[], T]) -> T:
     try:
         return build()
     except ValueError as exc:
         raise StarioError(str(exc)) from exc
-
-
-def request_policy_from_env() -> RequestPolicy:
-    """Read `STARIO_REQUESTS_*` header cap, body read default, and timeouts."""
-    return _config_from_env(
-        lambda: RequestPolicy(
-            max_header_bytes=env_int(
-                "STARIO_REQUESTS_MAX_HEADER_BYTES", DEFAULT_MAX_HEADER_BYTES
-            ),
-            max_body_bytes=env_int(
-                "STARIO_REQUESTS_MAX_BODY_BYTES", DEFAULT_MAX_BODY_SIZE
-            ),
-            header_timeout=env_float(
-                "STARIO_REQUESTS_HEADER_TIMEOUT", DEFAULT_HEADER_TIMEOUT
-            ),
-            body_timeout=env_float(
-                "STARIO_REQUESTS_BODY_TIMEOUT", DEFAULT_BODY_TIMEOUT
-            ),
-            keep_alive_timeout=env_float(
-                "STARIO_REQUESTS_KEEP_ALIVE_TIMEOUT", DEFAULT_KEEP_ALIVE_TIMEOUT
-            ),
-            max_pipelined_requests=env_int(
-                "STARIO_REQUESTS_MAX_PIPELINED_REQUESTS", DEFAULT_MAX_PIPELINED_REQUESTS
-            ),
-            write_timeout=env_float(
-                "STARIO_REQUESTS_WRITE_TIMEOUT", DEFAULT_WRITE_TIMEOUT
-            ),
-        )
-    )
 
 
 class ServerConfig:
@@ -324,8 +325,8 @@ class ServerConfig:
                 unix_socket_mode=env_octal_mode(
                     "STARIO_UNIX_SOCKET_MODE", DEFAULT_UNIX_SOCKET_MODE
                 ),
-                compression=compression_config_from_env(),
-                requests=request_policy_from_env(),
+                compression=CompressionConfig.from_env(),
+                requests=RequestPolicy.from_env(),
                 graceful_shutdown_timeout=env_float(
                     "STARIO_GRACEFUL_SHUTDOWN_TIMEOUT",
                     DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,

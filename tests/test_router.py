@@ -5,8 +5,9 @@ import asyncio
 import pytest
 
 from stario.exceptions import StarioError
-from stario.http import Router, default_not_found, method_not_allowed_handler
+from stario.http import Router
 from stario.http.context import EMPTY_MATCH, Context, Match
+from stario.http.dispatch import default_not_found, method_not_allowed_handler
 from stario.http.route import EMPTY_ROUTE, Route
 from stario.http.writer import Writer
 from tests.helpers import DummyWriter, noop_handler, run_handler, track

@@ -1,7 +1,4 @@
 from stario import (
-    _env as _env,
-)
-from stario import (
     exceptions as exceptions,
 )
 from stario import (

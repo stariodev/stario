@@ -332,6 +332,11 @@ class Router:
         return tuple(self._entries)
 
     @property
+    def middleware(self) -> tuple[Middleware, ...]:
+        """Global middleware attached with `use()` in registration order."""
+        return self._global_middleware
+
+    @property
     def host_routing(self) -> bool:
         return self._host_routing
 

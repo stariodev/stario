@@ -27,7 +27,7 @@ from stario.http.client._encode import (
     expand_pairs,
 )
 from stario.http.client._errors import ClientError
-from stario.http.client._memory import AppBody, AppTransport
+from stario.http.client._memory import AppBody, AppTransport, _validate_peer
 from stario.http.client._models import Request, Response
 from stario.http.client._url import _PATH_SAFE, absolute_url
 from stario.http.compression import CompressionConfig
@@ -135,6 +135,7 @@ class _TestTransport(AppTransport):
         requests: RequestPolicy,
         connections: Connections,
         http2: bool = False,
+        peer: str = "",
     ) -> None:
         super().__init__(
             app,
@@ -142,6 +143,7 @@ class _TestTransport(AppTransport):
             requests=requests,
             tracer=tracer,
             http2=http2,
+            peer=peer,
         )
         self.connections = connections
         self._test_tracer = tracer
@@ -386,6 +388,7 @@ class TestClient:
         request_timeout: float | None = 30.0,
         shutdown_timeout: float | None = DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
         http2: bool = False,
+        peer: str = "",
     ) -> None:
         """Wire the client.
 
@@ -410,6 +413,8 @@ class TestClient:
           `app.shutting_down` then hangs the exit.
         - `http2`: speak HTTP/2 (prior knowledge, in memory) so the app's
           HTTP/2 path runs; default HTTP/1.1.
+        - `peer`: optional IPv4 or IPv6 string exposed as `c.req.peer` through
+          the production peer normalizer (default `""`).
         """
         if isinstance(app_or_bootstrap, App):
             self._app = app_or_bootstrap
@@ -439,6 +444,8 @@ class TestClient:
             "request_timeout", request_timeout
         )
         self.http2 = http2
+        _validate_peer(peer)
+        self.peer = peer
         self._shutdown_timeout = _check_non_negative_timeout(
             "shutdown_timeout", shutdown_timeout
         )
@@ -481,6 +488,7 @@ class TestClient:
                     requests=self.requests,
                     connections=self._connections,
                     http2=self.http2,
+                    peer=self.peer,
                 ),
             )
             self._entered = True

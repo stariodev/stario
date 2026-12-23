@@ -12,7 +12,6 @@ from stario.exceptions import StarioError
 from stario.http.compression import (
     CompressionConfig,
     compress_bytes,
-    compression_config_from_env,
     content_type_is_compressible,
     negotiate_content_encoding,
     parse_accept_encoding,
@@ -130,7 +129,7 @@ def test_compression_config_from_env_reads_preference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("STARIO_COMPRESS_PREFERENCE", "br, gzip")
-    config = compression_config_from_env()
+    config = CompressionConfig.from_env()
     assert config.preference == (b"br", b"gzip", b"zstd")
 
 
@@ -230,11 +229,11 @@ def test_compression_config_from_env_stream_window_log(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("STARIO_COMPRESS_STREAM_WINDOW_LOG", "18")
-    assert compression_config_from_env().stream_window_log == 18
+    assert CompressionConfig.from_env().stream_window_log == 18
     monkeypatch.setenv("STARIO_COMPRESS_STREAM_WINDOW_LOG", "none")
-    assert compression_config_from_env().stream_window_log is None
+    assert CompressionConfig.from_env().stream_window_log is None
     monkeypatch.delenv("STARIO_COMPRESS_STREAM_WINDOW_LOG")
-    assert compression_config_from_env().stream_window_log is None
+    assert CompressionConfig.from_env().stream_window_log is None
     monkeypatch.setenv("STARIO_COMPRESS_STREAM_WINDOW_LOG", "bogus")
     with pytest.raises(StarioError, match="STREAM_WINDOW_LOG"):
-        compression_config_from_env()
+        CompressionConfig.from_env()

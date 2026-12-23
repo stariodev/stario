@@ -1396,3 +1396,73 @@ async def test_h2_send_stall_cancels_slowloris_and_trickle_but_keeps_healthy_str
         conns3.sweep(100.0 + step)
     assert rst_streams(bytes(t3.buf)) == []
     proto3.connection_lost(None)
+
+
+async def test_pass5_cleanups_middleware_property_from_env_and_testclient_peer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stario.relay as relay_mod
+    from stario import App, Client, Route
+    from stario.http.client import AppTransport
+    from stario.http.compression import CompressionConfig
+    from stario.http.config import RequestPolicy
+    from stario.telemetry.json import JsonTracer
+    from stario.testing import TestClient
+
+    # 1. Relay exports and privatized internals.
+    assert relay_mod.__all__ == ["Relay", "RelaySubscription"]
+    relay: Relay[int] = Relay()
+    assert not hasattr(relay, "lock")
+    assert not hasattr(relay, "subs")
+    assert not hasattr(relay, "drop_subscription")
+    sub = relay.subscribe("a")
+    for internal in ("invalidate_inbox", "deliver", "enqueue", "wake"):
+        assert not hasattr(sub, internal)
+
+    # 2. Consistent .from_env() classmethods.
+    monkeypatch.setenv("STARIO_REQUESTS_MAX_BODY_BYTES", "12345")
+    assert RequestPolicy.from_env().max_body_bytes == 12345
+    monkeypatch.setenv("STARIO_COMPRESS_MIN_SIZE", "777")
+    assert CompressionConfig.from_env().min_size == 777
+    monkeypatch.setenv("STARIO_TRACERS_JSON_MAX_BATCH_SPANS", "32")
+    with JsonTracer.from_env() as jt:
+        assert jt._max_batch_spans == 32
+
+    # 3. app.middleware read-only property.
+    def mw_a(h):
+        return h
+
+    def mw_b(h):
+        return h
+
+    app = App()
+    assert app.middleware == ()
+    app.use(mw_a).use(mw_b)
+    assert app.middleware == (mw_a, mw_b)
+    with pytest.raises(AttributeError):
+        app.middleware = ()  # type: ignore[misc]
+
+    # 4. AppTransport / TestClient peer= option (H1 & H2, validation & normalization).
+    async def who(c, w) -> None:
+        w.text(c.req.peer)
+
+    app.add(Route("GET /peer"), who)
+
+    for bad_peer in ("not-an-ip", " 127.0.0.1 ", "1.2.3.4%eth0", "fe80::1%"):
+        with pytest.raises(ValueError, match="peer"):
+            AppTransport(app, peer=bad_peer)
+        with pytest.raises(ValueError, match="peer"):
+            TestClient(app, peer=bad_peer)
+    with pytest.raises(TypeError, match="peer"):
+        AppTransport(app, peer=123)  # type: ignore[arg-type]
+
+    for http2 in (False, True):
+        async with TestClient(app, http2=http2, peer="::ffff:203.0.113.5") as client:
+            assert (await client.get("/peer")).text == "203.0.113.5"
+        async with Client(
+            base_url="http://app",
+            transport=AppTransport(app, http2=http2, peer="fe80::0001%en0"),
+        ) as api:
+            assert (await api.get("/peer")).text == "fe80::1"
+        async with TestClient(app, http2=http2) as default_client:
+            assert (await default_client.get("/peer")).text == ""

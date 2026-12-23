@@ -10,7 +10,6 @@ from stario.markup import (
     Comment,
     SafeString,
     Tag,
-    aria,
     baked,
     classes,
     render,
@@ -498,13 +497,11 @@ class TestAttributeTypes:
         with pytest.raises(StarioError, match="Invalid attribute name"):
             render(h.Div(prefixed("data", {"bad key=1": "x"})))
 
-    def test_aria_helper(self):
-        attrs = aria({"label": "Close"})
-        assert type(attrs) is Attrs
-        result = render(h.Button(attrs, "×"))
-        assert 'aria-label="Close"' in result
-
     def test_prefixed_helper(self):
+        attrs = prefixed("aria", {"label": "Close"})
+        assert type(attrs) is Attrs
+        assert 'aria-label="Close"' in render(h.Button(attrs, "×"))
+
         attrs = prefixed("aria", {"expanded": True, "hidden": False})
         result = render(h.Div(attrs))
         # One rule for every attribute: True is present, False is absent.

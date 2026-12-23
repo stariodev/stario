@@ -499,22 +499,22 @@ class JsonTracer:
         if self._flush_each:
             self._output.flush()
 
+    @classmethod
+    def from_env(cls) -> JsonTracer:
+        """Build a `JsonTracer` from `STARIO_TRACERS_JSON*` environment variables.
 
-def json_tracer_from_env() -> JsonTracer:
-    """Build a `JsonTracer` from `STARIO_TRACERS_JSON*` environment variables.
-
-    `STARIO_TRACERS_JSON` names the NDJSON file; unset or empty writes to
-    stdout.
-    """
-    return JsonTracer(
-        path=env_optional_str("STARIO_TRACERS_JSON"),
-        flush_interval=env_float(
-            "STARIO_TRACERS_JSON_FLUSH_INTERVAL", _DEFAULT_FLUSH_INTERVAL
-        ),
-        max_pending_spans=env_int(
-            "STARIO_TRACERS_JSON_MAX_PENDING_SPANS", _DEFAULT_MAX_PENDING_SPANS
-        ),
-        max_batch_spans=env_int(
-            "STARIO_TRACERS_JSON_MAX_BATCH_SPANS", _DEFAULT_MAX_BATCH_SPANS
-        ),
-    )
+        `STARIO_TRACERS_JSON` names the NDJSON file; unset or empty writes to
+        stdout.
+        """
+        return cls(
+            path=env_optional_str("STARIO_TRACERS_JSON"),
+            flush_interval=env_float(
+                "STARIO_TRACERS_JSON_FLUSH_INTERVAL", _DEFAULT_FLUSH_INTERVAL
+            ),
+            max_pending_spans=env_int(
+                "STARIO_TRACERS_JSON_MAX_PENDING_SPANS", _DEFAULT_MAX_PENDING_SPANS
+            ),
+            max_batch_spans=env_int(
+                "STARIO_TRACERS_JSON_MAX_BATCH_SPANS", _DEFAULT_MAX_BATCH_SPANS
+            ),
+        )

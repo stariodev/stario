@@ -20,7 +20,6 @@ __all__ = [
     "Comment",
     "Element",
     "HtmlElement",
-    "HtmlElementTuple",
     "Omitted",
     "SafeString",
     "StyleDeclarations",
@@ -48,8 +47,6 @@ type ClassInput = str | Omitted | Mapping[str, Any]
 type TagAttributeValue = AttributeValue | Attrs
 type TagAttributes = Mapping[str, TagAttributeValue] | Attrs
 
-# Render tree node built by a Tag call (kept under its older alias too).
-type HtmlElementTuple = Element
 # `list[Element]` and `list[str]` are spelled out: `list` is invariant, so a
 # variable `items = [h.Li(t) for t in tags]` (a `list[Element]`) would not
 # pass as `list[HtmlElement]`. With them it passes wherever `HtmlElement` is
