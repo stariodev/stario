@@ -4,7 +4,9 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased (6.0)
+## Unreleased
+
+## 6.0.0 - 2026-12-23
 
 Stario 6.0 removes all deprecated 5.x compatibility shims, hardens Cython and
 Python runtime invariants, cuts import memory and native binary linking, and
