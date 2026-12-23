@@ -7,9 +7,7 @@ without the whole body in memory. `read_form` decides what to keep.
 """
 
 from collections.abc import Iterator
-from dataclasses import dataclass
 from functools import lru_cache
-from urllib.parse import unquote
 
 _PREAMBLE = 0
 _AFTER_DELIMITER = 1
@@ -31,16 +29,40 @@ class MultipartLimitError(MultipartError):
     """A part's header block is larger than the limit (an answer of 413)."""
 
 
-@dataclass(slots=True, frozen=True)
 class PartStart:
-    name: str
-    filename: str | None
-    content_type: str | None
+    __slots__ = ("content_type", "filename", "name")
+
+    def __init__(
+        self, name: str, filename: str | None, content_type: str | None
+    ) -> None:
+        self.name = name
+        self.filename = filename
+        self.content_type = content_type
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not PartStart:
+            return NotImplemented
+        return (
+            self.name == other.name
+            and self.filename == other.filename
+            and self.content_type == other.content_type
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"PartStart(name={self.name!r}, filename={self.filename!r}, "
+            f"content_type={self.content_type!r})"
+        )
 
 
-@dataclass(slots=True, frozen=True)
 class PartEnd:
-    pass
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        return type(other) is PartEnd
+
+    def __repr__(self) -> str:
+        return "PartEnd()"
 
 
 _PART_END = PartEnd()
@@ -74,14 +96,34 @@ def parse_options(
             i += 1
         if i < n and rest[i] == '"':
             i += 1
-            chars: list[str] = []
-            while i < n and rest[i] != '"':
-                if backslash_escapes and rest[i] == "\\" and i + 1 < n:
-                    i += 1
-                chars.append(rest[i])
-                i += 1
-            i += 1  # closing quote
-            item = "".join(chars)
+            start = i
+            if not backslash_escapes:
+                end = rest.find('"', start)
+                if end < 0:
+                    item = rest[start:]
+                    i = n
+                else:
+                    item = rest[start:end]
+                    i = end + 1
+            else:
+                end = rest.find('"', start)
+                bs = rest.find("\\", start, end if end >= 0 else n)
+                if bs < 0:
+                    if end < 0:
+                        item = rest[start:]
+                        i = n
+                    else:
+                        item = rest[start:end]
+                        i = end + 1
+                else:
+                    chars: list[str] = []
+                    while i < n and rest[i] != '"':
+                        if rest[i] == "\\" and i + 1 < n:
+                            i += 1
+                        chars.append(rest[i])
+                        i += 1
+                    i += 1  # closing quote
+                    item = "".join(chars)
         else:
             start = i
             while i < n and rest[i] != ";":
@@ -99,7 +141,7 @@ _CACHED_HEADER_BYTES = 512
 
 def _parse_part_headers(block: bytes) -> PartStart:
     """The `PartStart` of one part header block (`MultipartError` if invalid)."""
-    if len(block) <= _CACHED_HEADER_BYTES:
+    if len(block) <= _CACHED_HEADER_BYTES and b"filename" not in block.lower():
         return _parse_part_headers_cached(block)
     return _parse_part_headers_uncached(block)
 
@@ -126,14 +168,21 @@ def _parse_part_headers_uncached(block: bytes) -> PartStart:
     if filename is not None:
         filename = _unescape_quoted(filename)
     elif "filename*" in params:
-        # RFC 5987 (charset''percent-encoded), which RFC 7578 forbids but
-        # some non-browser clients still send.
+        # RFC 5987/8187 (charset'lang'percent-encoded), which RFC 7578 forbids
+        # but some non-browser clients still send.
         # Only the charsets RFC 8187 requires: the client must not choose
         # the codec (punycode decodes in quadratic time; idna raises).
-        charset, _, encoded = params["filename*"].partition("''")
-        if charset.strip().lower() not in _LATIN1_CHARSETS:
-            charset = "utf-8"
-        filename = unquote(encoded, encoding=charset, errors="replace")
+        raw = params["filename*"]
+        charset, sep1, rest = raw.partition("'")
+        _, sep2, encoded = rest.partition("'")
+        if sep1 and sep2:
+            if charset.strip().lower() not in _LATIN1_CHARSETS:
+                charset = "utf-8"
+            from urllib.parse import unquote
+
+            filename = unquote(encoded, encoding=charset, errors="replace")
+        else:
+            filename = ""
     return PartStart(_unescape_quoted(params["name"]), filename, content_type)
 
 
@@ -173,12 +222,18 @@ class MultipartParser:
                 if at < 0:
                     safe = len(buf) - keep
                     if safe > 0:
-                        yield bytes(buf[:safe])
+                        with memoryview(buf) as mv:
+                            out = mv[:safe].tobytes()
                         del buf[:safe]
+                        yield out
                     return
                 if at:
-                    yield bytes(buf[:at])
-                del buf[: at + len(delimiter)]
+                    with memoryview(buf) as mv:
+                        out = mv[:at].tobytes()
+                    del buf[: at + len(delimiter)]
+                    yield out
+                else:
+                    del buf[: at + len(delimiter)]
                 yield _PART_END
                 self._state = _AFTER_DELIMITER
             elif state == _PREAMBLE:

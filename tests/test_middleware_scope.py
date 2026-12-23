@@ -1,4 +1,4 @@
-"""Middleware composes at compile time and also wraps 404/405 in its scope."""
+"""Middleware composes at compile time: global `app.use()` + explicit `with app.group():`."""
 
 from typing import cast
 
@@ -16,14 +16,14 @@ def _record(calls: list[str], label: str):
     return track(calls, label)
 
 
-async def test_middleware_wraps_default_404_under_its_prefix() -> None:
+async def test_global_middleware_wraps_default_404() -> None:
     calls: list[str] = []
 
     async def handler(_c: Context, w: Writer) -> None:
         w.text("ok")
 
     app = App()
-    app.use("/api", _record(calls, "api"))
+    app.use(_record(calls, "global"))
     app.add(Route("GET /api/users"), handler)
 
     async with TestClient(app) as client:
@@ -31,17 +31,17 @@ async def test_middleware_wraps_default_404_under_its_prefix() -> None:
 
     assert response.status_code == 404
     assert response.text == "Not Found"
-    assert calls == ["api"]
+    assert calls == ["global"]
 
 
-async def test_middleware_wraps_custom_not_found() -> None:
+async def test_global_middleware_wraps_custom_not_found() -> None:
     calls: list[str] = []
 
     async def custom_404(_c: Context, w: Writer) -> None:
         w.text("api 404", 404)
 
     app = App()
-    app.use("/api", _record(calls, "api"))
+    app.use(_record(calls, "global"))
     app.not_found("/api", custom_404)
 
     async with TestClient(app) as client:
@@ -49,17 +49,17 @@ async def test_middleware_wraps_custom_not_found() -> None:
 
     assert response.status_code == 404
     assert response.text == "api 404"
-    assert calls == ["api"]
+    assert calls == ["global"]
 
 
-async def test_middleware_wraps_405_under_its_prefix() -> None:
+async def test_global_middleware_wraps_405() -> None:
     calls: list[str] = []
 
     async def handler(_c: Context, w: Writer) -> None:
         w.text("ok")
 
     app = App()
-    app.use("/api", _record(calls, "api"))
+    app.use(_record(calls, "global"))
     app.add(Route("GET /api/users"), handler)
 
     async with TestClient(app) as client:
@@ -67,18 +67,24 @@ async def test_middleware_wraps_405_under_its_prefix() -> None:
 
     assert response.status_code == 405
     assert response.headers.get("allow") == "GET, HEAD"
-    assert calls == ["api"]
+    assert calls == ["global"]
 
 
-async def test_middleware_does_not_run_outside_its_prefix() -> None:
+async def test_group_middleware_does_not_run_outside_group() -> None:
     calls: list[str] = []
+
+    async def handler(_c: Context, w: Writer) -> None:
+        w.text("ok")
+
     app = App()
-    app.use("/api", _record(calls, "api"))
+    with app.group(_record(calls, "api")):
+        app.add(Route("GET /api/users"), handler)
+    app.add(Route("GET /other"), handler)
 
     async with TestClient(app) as client:
-        response = await client.get("/other/missing")
+        response = await client.get("/other")
 
-    assert response.status_code == 404
+    assert response.status_code == 200
     assert calls == []
 
 
@@ -89,7 +95,7 @@ async def test_root_middleware_wraps_custom_root_not_found_once() -> None:
         w.text("custom 404", 404)
 
     app = App()
-    app.use("/", _record(calls, "root"))
+    app.use(_record(calls, "root"))
     app.not_found("/", custom_404)
 
     async with TestClient(app) as client:
@@ -100,29 +106,29 @@ async def test_root_middleware_wraps_custom_root_not_found_once() -> None:
     assert calls == ["root"]
 
 
-async def test_host_route_composition_order_is_unchanged() -> None:
+async def test_global_group_and_route_composition_order() -> None:
     calls: list[str] = []
 
     async def handler(_c: Context, w: Writer) -> None:
         w.text("ok")
 
     app = App()
-    app.use("//{sub}.example.com", _record(calls, "a"))
-    app.use("/", _record(calls, "b"))
-    app.add(
-        Route("GET //{sub}.example.com/x"),
-        handler,
-        middleware=[_record(calls, "c")],
-    )
+    app.use(_record(calls, "global"))
+    with app.group(_record(calls, "group")):
+        app.add(
+            Route("GET //{sub}.example.com/x"),
+            handler,
+            middleware=[_record(calls, "route")],
+        )
 
     async with TestClient(app) as client:
         response = await client.get("/x", headers={"host": "acme.example.com"})
 
     assert response.status_code == 200
-    assert calls == ["a", "b", "c"]
+    assert calls == ["global", "group", "route"]
 
 
-async def test_route_registered_after_first_lookup_gets_scope_middleware() -> None:
+async def test_route_registered_after_first_lookup_gets_global_middleware() -> None:
     calls: list[str] = []
 
     async def first(_c: Context, w: Writer) -> None:
@@ -132,7 +138,7 @@ async def test_route_registered_after_first_lookup_gets_scope_middleware() -> No
         w.text("second")
 
     app = App()
-    app.use("/api", _record(calls, "api"))
+    app.use(_record(calls, "global"))
     app.add(Route("GET /api/first"), first)
 
     async with TestClient(app) as client:
@@ -141,7 +147,7 @@ async def test_route_registered_after_first_lookup_gets_scope_middleware() -> No
         response = await client.get("/api/second")
 
     assert response.status_code == 200
-    assert calls == ["api", "api"]
+    assert calls == ["global", "global"]
 
 
 async def test_composed_handler_is_checked_for_async() -> None:
@@ -152,8 +158,8 @@ async def test_composed_handler_is_checked_for_async() -> None:
         w.text("ok")
 
     app = App()
-    app.use("/api", bad_middleware)
-    app.add(Route("GET /api/x"), handler)
+    with app.group(bad_middleware):
+        app.add(Route("GET /api/x"), handler)
 
     with pytest.raises(StarioError, match="Composed handler"):
         app.compiled()

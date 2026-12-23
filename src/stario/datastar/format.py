@@ -1,22 +1,43 @@
 """Low-level helpers for JS literals, object expressions, and modifier strings.
 
-Used by attribute and action builders. `literal()`, `string_literal()`,
-`SignalValue`, `Debounce` and `Throttle` are re-exported from
+Used by attribute and action builders. `literal()`, `SignalValue`,
+`Debounce`, `Throttle`, and `Duration` are re-exported from
 `stario.datastar`; import them from there.
 """
 
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, cast
 
 from stario.exceptions import StarioError
-from stario_cython.markup import fragment_cache
+from stario.markup.escape import validate_attribute_key
+from stario_cython.markup import fragment_cache, shared_str
 
-# Characters that cannot appear inside an attribute key (HTML or Datastar
-# parsing would break) — `__` starts a modifier, the rest break the tag.
-_SIGNAL_KEY_BAD_RE = re.compile(r"__|\s|[\"'>/=]")
+_CAMEL_RE = re.compile(r"-[a-z]")
+_UPPER_RE = re.compile(r"[A-Z]")
+
+# Translation table for single-quoted JS string literals:
+# `\x5c`, not `\\`: Datastar's statement splitter reads `\"` and `\'` as an
+# escaped quote without counting backslashes, so a value ending in an escaped
+# backslash would hide the closing quote.
+# `<` -> `\x3c` prevents closing `<script>` or HTML attributes early.
+# NUL inside an HTML attribute arrives as U+FFFD; `\x00` keeps it exact.
+_JS_STR_TABLE = str.maketrans(
+    {
+        "\\": "\\x5c",
+        "<": "\\x3c",
+        "'": "\\'",
+        "\b": "\\b",
+        "\f": "\\f",
+        "\n": "\\n",
+        "\r": "\\r",
+        "\t": "\\t",
+        "\x00": "\\x00",
+        "\u2028": "\\u2028",
+        "\u2029": "\\u2029",
+    }
+)
 
 # Filter types for include/exclude parameters: a list of signal names, or a
 # `str` that is a Datastar (JavaScript) regex.
@@ -34,11 +55,8 @@ type SignalValue = (
 
 # A duration is a string with a unit: whole milliseconds or seconds, "300ms"
 # or "2s". Datastar reads a bare number as milliseconds, Python code as
-# seconds, and a reader cannot tell which one was meant. The 5.8 arguments
-# still take a number with its 5.8 meaning and warn (`stario.datastar._legacy`);
-# arguments added in 5.9 raise.
+# seconds, and a reader cannot tell which one was meant.
 type Duration = str
-type TimeValue = Duration
 
 # Validated durations (str -> int milliseconds), bounded by refusing new
 # entries past the cap, never by clearing (another thread may be reading).
@@ -50,13 +68,14 @@ _DURATION_CACHE_MAX = 256
 
 def _plain_json(value: Any) -> Any:
     """`value` with every non-dict Mapping as a dict and every other Sequence
-    (not str or bytes) as a list, recursively, for the JSON encoder."""
+    (not str, bytes, bytearray, or memoryview) as a list, recursively, for the
+    JSON encoder."""
     t = type(value)
     if t is str or t is int or t is float or t is bool or value is None:
         return value
     if isinstance(value, Mapping):
         return {k: _plain_json(v) for k, v in cast(Mapping[Any, Any], value).items()}
-    if isinstance(value, (str, bytes, bytearray)):
+    if isinstance(value, (str, bytes, bytearray, memoryview)):
         return value
     if isinstance(value, Sequence):
         return [_plain_json(v) for v in cast(Sequence[Any], value)]
@@ -92,7 +111,7 @@ def _duration_error(name: str, value: object) -> StarioError:
             millis = number * 1000
             hint = (
                 f"For {number:g} seconds write {name}='{millis:g}ms'."
-                if millis == int(millis)
+                if math.isfinite(millis) and millis == int(millis)
                 else "Durations are whole milliseconds or seconds."
             )
         else:
@@ -142,7 +161,7 @@ def duration_ms(value: object, name: str) -> int:
         ):
             ms = int(digits) if value.endswith("ms") else int(digits) * 1000
             if len(_DURATION_MS) < _DURATION_CACHE_MAX:
-                _DURATION_MS[value] = ms
+                _DURATION_MS.setdefault(shared_str(value), ms)
             return ms
     raise _duration_error(name, value)
 
@@ -153,18 +172,6 @@ def duration(value: object, name: str) -> str:
     return cast(str, value)
 
 
-def has_str(value: object) -> bool:
-    """True when `value` is a `str` or a mapping or list holding one."""
-    if isinstance(value, str):
-        return True
-    if isinstance(value, Mapping):
-        return any(has_str(v) for v in cast(Mapping[object, object], value).values())
-    if isinstance(value, (list, tuple)):
-        return any(has_str(v) for v in cast(Sequence[object], value))
-    return False
-
-
-@dataclass(frozen=True, slots=True)
 class Debounce:
     """`debounce=` with edge flags. Defaults are Datastar's: trailing edge only.
 
@@ -176,27 +183,60 @@ class Debounce:
     Write the plain string (`debounce="300ms"`) when the defaults fit.
     """
 
-    wait: Duration
-    leading: bool = False
-    trailing: bool = True
-    modifier: str = field(init=False, repr=False, compare=False)
+    __slots__ = ("leading", "modifier", "trailing", "wait")
 
-    def __post_init__(self) -> None:
-        text = "debounce." + duration(self.wait, "Debounce.wait")
-        if self.leading:
+    wait: Duration
+    leading: bool
+    trailing: bool
+    modifier: str
+
+    def __init__(
+        self,
+        wait: Duration,
+        leading: bool = False,
+        trailing: bool = True,
+    ) -> None:
+        text = "debounce." + duration(wait, "Debounce.wait")
+        if leading:
             text += ".leading"
-        if not self.trailing:
-            if not self.leading:
+        if not trailing:
+            if not leading:
                 raise StarioError(
                     "Debounce(leading=False, trailing=False) never runs",
-                    context={"wait": self.wait},
+                    context={"wait": wait},
                     help_text="Keep the default trailing=True, or set leading=True.",
                 )
             text += ".notrailing"
+        object.__setattr__(self, "wait", wait)
+        object.__setattr__(self, "leading", leading)
+        object.__setattr__(self, "trailing", trailing)
         object.__setattr__(self, "modifier", text)
 
+    def __setattr__(self, name: str, value: object) -> NoReturn:
+        raise AttributeError(f"cannot assign to field {name!r}")
 
-@dataclass(frozen=True, slots=True)
+    def __delattr__(self, name: str) -> NoReturn:
+        raise AttributeError(f"cannot delete field {name!r}")
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not Debounce:
+            return NotImplemented
+        return (
+            self.wait == other.wait
+            and self.leading == other.leading
+            and self.trailing == other.trailing
+        )
+
+    def __hash__(self) -> int:
+        return hash((Debounce, self.wait, self.leading, self.trailing))
+
+    def __repr__(self) -> str:
+        return (
+            f"Debounce(wait={self.wait!r}, leading={self.leading!r}, "
+            f"trailing={self.trailing!r})"
+        )
+
+
 class Throttle:
     """`throttle=` with edge flags. Defaults are Datastar's: leading edge only.
 
@@ -208,54 +248,80 @@ class Throttle:
     Write the plain string (`throttle="100ms"`) when the defaults fit.
     """
 
-    wait: Duration
-    leading: bool = True
-    trailing: bool = False
-    modifier: str = field(init=False, repr=False, compare=False)
+    __slots__ = ("leading", "modifier", "trailing", "wait")
 
-    def __post_init__(self) -> None:
-        text = "throttle." + duration(self.wait, "Throttle.wait")
-        if not self.leading:
-            if not self.trailing:
+    wait: Duration
+    leading: bool
+    trailing: bool
+    modifier: str
+
+    def __init__(
+        self,
+        wait: Duration,
+        leading: bool = True,
+        trailing: bool = False,
+    ) -> None:
+        text = "throttle." + duration(wait, "Throttle.wait")
+        if not leading:
+            if not trailing:
                 raise StarioError(
                     "Throttle(leading=False, trailing=False) never runs",
-                    context={"wait": self.wait},
+                    context={"wait": wait},
                     help_text="Keep the default leading=True, or set trailing=True.",
                 )
             text += ".noleading"
-        if self.trailing:
+        if trailing:
             text += ".trailing"
+        object.__setattr__(self, "wait", wait)
+        object.__setattr__(self, "leading", leading)
+        object.__setattr__(self, "trailing", trailing)
         object.__setattr__(self, "modifier", text)
+
+    def __setattr__(self, name: str, value: object) -> NoReturn:
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> NoReturn:
+        raise AttributeError(f"cannot delete field {name!r}")
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not Throttle:
+            return NotImplemented
+        return (
+            self.wait == other.wait
+            and self.leading == other.leading
+            and self.trailing == other.trailing
+        )
+
+    def __hash__(self) -> int:
+        return hash((Throttle, self.wait, self.leading, self.trailing))
+
+    def __repr__(self) -> str:
+        return (
+            f"Throttle(wait={self.wait!r}, leading={self.leading!r}, "
+            f"trailing={self.trailing!r})"
+        )
+
+
+def _rate_limit_to_string(
+    kind: Literal["debounce", "throttle"],
+    value: Duration | Debounce | Throttle,
+    cls: type[Debounce] | type[Throttle],
+) -> str:
+    if type(value) is str:
+        return f"{kind}.{duration(value, kind)}"
+    if type(value) is cls:
+        return cast(Debounce | Throttle, value).modifier
+    raise _duration_error(kind, value)
 
 
 def debounce_to_string(debounce: Duration | Debounce) -> str:
     """`debounce=` as its Datastar modifier (`debounce.300ms[.leading]`)."""
-    if type(debounce) is str:
-        return "debounce." + duration(debounce, "debounce")
-    if type(debounce) is Debounce:
-        return debounce.modifier
-    from stario.datastar._legacy import legacy_duration, legacy_edges
-
-    if type(debounce) is tuple:
-        return legacy_edges(
-            "debounce", cast(tuple[Any, ...], debounce), ("leading", "notrailing")
-        )
-    return "debounce." + legacy_duration(debounce, "debounce")
+    return _rate_limit_to_string("debounce", debounce, Debounce)
 
 
 def throttle_to_string(throttle: Duration | Throttle) -> str:
     """`throttle=` as its Datastar modifier (`throttle.100ms[.trailing]`)."""
-    if type(throttle) is str:
-        return "throttle." + duration(throttle, "throttle")
-    if type(throttle) is Throttle:
-        return throttle.modifier
-    from stario.datastar._legacy import legacy_duration, legacy_edges
-
-    if type(throttle) is tuple:
-        return legacy_edges(
-            "throttle", cast(tuple[Any, ...], throttle), ("noleading", "trailing")
-        )
-    return "throttle." + legacy_duration(throttle, "throttle")
+    return _rate_limit_to_string("throttle", throttle, Throttle)
 
 
 def string_literal(value: str) -> str:
@@ -268,31 +334,13 @@ def string_literal(value: str) -> str:
     element and an HTML attribute — user text cannot close either early.
 
     ```python
-    from stario.datastar import string_literal
-    from stario.datastar.format import js_object
+    from stario.datastar.format import js_object, string_literal
 
     js_object(filterSignals={"include": string_literal(r"foo.*")})
     # → "{'filterSignals':{'include':'foo.*'}}"  (JS object literal string for options)
     ```
     """
-    escaped = (
-        # `\x5c`, not `\\`: Datastar's statement splitter reads `\"` and
-        # `\'` as an escaped quote without counting backslashes, so a value
-        # ending in an escaped backslash would hide the closing quote.
-        value.replace("\\", "\\x5c")
-        .replace("<", "\\x3c")
-        .replace("'", "\\'")
-        .replace("\b", "\\b")
-        .replace("\f", "\\f")
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-        # A NUL inside an HTML attribute arrives as U+FFFD.
-        .replace("\x00", "\\x00")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
-    return f"'{escaped}'"
+    return f"'{value.translate(_JS_STR_TABLE)}'"
 
 
 def _js_expr(value: Any) -> str:
@@ -318,10 +366,14 @@ def _js_expr(value: Any) -> str:
         return value
     if isinstance(value, dict):
         mapping = cast(dict[str, Any], value)
-        pair_parts: list[str] = []
-        for key, item in mapping.items():
-            pair_parts.append(f"{string_literal(str(key))}:{_js_expr(item)}")
-        return "{" + ",".join(pair_parts) + "}"
+        return (
+            "{"
+            + ",".join(
+                f"{string_literal(str(key))}:{_js_expr(item)}"
+                for key, item in mapping.items()
+            )
+            + "}"
+        )
     if isinstance(value, (list, tuple)):
         seq = cast(list[Any] | tuple[Any, ...], value)
         return "[" + ",".join(_js_expr(item) for item in seq) + "]"
@@ -358,8 +410,7 @@ def js_object(__obj: dict[str, Any] | None = None, /, **kwargs: Any) -> str:
     `payload=` write `literal({...})` (data) or one expression string.
     """
     obj = __obj if __obj is not None else kwargs
-    pairs = (f"{string_literal(str(k))}:{_js_expr(v)}" for k, v in obj.items())
-    return "{" + ",".join(pairs) + "}"
+    return _js_expr(obj)
 
 
 def parse_filter_value(value: FilterValue) -> str:
@@ -465,16 +516,19 @@ def literal(value: SignalValue) -> str:
     if isinstance(value, Mapping):
         parts: list[str] = []
         for key, item in cast(Mapping[object, SignalValue], value).items():
-            if isinstance(key, str) and type(key) is not str:
-                key = str.__str__(key)
             if type(key) is not str:
-                raise StarioError(
-                    f"literal() object keys must be str, not {type(key).__name__}",
-                    context={"key": repr(key)[:100]},
-                )
+                if isinstance(key, str):
+                    key = str.__str__(key)
+                else:
+                    raise StarioError(
+                        f"literal() object keys must be str, not {type(key).__name__}",
+                        context={"key": repr(key)[:100]},
+                    )
             parts.append(string_literal(key) + ":" + literal(item))
         return "{" + ",".join(parts) + "}"
-    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+    if isinstance(value, Sequence) and not isinstance(
+        value, (bytes, bytearray, memoryview)
+    ):
         return "[" + ",".join(literal(item) for item in value) + "]"
     raise StarioError(
         f"literal() cannot write a {type(value).__name__}",
@@ -496,7 +550,9 @@ def check_signal_name(name: object) -> None:
     if (
         not isinstance(name, str)
         or not name
-        or any(part == "" for part in name.split("."))
+        or name[0] == "."
+        or name[-1] == "."
+        or ".." in name
     ):
         raise StarioError(
             f"Invalid Datastar signal name: {name!r}",
@@ -556,6 +612,8 @@ def _check_signal_keys(mapping: Mapping[str, Any]) -> bool:
         # non-empty); a plain name just has to be a non-empty str.
         if type(key) is not str or not key:
             check_signal_name(key)
+            if "." in key:
+                dotted = True
         elif "." in key:
             check_signal_name(key)
             dotted = True
@@ -596,14 +654,24 @@ def _merge_signal(node: dict[str, Any], parts: list[str], value: Any, key: str) 
         node[leaf] = value
 
 
+def _expand_for_encode(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Validate and expand dotted signal keys; returns `payload` unchanged when
+    it is already a plain dict with no dotted keys."""
+    if not _check_signal_keys(payload):
+        return payload if type(payload) is dict else dict(payload)
+    tree: dict[str, Any] = {}
+    for key, value in payload.items():
+        _merge_signal(tree, key.split("."), value, key)
+    return tree
+
+
 def expand_signal_paths(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Expand dotted signal keys into nested objects.
 
     Datastar's JSON signal patches treat each object key literally, so a
     wire `{"ui.open": true}` would create one signal named `ui.open` that
     `$ui.open` and `data-bind="ui.open"` cannot reach. Stario expands a dot to a nested
-    path instead: `{"ui.open": True}` becomes `{"ui": {"open": True}}` —
-    the same signal `data.signal("ui.open", ...)` sets.
+    path instead: `{"ui.open": True}` becomes `{"ui": {"open": True}}`.
 
     Mapping values merge into the path tree recursively; every other
     value — including `None`, which removes a signal — is a leaf.
@@ -620,7 +688,7 @@ def expand_signal_paths(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 def _ds_camel(text: str) -> str:
     """Port of Datastar `modifyCasing` camel: `-x` becomes `X`."""
-    return re.sub(r"-[a-z]", lambda m: m[0][1].upper(), text)
+    return _CAMEL_RE.sub(lambda m: m[0][1].upper(), text)
 
 
 def _ds_pascal(text: str) -> str:
@@ -646,7 +714,7 @@ def signal_attr_key(name: str) -> str:
     ```
     """
     check_signal_name(name)
-    if _SIGNAL_KEY_BAD_RE.search(name):
+    if "__" in name:
         raise StarioError(
             f"Signal name cannot be spelled as a Datastar attribute key: {name!r}",
             context={"signal_name": name},
@@ -655,23 +723,33 @@ def signal_attr_key(name: str) -> str:
                 "camelCase, snake_case, or kebab-case."
             ),
         )
-    if not any(c.isupper() for c in name):
-        return name + "__case.kebab"
-    kebabed = re.sub(r"[A-Z]", lambda m: "-" + m[0].lower(), name)
-    if name[0].isupper():
-        candidate = kebabed.lstrip("-")
-        if _ds_pascal(candidate) == name:
-            return candidate + "__case.pascal"
-    elif _ds_camel(kebabed) == name:
-        return kebabed
-    raise StarioError(
-        f"Signal name cannot be spelled as a Datastar attribute key: {name!r}",
-        context={"signal_name": name},
-        help_text=(
-            "Use a name Datastar can spell in an attribute key, for example "
-            "camelCase, snake_case, or kebab-case."
-        ),
-    )
+    try:
+        validate_attribute_key(name)
+    except StarioError as exc:
+        raise StarioError(
+            f"Signal name cannot be spelled as a Datastar attribute key: {name!r}",
+            context={"signal_name": name},
+            help_text=(
+                "Use a name Datastar can spell in an attribute key, for example "
+                "camelCase, snake_case, or kebab-case."
+            ),
+        ) from exc
+    try:
+        spelled, case = key_case(name)
+    except StarioError as exc:
+        raise StarioError(
+            f"Signal name cannot be spelled as a Datastar attribute key: {name!r}",
+            context={"signal_name": name},
+            help_text=(
+                "Use a name Datastar can spell in an attribute key, for example "
+                "camelCase, snake_case, or kebab-case."
+            ),
+        ) from exc
+    if case is None:
+        return spelled + "__case.kebab"
+    if case == "pascal":
+        return spelled + "__case.pascal"
+    return spelled
 
 
 def key_case(name: str) -> tuple[str, Case | None]:
@@ -694,7 +772,7 @@ def key_case(name: str) -> tuple[str, Case | None]:
     # Most names are lower case already: one C call before the slow scan.
     if name == name.lower() or not any(c.isupper() for c in name):
         return name, None
-    kebabed = re.sub(r"[A-Z]", lambda m: "-" + m[0].lower(), name)
+    kebabed = _UPPER_RE.sub(lambda m: "-" + m[0].lower(), name)
     if name[0].isupper():
         candidate = kebabed.lstrip("-")
         if _ds_pascal(candidate) == name:
@@ -725,50 +803,12 @@ def to_kebab_key(key: str) -> str:
     if key.islower():
         return key
 
-    if key[0].isupper():
-        parts: list[str] = []
-        for i, c in enumerate(key):
-            if c.isupper():
-                if i:
-                    parts.append("-")
-                parts.append(c.lower())
-            else:
-                parts.append(c)
-        return "".join(parts)
-
-    parts = []
-    for c in key:
+    parts: list[str] = []
+    for i, c in enumerate(key):
         if c.isupper():
-            parts.append("-")
+            if i:
+                parts.append("-")
             parts.append(c.lower())
         else:
             parts.append(c)
     return "".join(parts)
-
-
-# 5.9 names that moved: `time_to_string` stays as it was (a 5.8 shim that
-# warns when called); the others warn when they are read.
-_MOVED = {
-    "legacy_duration": "stario.datastar._legacy",
-    "legacy_duration_ms": "stario.datastar._legacy",
-    "warn_deprecated": "stario._deprecate",
-}
-
-
-def __getattr__(name: str) -> Any:
-    # `time_to_string` is a 5.8 shim; it lives in `_legacy`, which 6.0 deletes.
-    if name == "time_to_string":
-        from stario.datastar import _legacy
-
-        return _legacy.time_to_string
-    if name in _MOVED:
-        import importlib
-
-        from stario._deprecate import warn_deprecated
-
-        warn_deprecated(
-            f"stario.datastar.format.{name} is deprecated: it was an internal "
-            "helper, with no public replacement. Removed in 6.0."
-        )
-        return getattr(importlib.import_module(_MOVED[name]), name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

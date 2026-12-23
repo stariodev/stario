@@ -12,13 +12,11 @@ join as `" ".join(parts)` → `<METHOD> <url>`. `method=`, `host=`, and
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import NoReturn, cast
+from typing import NoReturn
 from urllib.parse import quote, urlencode
 
 from stario.exceptions import StarioError
 from stario.http.segment import Segment, parse_route
-
-HTTP_METHODS = ("GET", "QUERY", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
 
 
 def normalize_path(path: str) -> str:
@@ -174,40 +172,37 @@ def _enc_catchall_host(value: object, name: str) -> str:
     return ".".join(quote(part, safe="") for part in labels)
 
 
-_HREF_NS: dict[str, object] = {
-    "P": _enc_path,
-    "C": _enc_catchall_path,
-    "H": _enc_host,
-    "K": _enc_catchall_host,
-}
+type _HrefEncoder = Callable[[object, str], str]
+type _HrefPart = str | tuple[int, str, _HrefEncoder]
+type _HrefPlan = tuple[tuple[str, ...], tuple[_HrefPart, ...]]
 
 
 def _compile_href(
     host_segments: tuple[Segment, ...],
     path_segments: tuple[Segment, ...],
-    target: str,
-) -> Callable[..., str] | None:
+) -> _HrefPlan | None:
     names: list[str] = []
-    pieces: list[str] = []
+    pieces: list[_HrefPart] = []
     pending: list[str] = []
 
     def flush() -> None:
         if not pending:
             return
-        text = "".join(pending)
+        pieces.append("".join(pending))
         pending.clear()
-        pieces.append(repr(text))
 
     def literal(text: str) -> None:
         pending.append(text)
 
     def param(segment: Segment, where: str) -> None:
         flush()
+        idx = len(names)
         names.append(segment.name)
-        slot = "K" if where == "host" else "C"
-        if segment.kind != "catchall":
-            slot = "H" if where == "host" else "P"
-        pieces.append(f"{slot}({segment.name},{segment.name!r})")
+        if segment.kind == "catchall":
+            enc = _enc_catchall_host if where == "host" else _enc_catchall_path
+        else:
+            enc = _enc_host if where == "host" else _enc_path
+        pieces.append((idx, segment.name, enc))
 
     if host_segments:
         literal("//")
@@ -231,45 +226,49 @@ def _compile_href(
     if not names:
         return None
     flush()
-    source = (
-        f"def href({', '.join(names)}):\n    return ''.join(({', '.join(pieces)},))\n"
-    )
-    namespace = dict(_HREF_NS)
-    exec(compile(source, f"<stario href {target}>", "exec"), namespace)
-    return cast(Callable[..., str], namespace["href"])
+    return tuple(names), tuple(pieces)
 
 
 def _fill_href(
-    fn: Callable[..., str],
+    plan: _HrefPlan,
     args: tuple[object, ...],
     params: Mapping[str, object],
     target: str,
 ) -> str:
-    names = fn.__code__.co_varnames[: fn.__code__.co_argcount]
-    if len(args) > len(names):
+    names, pieces = plan
+    n_args = len(args)
+    if n_args > len(names):
         raise StarioError(
             "Route too many positional parameters",
             context={"target": target},
         )
-    for key in params:
-        if key not in names:
-            raise StarioError(
-                "Route unknown parameter",
-                context={"target": target},
-            )
+    if params:
+        for key in params:
+            if key not in names:
+                raise StarioError(
+                    "Route unknown parameter",
+                    context={"target": target},
+                )
+    values: list[object] = []
     for i, name in enumerate(names):
-        if i < len(args):
+        if i < n_args:
             if name in params:
                 raise StarioError(
                     "Route parameter given more than once",
                     context={"target": target},
                 )
-        elif name not in params:
+            values.append(args[i])
+        elif name in params:
+            values.append(params[name])
+        else:
             raise StarioError(
                 "Route parameter missing",
                 context={"target": target},
             )
-    return fn(*args, **params)
+    return "".join(
+        piece if isinstance(piece, str) else piece[2](values[piece[0]], piece[1])
+        for piece in pieces
+    )
 
 
 class Route:
@@ -302,7 +301,7 @@ class Route:
     pattern: str
     _host_segments: tuple[Segment, ...]
     _path_segments: tuple[Segment, ...]
-    _href: Callable[..., str] | None
+    _href: _HrefPlan | None
 
     def __init__(
         self,
@@ -374,9 +373,7 @@ class Route:
         object.__setattr__(
             self, "pattern", target if not token else f"{token} {target}"
         )
-        object.__setattr__(
-            self, "_href", _compile_href(host_segments, path_segments, target)
-        )
+        object.__setattr__(self, "_href", _compile_href(host_segments, path_segments))
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("Route is immutable")

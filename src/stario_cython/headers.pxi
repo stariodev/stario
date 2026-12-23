@@ -1,7 +1,7 @@
 """Response header list (``w.headers``). Included into ``exchange.pyx``."""
 
 cdef enum:
-    INTERN_MAX = 36
+    INTERN_MAX = 48
     INTERN_TABLE_SIZE = 64
 
 cdef extern from *:
@@ -78,6 +78,10 @@ cdef extern from *:
         return 0;
     }
 
+    static int stario_dict_get_ref(PyObject* d, PyObject* key, PyObject** out) {
+        return PyDict_GetItemRef(d, key, out);
+    }
+
     static int stario_header_value_ok(const unsigned char* p, Py_ssize_t n) {
         Py_ssize_t i;
         stario_hdr_lower_init();
@@ -95,6 +99,7 @@ cdef extern from *:
         Py_ssize_t cap,
         Py_ssize_t* out_n,
     ) except -1
+    int stario_dict_get_ref(object d, object key, PyObject** out) except -1
     int stario_header_value_ok(const unsigned char* p, Py_ssize_t n) noexcept
     void stario_hdr_lower_init() noexcept
     const uint8_t stario_hdr_lower[256]
@@ -134,14 +139,20 @@ cdef void _intern_add(const char* src):
     cdef Py_ssize_t n = 0
     cdef int index = _INTERN_COUNT
     cdef uint32_t slot
+    cdef object py_name
+    cdef object wire_name
     if index >= INTERN_MAX:
         return
     while src[n] != 0:
         n += 1
     _INTERN_C[index] = src
     _INTERN_N[index] = n
-    _INTERN_PY.append(PyBytes_FromStringAndSize(src, n))
-    _INTERN_WIRE.append(_make_wire_name(src, <size_t>n))
+    py_name = PyBytes_FromStringAndSize(src, n)
+    wire_name = _make_wire_name(src, <size_t>n)
+    stario_immortalize(<PyObject*>py_name)
+    stario_immortalize(<PyObject*>wire_name)
+    _INTERN_PY.append(py_name)
+    _INTERN_WIRE.append(wire_name)
     slot = _hash_bytes(src, <size_t>n) & (INTERN_TABLE_SIZE - 1)
     while _INTERN_SLOT[slot] != 0:
         slot = (slot + 1) & (INTERN_TABLE_SIZE - 1)
@@ -186,6 +197,11 @@ cdef void _init_intern() noexcept:
     _intern_add("last-event-id")
     _intern_add("date")
     _intern_add("set-cookie")
+    _intern_add("authorization")
+    _intern_add("proxy-authorization")
+    _intern_add("idempotency-key")
+    stario_immortalize(<PyObject*>_INTERN_PY)
+    stario_immortalize(<PyObject*>_INTERN_WIRE)
 
 
 _init_intern()
@@ -328,26 +344,31 @@ cdef object _encode_value_bytes(object value):
     return raw
 
 
-# Common content-types. Identity hits skip the CR/LF scan; equal-but-not-
-# identical bytes reuse the interned copy. [0] is the last caller object,
-# [1] is the intern table (a list so the inline helper can mutate it).
+# Common content-types. Identity hits skip the CR/LF scan and write no
+# shared state; equal-but-not-identical bytes reuse the immortalized cache
+# entry (never cleared, capped at 64 entries and 256 bytes).
 cdef object CT_TEXT_PLAIN = b"text/plain"
 cdef object CT_TEXT_PLAIN_UTF8 = b"text/plain; charset=utf-8"
 cdef object CT_JSON = b"application/json"
 cdef object CT_JSON_UTF8 = b"application/json; charset=utf-8"
 cdef object CT_HTML_UTF8 = b"text/html; charset=utf-8"
 cdef object CT_OCTET = b"application/octet-stream"
-cdef list _CT_STATE = [
-    CT_TEXT_PLAIN_UTF8,
-    {
-        CT_TEXT_PLAIN: CT_TEXT_PLAIN,
-        CT_TEXT_PLAIN_UTF8: CT_TEXT_PLAIN_UTF8,
-        CT_JSON: CT_JSON,
-        CT_JSON_UTF8: CT_JSON_UTF8,
-        CT_HTML_UTF8: CT_HTML_UTF8,
-        CT_OCTET: CT_OCTET,
-    },
-]
+stario_immortalize_owned(<PyObject*>CT_TEXT_PLAIN)
+stario_immortalize_owned(<PyObject*>CT_TEXT_PLAIN_UTF8)
+stario_immortalize_owned(<PyObject*>CT_JSON)
+stario_immortalize_owned(<PyObject*>CT_JSON_UTF8)
+stario_immortalize_owned(<PyObject*>CT_HTML_UTF8)
+stario_immortalize_owned(<PyObject*>CT_OCTET)
+
+cdef dict _CT_CACHE = {
+    CT_TEXT_PLAIN: CT_TEXT_PLAIN,
+    CT_TEXT_PLAIN_UTF8: CT_TEXT_PLAIN_UTF8,
+    CT_JSON: CT_JSON,
+    CT_JSON_UTF8: CT_JSON_UTF8,
+    CT_HTML_UTF8: CT_HTML_UTF8,
+    CT_OCTET: CT_OCTET,
+}
+stario_immortalize(<PyObject*>_CT_CACHE)
 
 
 cdef object _content_type_checked(object value):
@@ -364,36 +385,34 @@ cdef object _content_type_checked(object value):
 
 cdef inline object _content_type_bytes(object value):
     """``respond()``'s Content-Type as wire bytes; StarioError if invalid."""
+    cdef PyObject* hit = NULL
     cdef object cached
-    cdef dict table
-    if value is _CT_STATE[0]:
-        return value
+    cdef object frozen
     if (
         value is CT_TEXT_PLAIN_UTF8
-        or value is CT_TEXT_PLAIN
+        or value is CT_HTML_UTF8
         or value is CT_JSON_UTF8
         or value is CT_JSON
-        or value is CT_HTML_UTF8
+        or value is CT_TEXT_PLAIN
         or value is CT_OCTET
     ):
-        _CT_STATE[0] = value
         return value
     if type(value) is bytes:
-        table = <dict>_CT_STATE[1]
-        cached = table.get(value)
-        if cached is not None:
-            _CT_STATE[0] = value
+        if stario_dict_get_ref(_CT_CACHE, value, &hit) > 0:
+            cached = <object>hit
+            Py_DECREF(cached)
             return cached
     value = _content_type_checked(value)
-    if type(value) is bytes:
-        table = <dict>_CT_STATE[1]
-        if len(table) < 64:
-            table[value] = value
-    _CT_STATE[0] = value
+    if type(value) is bytes and PyBytes_GET_SIZE(value) <= 256 and len(_CT_CACHE) < 64:
+        frozen = PyBytes_FromStringAndSize(
+            PyBytes_AS_STRING(value), PyBytes_GET_SIZE(value)
+        )
+        stario_immortalize(<PyObject*>frozen)
+        return _CT_CACHE.setdefault(frozen, frozen)
     return value
 
 
-def encode_header_value(str value):
+def encode_header_value(str value not None):
     """Validate and return wire bytes for a header value."""
     return _encode_value(value)
 
@@ -417,6 +436,7 @@ cdef object RESPOND_TE_ERROR = (
 
 
 @cython.final
+@cython.no_gc
 cdef class Headers:
     def __init__(self, raw_header_data=None):
         cdef object key
@@ -438,7 +458,7 @@ cdef class Headers:
     cdef Py_ssize_t _find_n(self, const char* name, Py_ssize_t n) noexcept:
         cdef char buf[HEADER_NAME_STACK]
         cdef Py_ssize_t i
-        if n >= HEADER_NAME_STACK:
+        if self._n == 0 or n >= HEADER_NAME_STACK:
             return -1
         _lower_copy(buf, name, <size_t>n)
         for i in range(self._n):
@@ -460,6 +480,9 @@ cdef class Headers:
                 self._names[w] = self._names[i]
                 self._values[w] = self._values[i]
             w += 1
+        for i in range(w, self._n):
+            self._names[i] = None
+            self._values[i] = None
         return w
 
     cdef void _store_at(self, Py_ssize_t index, object wire, object line):
@@ -500,6 +523,23 @@ cdef class Headers:
         )
         self._n += 1
 
+    cdef void c_add_raw(
+        self,
+        const char* name,
+        Py_ssize_t nlen,
+        const char* value,
+        Py_ssize_t vlen,
+    ):
+        cdef object wire = _intern_wire_name(name, <size_t>nlen)
+        cdef object line = PyBytes_FromStringAndSize(NULL, vlen + 2)
+        cdef char* dst = PyBytes_AS_STRING(line)
+        if vlen:
+            memcpy(dst, value, <size_t>vlen)
+        dst[vlen] = '\r'
+        dst[vlen + 1] = '\n'
+        self._store_at(self._n, wire, line)
+        self._n += 1
+
     cdef void c_remove(self, object name):
         cdef bytes key = <bytes>name
         self._n = self._compact_except(
@@ -507,10 +547,14 @@ cdef class Headers:
             PyBytes_GET_SIZE(key),
         )
 
-    cdef void c_clear(self):
+    cdef void c_clear(self) noexcept:
+        cdef Py_ssize_t i
+        for i in range(self._n):
+            self._names[i] = None
+            self._values[i] = None
         self._n = 0
 
-    cdef bint c_empty(self):
+    cdef bint c_empty(self) noexcept:
         return self._n == 0
 
     cdef bint c_vary_contains(self, object token):
@@ -529,33 +573,30 @@ cdef class Headers:
         return False
 
     cdef void c_merge_vary(self, object token):
-        cdef object existing = self.c_get(b"vary")
-        cdef object stripped
+        cdef Py_ssize_t i
+        cdef object value
+        cdef object raw_part
         cdef object part
-        cdef object token_lower
-        cdef bint has_value
-        if existing is None:
-            self.c_set(b"vary", token)
-            return
-        stripped = existing.strip()
-        if not stripped:
-            self.c_set(b"vary", token)
-            return
-        if stripped == b"*":
-            return
-        token_lower = token.lower()
-        has_value = False
-        for raw_part in existing.split(b","):
-            part = raw_part.strip()
-            if not part:
+        cdef object token_lower = token.lower()
+        cdef list kept = []
+        cdef bint has_vary = False
+        for i in range(self._n):
+            if not _wire_is(self._names[i], "vary", 4):
                 continue
-            has_value = True
-            if part == b"*" or part.lower() == token_lower:
-                return
-        if has_value:
-            self.c_set(b"vary", existing.rstrip() + b", " + token)
-        else:
+            has_vary = True
+            value = _bare_bytes(self._values[i], 2)
+            for raw_part in value.split(b","):
+                part = raw_part.strip()
+                if not part:
+                    continue
+                if part == b"*" or part.lower() == token_lower:
+                    return
+                kept.append(part)
+        if not has_vary or not kept:
             self.c_set(b"vary", token)
+            return
+        kept.append(token)
+        self.c_set(b"vary", b", ".join(kept))
 
     cdef int _add_ba(
         self,
@@ -565,13 +606,21 @@ cdef class Headers:
         Py_ssize_t n,
     ) except -1:
         cdef bytearray ba = buf
-        cdef Py_ssize_t need = length[0] + n
+        cdef Py_ssize_t need
         cdef Py_ssize_t cap = PyByteArray_GET_SIZE(ba)
         cdef Py_ssize_t next_cap
         if n <= 0:
             return 0
+        if n > PY_SSIZE_T_MAX - length[0]:
+            raise MemoryError()
+        need = length[0] + n
         if need > cap:
-            next_cap = 256 if cap == 0 else cap * 2
+            if cap == 0:
+                next_cap = 256
+            elif cap > PY_SSIZE_T_MAX // 2:
+                next_cap = need
+            else:
+                next_cap = cap * 2
             if next_cap < need:
                 next_cap = need
             if PyByteArray_Resize(ba, next_cap) < 0:
@@ -691,13 +740,13 @@ cdef class Headers:
             self._write_pair_at(buf, length, i)
         return 0
 
-    def add(self, str name, str value):
+    def add(self, str name not None, str value not None):
         self.c_add(_encode_name(name), _encode_value(value))
 
     def unsafe_add(self, bytes name not None, bytes value not None):
         self.c_add(name, value)
 
-    def set(self, str name, str value):
+    def set(self, str name not None, str value not None):
         self.c_set(_encode_name(name), _encode_value(value))
 
     def unsafe_set(self, bytes name not None, bytes value not None):
@@ -707,7 +756,7 @@ cdef class Headers:
         """Append `token` to `Vary` unless it, or `*`, is already listed."""
         self.c_merge_vary(token)
 
-    def setdefault(self, str name, str value):
+    def setdefault(self, str name not None, str value not None):
         cdef object key = _encode_name(name)
         cdef object existing = self.c_get(key)
         cdef object encoded
@@ -717,7 +766,7 @@ cdef class Headers:
         self.c_set(key, encoded)
         return encoded.decode("latin-1")
 
-    def get(self, str name, default=None):
+    def get(self, str name not None, default=None):
         cdef object wire = self.c_get(_encode_name(name))
         if wire is None:
             return default
@@ -729,7 +778,7 @@ cdef class Headers:
             return default
         return value
 
-    def getlist(self, str name):
+    def getlist(self, str name not None):
         return [
             value.decode("latin-1")
             for value in self.unsafe_getlist(_encode_name(name))
@@ -750,7 +799,53 @@ cdef class Headers:
                 result.append(_bare_bytes(self._values[i], 2))
         return result
 
-    def remove(self, str name):
+    def copy(self):
+        """Return a shallow copy of these headers without re-validating."""
+        cdef Headers out = Headers.__new__(Headers)
+        cdef Py_ssize_t n = self._n
+        out._names = self._names[:n]
+        out._values = self._values[:n]
+        out._n = n
+        return out
+
+    def __copy__(self):
+        return self.copy()
+
+    def __deepcopy__(self, memo):
+        return self.copy()
+
+    def merge(self, Headers other not None):
+        """Replace any header present in `other`, preserving multi-value entries."""
+        cdef Py_ssize_t old_n = self._n
+        cdef Py_ssize_t on = other._n
+        cdef Py_ssize_t i, j, w
+        cdef object name, oname
+        cdef bint hit
+        if other is self or on == 0:
+            return
+        w = 0
+        for i in range(old_n):
+            name = self._names[i]
+            hit = False
+            for j in range(on):
+                oname = other._names[j]
+                if name is oname or name == oname:
+                    hit = True
+                    break
+            if not hit:
+                if w != i:
+                    self._names[w] = name
+                    self._values[w] = self._values[i]
+                w += 1
+        self._n = w
+        for j in range(on):
+            self._store_at(self._n, other._names[j], other._values[j])
+            self._n += 1
+        for i in range(self._n, old_n):
+            self._names[i] = None
+            self._values[i] = None
+
+    def remove(self, str name not None):
         self.c_remove(_encode_name(name))
 
     def unsafe_remove(self, bytes name not None):

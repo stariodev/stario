@@ -56,15 +56,9 @@ static inline int stario_immortalize(PyObject* op) {
     if (_Py_IsImmortal(op)) {
         return 1;
     }
-#if PY_VERSION_HEX >= 0x030E0000
     if (!PyUnstable_Object_IsUniquelyReferenced(op)) {
         return 0;
     }
-#else
-    if (!_Py_IsOwnedByCurrentThread(op) || Py_REFCNT(op) != 1) {
-        return 0;
-    }
-#endif
     if (PyObject_IS_GC(op) && PyObject_GC_IsTracked(op)) {
         PyObject_GC_UnTrack(op);
     }
@@ -84,27 +78,35 @@ static inline int stario_immortalize(PyObject* op) {
    the owner writes the local refcount, so no write races; an immortal
    object is never freed, so no thread can lose it either. */
 static inline int stario_immortalize_owned(PyObject* op) {
-#if !defined(Py_GIL_DISABLED) || PY_VERSION_HEX < 0x030E0000
+#if !defined(Py_GIL_DISABLED)
     (void)op;
     return 0;
-#elif PY_VERSION_HEX >= 0x030F0000
-    return stario_immortalize(op);  /* only the public, unique-only rule */
 #else
-    if (PyUnicode_Check(op) || PY_SSIZE_T_MAX <= _Py_IMMORTAL_REFCNT_LOCAL) {
+    if (PyUnicode_Check(op)) {
         return 0;
     }
     if (_Py_IsImmortal(op)) {
         return 1;
     }
+#if PY_VERSION_HEX >= 0x030F0000
+    if (PyUnstable_SetImmortal(op)) {
+        return 1;
+    }
+#endif
+#if defined(_Py_IMMORTAL_REFCNT_LOCAL) && defined(_Py_REF_SHARED_SHIFT)
+    if (PY_SSIZE_T_MAX <= _Py_IMMORTAL_REFCNT_LOCAL) {
+        return 0;
+    }
     /* The shared field counts references taken by other threads (above
-       its two flag bits). Zero, or only the base that deferred reference
-       counting puts there when the object is made (functions), means none;
-       of the flags only "may have weak references" (a dict holds it) is
-       allowed. */
+       its two flag bits). Only immortalize truly unshared objects owned by
+       this thread: all shared flag bits (including _Py_REF_MAYBE_WEAKREF)
+       must be zero, and the shared count must be zero or only the base
+       that deferred reference counting puts there when the object is made
+       (functions). */
     Py_ssize_t shared = _Py_atomic_load_ssize_relaxed(&op->ob_ref_shared);
     Py_ssize_t count = shared >> _Py_REF_SHARED_SHIFT;
     if (!_Py_IsOwnedByCurrentThread(op)
-            || (shared & _Py_REF_SHARED_FLAG_MASK & ~_Py_REF_MAYBE_WEAKREF) != 0
+            || (shared & _Py_REF_SHARED_FLAG_MASK) != 0
             || (count != 0 && count != PY_SSIZE_T_MAX / 8)) {
         return 0;
     }
@@ -113,6 +115,9 @@ static inline int stario_immortalize_owned(PyObject* op) {
     }
     Py_SET_REFCNT(op, (Py_ssize_t)_Py_IMMORTAL_REFCNT_LOCAL + 1);
     return 1;
+#else
+    return 0;
+#endif
 #endif
 }
 

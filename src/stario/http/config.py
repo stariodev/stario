@@ -4,11 +4,13 @@ Body and header size defaults for `RequestPolicy` are defined in `request.py`;
 this module re-exports them for env wiring.
 """
 
+from __future__ import annotations
+
+import math
 import os
 import warnings
 from collections.abc import Callable
-from pathlib import Path
-from ssl import SSLContext
+from typing import TYPE_CHECKING
 
 from stario._env import (
     env_bool,
@@ -20,9 +22,8 @@ from stario._env import (
     env_str,
 )
 from stario.exceptions import StarioError
-from stario.http.tls import load_tls_context
 
-from .compression import CompressionConfig, compression_config_from_env
+from .compression import CompressionConfig
 from .request import (
     DEFAULT_BODY_TIMEOUT,
     DEFAULT_HEADER_TIMEOUT,
@@ -32,6 +33,10 @@ from .request import (
     DEFAULT_MAX_PIPELINED_REQUESTS,
     DEFAULT_WRITE_TIMEOUT,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from ssl import SSLContext
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -98,17 +103,22 @@ class RequestPolicy:
             ("keep_alive_timeout", keep_alive_timeout),
             ("write_timeout", write_timeout),
         ):
-            # `not >`: NaN compares false to every deadline, so a NaN
-            # timeout would never fire (no slow-client protection).
-            if not value > 0:
+            # `math.isfinite(value) and value > 0`: reject NaN and inf so
+            # slow-client deadlines are always bounded.
+            if not (math.isfinite(value) and value > 0):
                 raise StarioError(
-                    f"{field} must be greater than 0",
+                    f"{field} must be a finite number greater than 0",
                     help_text="Use a positive timeout in seconds.",
                 )
         if max_pipelined_requests < 1:
             raise StarioError(
                 "max_pipelined_requests must be at least 1",
                 help_text="Use 1 to disable pipelining beyond the in-flight request.",
+            )
+        if max_pipelined_requests > 2_147_483_647:
+            raise StarioError(
+                "max_pipelined_requests must be at most 2^31-1",
+                help_text="The Cython protocol stores this cap as a 32-bit int.",
             )
 
         self.max_header_bytes = max_header_bytes
@@ -119,41 +129,42 @@ class RequestPolicy:
         self.max_pipelined_requests = max_pipelined_requests
         self.write_timeout = write_timeout
 
+    @classmethod
+    def from_env(cls) -> RequestPolicy:
+        """Read `STARIO_REQUESTS_*` header cap, body read default, and timeouts."""
+        return _config_from_env(
+            lambda: cls(
+                max_header_bytes=env_int(
+                    "STARIO_REQUESTS_MAX_HEADER_BYTES", DEFAULT_MAX_HEADER_BYTES
+                ),
+                max_body_bytes=env_int(
+                    "STARIO_REQUESTS_MAX_BODY_BYTES", DEFAULT_MAX_BODY_SIZE
+                ),
+                header_timeout=env_float(
+                    "STARIO_REQUESTS_HEADER_TIMEOUT", DEFAULT_HEADER_TIMEOUT
+                ),
+                body_timeout=env_float(
+                    "STARIO_REQUESTS_BODY_TIMEOUT", DEFAULT_BODY_TIMEOUT
+                ),
+                keep_alive_timeout=env_float(
+                    "STARIO_REQUESTS_KEEP_ALIVE_TIMEOUT", DEFAULT_KEEP_ALIVE_TIMEOUT
+                ),
+                max_pipelined_requests=env_int(
+                    "STARIO_REQUESTS_MAX_PIPELINED_REQUESTS",
+                    DEFAULT_MAX_PIPELINED_REQUESTS,
+                ),
+                write_timeout=env_float(
+                    "STARIO_REQUESTS_WRITE_TIMEOUT", DEFAULT_WRITE_TIMEOUT
+                ),
+            )
+        )
+
 
 def _config_from_env[T](build: Callable[[], T]) -> T:
     try:
         return build()
     except ValueError as exc:
         raise StarioError(str(exc)) from exc
-
-
-def request_policy_from_env() -> RequestPolicy:
-    """Read `STARIO_REQUESTS_*` header cap, body read default, and timeouts."""
-    return _config_from_env(
-        lambda: RequestPolicy(
-            max_header_bytes=env_int(
-                "STARIO_REQUESTS_MAX_HEADER_BYTES", DEFAULT_MAX_HEADER_BYTES
-            ),
-            max_body_bytes=env_int(
-                "STARIO_REQUESTS_MAX_BODY_BYTES", DEFAULT_MAX_BODY_SIZE
-            ),
-            header_timeout=env_float(
-                "STARIO_REQUESTS_HEADER_TIMEOUT", DEFAULT_HEADER_TIMEOUT
-            ),
-            body_timeout=env_float(
-                "STARIO_REQUESTS_BODY_TIMEOUT", DEFAULT_BODY_TIMEOUT
-            ),
-            keep_alive_timeout=env_float(
-                "STARIO_REQUESTS_KEEP_ALIVE_TIMEOUT", DEFAULT_KEEP_ALIVE_TIMEOUT
-            ),
-            max_pipelined_requests=env_int(
-                "STARIO_REQUESTS_MAX_PIPELINED_REQUESTS", DEFAULT_MAX_PIPELINED_REQUESTS
-            ),
-            write_timeout=env_float(
-                "STARIO_REQUESTS_WRITE_TIMEOUT", DEFAULT_WRITE_TIMEOUT
-            ),
-        )
-    )
 
 
 class ServerConfig:
@@ -214,9 +225,11 @@ class ServerConfig:
                 "port must be between 1 and 65535",
                 help_text="Use a valid TCP port number.",
             )
-        if not graceful_shutdown_timeout >= 0:
+        if not (
+            math.isfinite(graceful_shutdown_timeout) and graceful_shutdown_timeout >= 0
+        ):
             raise StarioError(
-                "graceful_shutdown_timeout must be greater than or equal to 0",
+                "graceful_shutdown_timeout must be a finite number greater than or equal to 0",
                 help_text="Use zero for immediate shutdown or a positive drain window in seconds.",
             )
         if backlog < 1:
@@ -287,6 +300,8 @@ class ServerConfig:
         if ssl is not None:
             self.ssl = ssl
         elif ssl_certfile is not None:
+            from stario.http.tls import load_tls_context
+
             self.ssl = load_tls_context(
                 certfile=ssl_certfile,
                 keyfile=ssl_keyfile,
@@ -295,17 +310,50 @@ class ServerConfig:
             self.ssl = None
 
     @classmethod
-    def from_env(cls) -> "ServerConfig":
-        """Read `STARIO_*` listen, limit, compression, and shutdown settings."""
-        return server_config_from_env()
+    def from_env(cls) -> ServerConfig:
+        """Read `STARIO_*` listen, limit, compression, and shutdown settings.
+
+        `PORT` is not read. When it is set to another port and `STARIO_PORT` is
+        not set, a `RuntimeWarning` names the fix.
+        """
+        _warn_unread_port()
+        return _config_from_env(
+            lambda: cls(
+                host=env_str("STARIO_HOST", DEFAULT_HOST),
+                port=env_int("STARIO_PORT", DEFAULT_PORT),
+                unix_socket=env_optional_str("STARIO_UNIX_SOCKET"),
+                unix_socket_mode=env_octal_mode(
+                    "STARIO_UNIX_SOCKET_MODE", DEFAULT_UNIX_SOCKET_MODE
+                ),
+                compression=CompressionConfig.from_env(),
+                requests=RequestPolicy.from_env(),
+                graceful_shutdown_timeout=env_float(
+                    "STARIO_GRACEFUL_SHUTDOWN_TIMEOUT",
+                    DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
+                ),
+                backlog=env_int("STARIO_BACKLOG", DEFAULT_BACKLOG),
+                reuse_addr=env_bool("STARIO_REUSE_ADDR", DEFAULT_REUSE_ADDR),
+                threads=env_int("STARIO_THREADS", DEFAULT_THREADS),
+                pin_threads=env_bool("STARIO_PIN_THREADS", DEFAULT_PIN_THREADS),
+                max_connections=env_optional_int("STARIO_MAX_CONNECTIONS"),
+                ssl_certfile=env_optional_str("STARIO_SSL_CERTFILE"),
+                ssl_keyfile=env_optional_str("STARIO_SSL_KEYFILE"),
+            )
+        )
 
 
 def _warn_unread_port() -> None:
     # Stario never reads PORT. A platform that sets it (Heroku, Render,
     # Railway, Cloud Run) waits on that port, so say so instead of failing a
     # health check without a word. PORT=8000 is the port Stario takes anyway.
+    if os.environ.get("STARIO_UNIX_SOCKET", "").strip():
+        return
     port = os.environ.get("PORT", "").strip()
-    if port and port != str(DEFAULT_PORT) and not os.environ.get("STARIO_PORT"):
+    if (
+        port
+        and port != str(DEFAULT_PORT)
+        and not os.environ.get("STARIO_PORT", "").strip()
+    ):
         warnings.warn(
             f"PORT={port} is set, but Stario reads only STARIO_PORT and "
             f"listens on {DEFAULT_PORT}. To use the platform's port, set "
@@ -314,34 +362,3 @@ def _warn_unread_port() -> None:
             RuntimeWarning,
             stacklevel=3,
         )
-
-
-def server_config_from_env() -> ServerConfig:
-    """Read `STARIO_*` listen, limit, compression, and shutdown settings.
-
-    `PORT` is not read. When it is set to another port and `STARIO_PORT` is
-    not set, a `RuntimeWarning` names the fix.
-    """
-    _warn_unread_port()
-    return _config_from_env(
-        lambda: ServerConfig(
-            host=env_str("STARIO_HOST", DEFAULT_HOST),
-            port=env_int("STARIO_PORT", DEFAULT_PORT),
-            unix_socket=env_optional_str("STARIO_UNIX_SOCKET"),
-            unix_socket_mode=env_octal_mode(
-                "STARIO_UNIX_SOCKET_MODE", DEFAULT_UNIX_SOCKET_MODE
-            ),
-            compression=compression_config_from_env(),
-            requests=request_policy_from_env(),
-            graceful_shutdown_timeout=env_float(
-                "STARIO_GRACEFUL_SHUTDOWN_TIMEOUT", DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
-            ),
-            backlog=env_int("STARIO_BACKLOG", DEFAULT_BACKLOG),
-            reuse_addr=env_bool("STARIO_REUSE_ADDR", DEFAULT_REUSE_ADDR),
-            threads=env_int("STARIO_THREADS", DEFAULT_THREADS),
-            pin_threads=env_bool("STARIO_PIN_THREADS", DEFAULT_PIN_THREADS),
-            max_connections=env_optional_int("STARIO_MAX_CONNECTIONS"),
-            ssl_certfile=env_optional_str("STARIO_SSL_CERTFILE"),
-            ssl_keyfile=env_optional_str("STARIO_SSL_KEYFILE"),
-        )
-    )

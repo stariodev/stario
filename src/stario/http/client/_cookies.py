@@ -21,12 +21,11 @@ cookie) is decided under that lock too, against the snapshot it replaces.
 from __future__ import annotations
 
 import heapq
-import http.cookies
-import ipaddress
 import re
+import socket
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Protocol
@@ -36,7 +35,6 @@ from stario._cookie_wire import (
     RESERVED,
     CookieError,
     cookie_pair,
-    morsels_from_lines,
 )
 from stario.exceptions import StarioError
 
@@ -63,9 +61,13 @@ class WireValue(str):
     __slots__ = ()
 
 
-def serialize_cookie_header(cookies: Mapping[str, str]) -> str:
+def serialize_cookie_header(
+    cookies: Mapping[str, str] | Sequence[tuple[str, str]],
+) -> str:
     """Serialize name→value pairs into a `Cookie` header value."""
-    return "; ".join(_pair(name, value) for name, value in cookies.items())
+    if isinstance(cookies, Mapping):
+        return "; ".join(_pair(name, value) for name, value in cookies.items())
+    return "; ".join(_pair(name, value) for name, value in cookies)
 
 
 def parse_set_cookie(line: str) -> tuple[str, str, dict[str, str]] | None:
@@ -108,13 +110,12 @@ def _pair(name: str, value: str) -> str:
         ) from exc
 
 
-def parse_set_cookie_headers(set_cookie_values: Iterable[str]) -> dict[str, str]:
-    """Parse `Set-Cookie` header lines into a name→value mapping (non-empty values only)."""
-    cookies: dict[str, str] = {}
-    for name, morsel in morsels_from_lines(set_cookie_values):
-        if morsel.value != "":
-            cookies[name] = morsel.value
-    return cookies
+def _unquote(value: str) -> str:
+    if len(value) < 2 or value[0] != '"' or value[-1] != '"':
+        return value
+    from http.cookies import _unquote as stdlib_unquote  # type: ignore[attr-defined]
+
+    return stdlib_unquote(value)
 
 
 def set_cookie_values(lines: Iterable[str]) -> dict[str, str]:
@@ -128,7 +129,7 @@ def set_cookie_values(lines: Iterable[str]) -> dict[str, str]:
         parsed = parse_set_cookie(line)
         if parsed is None:
             continue
-        value = http.cookies._unquote(parsed[1])  # type: ignore[attr-defined]
+        value = _unquote(parsed[1])
         if value:
             cookies[parsed[0]] = value
     return cookies
@@ -193,15 +194,26 @@ def _host_name(host: str) -> str:
 
 
 def _is_ip(host: str) -> bool:
+    stripped = host.strip("[]")
+    if ":" in stripped:
+        try:
+            socket.inet_pton(socket.AF_INET6, stripped)
+            return True
+        except OSError:
+            return False
     try:
-        ipaddress.ip_address(host.strip("[]"))
-    except ValueError:
+        socket.inet_pton(socket.AF_INET, stripped)
+        return True
+    except OSError:
         return False
-    return True
 
 
-def _domain_match(host: str, domain: str) -> bool:
-    return host == domain or (host.endswith("." + domain) and not _is_ip(host))
+def _domain_match(host: str, domain: str, *, host_is_ip: bool | None = None) -> bool:
+    if host == domain:
+        return True
+    if not host.endswith("." + domain):
+        return False
+    return not (_is_ip(host) if host_is_ip is None else host_is_ip)
 
 
 def _path_match(request_path: str, cookie_path: str) -> bool:
@@ -236,32 +248,40 @@ class _Edit:
     order or another `Secure` flag, is skipped when it reaches the front.
     """
 
-    __slots__ = ("count", "live", "queues", "secure")
+    __slots__ = ("_queues_ready", "count", "live", "queues", "secure")
 
     def __init__(self, cookies: Iterable[_Cookie], now: float) -> None:
         self.live: dict[_Key, _Cookie] = {}
         self.count: dict[str, int] = {}
         self.secure: dict[str, list[_Cookie]] = {}  # by name
         self.queues: dict[tuple[str | None, bool], list[tuple[int, _Key]]] = {}
+        self._queues_ready = False
         for cookie in cookies:
             if cookie.expires is None or cookie.expires > now:  # expired ones go
-                self._insert(cookie, heap=False)
-        for queue in self.queues.values():
-            heapq.heapify(queue)
+                self._insert(cookie)
 
-    def _insert(self, cookie: _Cookie, *, heap: bool = True) -> None:
+    def _insert(self, cookie: _Cookie) -> None:
         key = _key(cookie)
         self.live[key] = cookie
         self.count[cookie.domain] = self.count.get(cookie.domain, 0) + 1
         if cookie.secure:
             self.secure.setdefault(cookie.name, []).append(cookie)
-        entry = (cookie.order, key)
-        for scope in (cookie.domain, None):
-            queue = self.queues.setdefault((scope, cookie.secure), [])
-            if heap:
+        if self._queues_ready:
+            entry = (cookie.order, key)
+            for scope in (cookie.domain, None):
+                queue = self.queues.setdefault((scope, cookie.secure), [])
                 heapq.heappush(queue, entry)
-            else:
-                queue.append(entry)
+
+    def _ensure_queues(self) -> None:
+        if self._queues_ready:
+            return
+        self._queues_ready = True
+        for key, cookie in self.live.items():
+            entry = (cookie.order, key)
+            for scope in (cookie.domain, None):
+                self.queues.setdefault((scope, cookie.secure), []).append(entry)
+        for queue in self.queues.values():
+            heapq.heapify(queue)
 
     def _is_live(self, cookie: _Cookie) -> bool:
         return self.live.get(_key(cookie)) is cookie
@@ -313,6 +333,7 @@ class _Edit:
         return None
 
     def _evict(self, scope: str | None, new: _Cookie, insecure: bool) -> None:
+        self._ensure_queues()
         victim = self._oldest(scope, False)
         if victim is None and not insecure:
             victim = self._oldest(scope, True)
@@ -374,7 +395,7 @@ class CookieJar(Mapping[str, str]):
         """Store a cookie for exactly `domain` (a host-only cookie)."""
         wire = _pair(name, value).partition("=")[2]  # validates, and quotes
         self._put(
-            _Cookie(name, value, domain.lower(), True, path, secure, None, 0, wire),
+            _Cookie(name, value, _host_name(domain), True, path, secure, None, 0, wire),
             delete=False,
             insecure=False,
         )
@@ -382,7 +403,7 @@ class CookieJar(Mapping[str, str]):
     def delete(self, name: str, *, domain: str | None = None) -> None:
         """Drop cookies named `name` (on `domain` only, when given)."""
         if domain is not None:
-            domain = domain.lower()
+            domain = _host_name(domain)
         with self._lock:
             self._cookies = tuple(
                 c
@@ -450,16 +471,29 @@ class CookieJar(Mapping[str, str]):
 
     def cookies_for(self, host: str, path: str, secure: bool) -> list[tuple[str, str]]:
         """The (name, value) pairs a request to `host`/`path` carries, in RFC order."""
+        cookies = self._cookies
+        if not cookies:
+            return []
         host = _host_name(host)
+        host_is_ip: bool | None = None
         now = time.time()
-        found = [
-            c
-            for c in self._cookies
-            if (host == c.domain if c.host_only else _domain_match(host, c.domain))
-            and _path_match(path, c.path)
-            and (secure or not c.secure)
-            and (c.expires is None or c.expires > now)
-        ]
+        found: list[_Cookie] = []
+        for c in cookies:
+            if c.secure and not secure:
+                continue
+            if c.expires is not None and c.expires <= now:
+                continue
+            if not _path_match(path, c.path):
+                continue
+            if c.host_only:
+                if host != c.domain:
+                    continue
+            elif host != c.domain:
+                if host_is_ip is None:
+                    host_is_ip = _is_ip(host)
+                if not _domain_match(host, c.domain, host_is_ip=host_is_ip):
+                    continue
+            found.append(c)
         found.sort(key=lambda c: (-len(c.path), c.order))
         return [(c.name, WireValue(c.wire)) for c in found]
 
@@ -534,7 +568,7 @@ def _from_line(
         domain, host_only = host, True
     # The mapping shows the value as `http.cookies` reads it (quotes and
     # their escapes removed); the wire keeps what the server wrote.
-    value = http.cookies._unquote(wire)  # type: ignore[attr-defined]
+    value = _unquote(wire)
     return _Cookie(
         name,
         value,
@@ -584,7 +618,7 @@ def _expiry(attributes: Mapping[str, str], now: float) -> float | None:
             if parsed.tzinfo is None:  # a date with no zone is UTC, not local time
                 parsed = parsed.replace(tzinfo=UTC)
             when = parsed.timestamp()
-        except (TypeError, ValueError, OverflowError, IndexError):
+        except TypeError, ValueError, OverflowError, IndexError:
             return None
         return min(when, now + _MAX_LIFETIME)
     return None

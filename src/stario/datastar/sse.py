@@ -16,40 +16,39 @@ from typing import Any, Literal
 from stario.exceptions import StarioError, StarioRuntime
 from stario.http.redirect import normalized_location
 from stario.http.writer import Writer
-from stario.json import JsonValue
 from stario.json import dumps as json_dumps
 from stario.json import dumps_bytes as json_dumps_bytes
 from stario.markup.render import render_bytes
-from stario_cython.exchange import _warn_html_str
 from stario_cython.markup import check_raw_text
 
-from ._legacy import legacy_duration_ms
 from .format import (
     Duration,
     SignalValue,
+    _expand_for_encode,
+    duration_ms,
     encode_signals,
-    expand_signal_paths,
     require_mapping,
 )
 
-type JsonObject = Mapping[str, JsonValue]
 type PatchMode = Literal[
     "outer", "inner", "replace", "prepend", "append", "before", "after"
 ]
 type Namespace = Literal["svg", "mathml"]
 
-_PATCH_MODE_NAMES = (
-    "outer",
-    "inner",
-    "replace",
-    "prepend",
-    "append",
-    "before",
-    "after",
-)
-_PATCH_MODES = frozenset(_PATCH_MODE_NAMES)
-_PATCH_MODE_HELP = "Use one of: " + ", ".join(_PATCH_MODE_NAMES) + "."
-_NAMESPACES = ("svg", "mathml")
+_PATCH_MODE_LINES: dict[str, bytes] = {
+    "outer": b"data: mode outer",
+    "inner": b"data: mode inner",
+    "replace": b"data: mode replace",
+    "prepend": b"data: mode prepend",
+    "append": b"data: mode append",
+    "before": b"data: mode before",
+    "after": b"data: mode after",
+}
+_PATCH_MODE_HELP = "Use one of: " + ", ".join(_PATCH_MODE_LINES) + "."
+_NAMESPACE_LINES: dict[str, bytes] = {
+    "svg": b"data: namespace svg",
+    "mathml": b"data: namespace mathml",
+}
 _EVENT_PATCH_ELEMENTS = b"event: datastar-patch-elements"
 _EVENT_PATCH_SIGNALS = b"event: datastar-patch-signals"
 # Datastar SDK default; `retry="1s"` means "do not emit the field".
@@ -88,10 +87,13 @@ def _html_bytes(content: Any) -> bytes:
     if isinstance(content, bytes):
         return content
     if isinstance(content, str):
-        # As w.html: a str is text everywhere else, so finished HTML says so
-        # with SafeString. 5.8 sent it; 6.0 raises.
-        _warn_html_str("patch_elements")
-        return content.encode("utf-8")
+        raise StarioError(
+            "patch_elements() does not accept a plain str",
+            help_text=(
+                "Pass markup built with h.*, bytes, or wrap finished HTML "
+                "in SafeString(...)."
+            ),
+        )
     return render_bytes(content)
 
 
@@ -106,7 +108,7 @@ def _sse_event_meta(event_id: str | None, retry: Duration | None) -> list[bytes]
             )
         lines.append(b"id: " + _sse_field_value("event_id", event_id))
     if retry is not None:
-        ms = legacy_duration_ms(retry, "retry")
+        ms = duration_ms(retry, "retry")
         if ms <= 0:  # the client would reconnect in a tight loop
             raise StarioError(
                 "Datastar SSE retry must be longer than 0",
@@ -156,17 +158,18 @@ class SSE:
         """Patch DOM elements with Stario markup, a `SafeString`, or `bytes`.
 
         Markup built with `h.*` is rendered with escaping. A `SafeString` and
-        `bytes` are finished HTML and go out as they are. A plain `str` is
-        the 5.8 form: it goes out as HTML and warns; wrap finished HTML you
-        built in `SafeString`.
+        `bytes` are finished HTML and go out as they are. Plain `str` raises
+        `StarioError`.
         """
-        if mode is not None and mode not in _PATCH_MODES:
+        mode_line = _PATCH_MODE_LINES.get(mode) if mode is not None else None
+        if mode is not None and mode_line is None:
             raise StarioError(
                 "Unknown Datastar patch mode",
                 context={"mode": str(mode)},
                 help_text=_PATCH_MODE_HELP,
             )
-        if namespace is not None and namespace not in _NAMESPACES:
+        ns_line = _NAMESPACE_LINES.get(namespace) if namespace is not None else None
+        if namespace is not None and ns_line is None:
             raise StarioError(
                 "Unknown Datastar patch namespace",
                 context={"namespace": str(namespace)},
@@ -174,9 +177,9 @@ class SSE:
             )
 
         if (
-            mode is None
+            mode_line is None
             and not selector
-            and namespace is None
+            and ns_line is None
             and not view_transition
             and view_transition_selector is None
             and event_id is None
@@ -189,22 +192,26 @@ class SSE:
                 # without building the line list.
                 self._prepare_headers()
                 self.w.write(
-                    b"event: datastar-patch-elements\ndata: elements "
-                    + html_bytes
-                    + b"\n\n"
+                    b"".join(
+                        (
+                            b"event: datastar-patch-elements\ndata: elements ",
+                            html_bytes,
+                            b"\n\n",
+                        )
+                    )
                 )
                 return
             lines = [_EVENT_PATCH_ELEMENTS]
         else:
             lines = [_EVENT_PATCH_ELEMENTS, *_sse_event_meta(event_id, retry)]
-            if mode is not None:
-                lines.append(f"data: mode {mode}".encode("ascii"))
+            if mode_line is not None:
+                lines.append(mode_line)
             if selector:
                 lines.append(
                     b"data: selector " + _sse_field_value("selector", selector)
                 )
-            if namespace:
-                lines.append(f"data: namespace {namespace}".encode("ascii"))
+            if ns_line is not None:
+                lines.append(ns_line)
             if view_transition:
                 lines.append(b"data: useViewTransition true")
             if view_transition_selector is not None:
@@ -239,7 +246,7 @@ class SSE:
         patches `$ui.open`. Values may be any Mapping or Sequence (a
         `list[str]` variable, a tuple), sent as JSON objects and arrays.
         """
-        data = expand_signal_paths(require_mapping("patch_signals", payload))
+        data = _expand_for_encode(require_mapping("patch_signals", payload))
         json_bytes = encode_signals(json_dumps_bytes, data)
         if (
             not only_if_missing
@@ -251,7 +258,13 @@ class SSE:
             # The common event: one data line (see patch_elements).
             self._prepare_headers()
             self.w.write(
-                b"event: datastar-patch-signals\ndata: signals " + json_bytes + b"\n\n"
+                b"".join(
+                    (
+                        b"event: datastar-patch-signals\ndata: signals ",
+                        json_bytes,
+                        b"\n\n",
+                    )
+                )
             )
             return
         lines = [_EVENT_PATCH_SIGNALS, *_sse_event_meta(event_id, retry)]
@@ -366,6 +379,9 @@ class SSE:
         ```
         """
         self._prepare_headers()
+        if not comment:
+            self.w.write(b": \n\n")
+            return
         self.w.write(b": " + _sse_field_value("comment", comment) + b"\n\n")
 
     def _prepare_headers(self) -> None:
@@ -386,10 +402,11 @@ class SSE:
             )
 
         if w.started:
+            if getattr(w, "is_sse", False):
+                return
             content_type = w.headers.unsafe_get(b"content-type")
-            # Runs on every event. find(), not `in`: a bytes needle with
-            # `in` goes through the buffer protocol (see _sse_payload_lines).
-            if (
+            # Runs once after headers start. Fast-path exact match with what we set below.
+            if content_type != b"text/event-stream" and (
                 content_type is None
                 or content_type.lower().find(b"text/event-stream") < 0
             ):
@@ -401,6 +418,9 @@ class SSE:
                         "non-SSE Content-Type."
                     ),
                 )
+            mark_sse = getattr(w, "mark_sse", None)
+            if mark_sse is not None:
+                mark_sse()
             return
 
         w.headers.unsafe_set(b"content-type", b"text/event-stream")

@@ -41,6 +41,7 @@ from libc.string cimport memcmp, memcpy, memset
 from stario.exceptions import StarioError
 
 cdef extern from "Python.h":
+    Py_ssize_t PY_SSIZE_T_MAX
     ctypedef unsigned short Py_UCS2
     int PyUnicode_KIND(object o)
     void* PyUnicode_DATA(object o)
@@ -101,16 +102,7 @@ cdef extern from *:
        PyDict_GetItem returns a borrowed pointer, which another thread can
        free before the caller takes its own reference (free threading). */
     static int stario_dict_get_ref(PyObject* d, PyObject* key, PyObject** out) {
-    #if PY_VERSION_HEX >= 0x030d0000
         return PyDict_GetItemRef(d, key, out);
-    #else
-        *out = PyDict_GetItemWithError(d, key);
-        if (*out != NULL) {
-            Py_INCREF(*out);
-            return 1;
-        }
-        return PyErr_Occurred() ? -1 : 0;
-    #endif
     }
 
     /* Bytes that text escaping rewrites: & < > */
@@ -239,24 +231,45 @@ cdef extern from *:
     #define stario_type(o) ((PyObject*)Py_TYPE(o))
 
     /* A cache key tuple (new reference): on free-threaded builds an
-       immortal private copy, because the dict increfs a stored key while
-       it compares a lookup key against it. The caller's tuple may be
-       shared (classes(*t) passes `t` itself). The tuple itself when it is
-       immortal already, and with the GIL. */
+       immortal private copy with interned exact str elements, because the
+       dict increfs a stored key and its items while comparing a lookup key
+       against it. The caller's tuple may be shared (classes(*t) passes `t`
+       itself). */
     static PyObject* stario_shared_tuple(PyObject* t) {
     #ifdef Py_GIL_DISABLED
         PyObject* copy;
         Py_ssize_t i, n;
-        if (_Py_IsImmortal(t)) {
-            return Py_NewRef(t);
-        }
         n = PyTuple_GET_SIZE(t);
+        if (_Py_IsImmortal(t)) {
+            int all_immortal = 1;
+            for (i = 0; i < n; i++) {
+                PyObject* item = PyTuple_GET_ITEM(t, i);
+                if (PyUnicode_CheckExact(item) && !_Py_IsImmortal(item)) {
+                    all_immortal = 0;
+                    break;
+                }
+            }
+            if (all_immortal) {
+                return Py_NewRef(t);
+            }
+        }
         copy = PyTuple_New(n);
         if (copy == NULL) {
             return NULL;
         }
         for (i = 0; i < n; i++) {
-            PyTuple_SET_ITEM(copy, i, Py_NewRef(PyTuple_GET_ITEM(t, i)));
+            PyObject* item = PyTuple_GET_ITEM(t, i);
+            PyObject* elem;
+            if (PyUnicode_CheckExact(item)) {
+                elem = stario_shared_str(item);
+                if (elem == NULL) {
+                    Py_DECREF(copy);
+                    return NULL;
+                }
+            } else {
+                elem = Py_NewRef(item);
+            }
+            PyTuple_SET_ITEM(copy, i, elem);
         }
         stario_immortalize(copy);
         return copy;
@@ -293,13 +306,22 @@ cdef extern from *:
 # ---------------------------------------------------------------------------
 # Python symbols, bound on first use (see the module docstring).
 
+from threading import Lock as _Lock
+
+cdef extern from "stario_atomic.h":
+    int stario_flag_get(int* flag) noexcept nogil
+    void stario_flag_set(int* flag, int value) noexcept nogil
+
 cdef object _BakeSlot = None
 cdef object _AttrSlot = None
 cdef object _RawSlot = None
 cdef object _slot_name = None
 cdef object _validate_attribute_key = None
+cdef object _styles_checked_fn = None
 cdef object _Mapping = None
-cdef bint _bound = False
+cdef object _bind_lock = _Lock()
+cdef int _bound = 0
+cdef int _styles_bound = 0
 
 # Validated attribute names: str -> str, so the hot path is one dict lookup.
 # Bounded by refusing new entries past the cap, never by clearing: a clear
@@ -309,6 +331,8 @@ cdef bint _bound = False
 # cache dicts are immortal too: Cython increfs a module-level object each
 # time it reads one, and every thread reads these on every call.
 cdef dict _VALID_KEYS = <dict>stario_shared_dict()
+_VALID_KEYS[stario_shared_str("data")] = stario_shared_str("data")
+_VALID_KEYS[stario_shared_str("aria")] = stario_shared_str("aria")
 cdef int _VALID_KEYS_MAX = 4096
 # Cache entries live as long as the process (and are immortal on
 # free-threaded builds), so a cap on their number alone does not bound the
@@ -335,27 +359,24 @@ cdef enum:
     _TEXT_CHUNK = 8192
 
 cdef void _bind():
-    """Bind the Python symbols once.
-
-    The first call happens while ``stario.markup.html`` builds its tags at
-    import, under the import lock, so every later caller (any thread) sees
-    the symbols already set. The imports are idempotent and ``_bound`` is
-    written last, so a repeated call can only rewrite the same values.
-    """
+    """Bind the Python symbols once (thread-safe on free-threaded builds)."""
     global _BakeSlot, _AttrSlot, _RawSlot, _slot_name
     global _validate_attribute_key, _Mapping, _bound
-    if _bound:
+    if stario_flag_get(&_bound):
         return
-    from collections.abc import Mapping
-    from stario.markup.escape import validate_attribute_key
-    from stario.markup.slots import AttrSlot, BakeSlot, RawSlot, slot_name
-    _BakeSlot = BakeSlot
-    _AttrSlot = AttrSlot
-    _RawSlot = RawSlot
-    _slot_name = slot_name
-    _validate_attribute_key = validate_attribute_key
-    _Mapping = Mapping
-    _bound = True
+    with _bind_lock:
+        if stario_flag_get(&_bound):
+            return
+        from collections.abc import Mapping
+        from stario.markup.escape import _validate_attribute_key as validate_attribute_key
+        from stario.markup.slots import AttrSlot, BakeSlot, RawSlot, slot_name
+        _BakeSlot = BakeSlot
+        _AttrSlot = AttrSlot
+        _RawSlot = RawSlot
+        _slot_name = slot_name
+        _validate_attribute_key = validate_attribute_key
+        _Mapping = Mapping
+        stario_flag_set(&_bound, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +407,8 @@ cdef object _escape_1byte(object s, int mode):
         return s
     for i in range(k, n):
         extra += table[src[i]]
+    if extra > PY_SSIZE_T_MAX - n:
+        raise MemoryError()
     out = PyUnicode_New(n + extra, PyUnicode_MAX_CHAR_VALUE(s))
     dst = <unsigned char*>PyUnicode_DATA(out)
     memcpy(dst, src, k)
@@ -443,6 +466,8 @@ cdef object _escape_wide(object s, int mode):
                 extra += table[src4[i]]
     if extra == 0:
         return s
+    if extra > PY_SSIZE_T_MAX - n:
+        raise MemoryError()
     out = PyUnicode_New(n + extra, PyUnicode_MAX_CHAR_VALUE(s))
     dst = PyUnicode_DATA(out)
     for i in range(n):
@@ -562,7 +587,7 @@ cdef inline str _as_str(object value, str owner):
     raise TypeError(f"{owner} takes a str, not {type(value).__name__}")
 
 
-cdef inline bint _is_html_space(Py_UCS4 c):
+cdef inline bint _is_html_space(Py_UCS4 c) noexcept:
     """The ASCII whitespace that HTML allows between attributes."""
     return c == 32 or c == 9 or c == 10 or c == 12 or c == 13
 
@@ -571,6 +596,7 @@ cdef inline bint _is_html_space(Py_UCS4 c):
 # are CPython's signature block: they give inspect.signature(SafeString),
 # which a cdef class with only __cinit__ has no other way to show.
 @cython.final
+@cython.no_gc
 @cython.freelist(256)
 cdef class SafeString:
     """SafeString(rendered)
@@ -604,7 +630,12 @@ cdef class SafeString:
         return (SafeString, (self.rendered,))
 
 
+cdef object _UNCHECKED_ATTRS = object()
+stario_immortalize(_UNCHECKED_ATTRS)
+
+
 @cython.final
+@cython.no_gc
 @cython.freelist(256)
 cdef class Attrs:
     """Attrs(rendered)
@@ -621,6 +652,8 @@ cdef class Attrs:
     __match_args__ = ("rendered",)
 
     def __cinit__(self, rendered):
+        if rendered is _UNCHECKED_ATTRS:
+            return
         cdef str text = _as_str(rendered, "Attrs")
         if PyUnicode_GET_LENGTH(text) and not _is_html_space(PyUnicode_READ_CHAR(text, 0)):
             raise StarioError(
@@ -647,6 +680,12 @@ cdef class Attrs:
 
     def __reduce__(self):
         return (Attrs, (self.rendered,))
+
+
+cdef inline Attrs _attrs_unchecked(str text):
+    cdef Attrs out = Attrs.__new__(Attrs, _UNCHECKED_ATTRS)
+    out.rendered = text
+    return out
 
 
 cdef inline SafeString _safe(str s):
@@ -785,6 +824,12 @@ def _valid_key_cache_size():
     return len(_VALID_KEYS)
 
 
+def validate_attribute_key_fast(object raw_key):
+    """Lock-free cached attribute key validation for Python callers."""
+    _bind()
+    return _valid_key(raw_key)
+
+
 cdef inline object _valid_key(object raw_key):
     """The validated attribute name: one dict hit, else the Python validator."""
     cdef PyObject* hit
@@ -813,7 +858,7 @@ cdef object _bad_attr_value_error(object key, object value):
         help_text=(
             "HTML attributes support scalar values only: str, SafeString, int, "
             "float, bool, or None (and classes()/styles() as the value of "
-            "'class'/'style'). Use helpers like classes(), styles(), or data() "
+            "'class'/'style'). Use helpers like classes() or styles() "
             "for common formatting."
         ),
         example='h.Div({"id": "main"})',
@@ -825,7 +870,7 @@ cdef object _attrs_value_fragment(object key, Attrs value):
 
     ``{"class": classes("a", "b")}`` renders like ``classes("a", "b")``
     passed to the tag. The fragment must hold exactly one attribute, named
-    ``key``; an empty fragment (``classes(None)``) renders nothing.
+    ``key``; an empty fragment (``Attrs("")``) renders nothing.
     """
     cdef str rendered = value.rendered
     cdef list parsed
@@ -873,7 +918,7 @@ cdef object _safe_attr_text(object s):
     return _escape_wide(s, ESC_SAFE)
 
 
-cdef bint _is_url_key(object key):
+cdef bint _is_url_key(object key) noexcept:
     """``key`` is ``href``, ``src``, ``action``, ``formaction`` or
     ``xlink:href``, in any ASCII case. C compares only: this runs for every
     ``str`` attribute value."""
@@ -1012,7 +1057,7 @@ cdef inline void _copy_into(object out, Py_ssize_t* w, object s, bint one_byte):
     w[0] += n
 
 
-cdef inline void _put_char(object out, Py_ssize_t* w, Py_UCS4 c, bint one_byte):
+cdef inline void _put_char(object out, Py_ssize_t* w, Py_UCS4 c, bint one_byte) noexcept:
     if one_byte:
         (<char*>PyUnicode_DATA(out))[w[0]] = <char>c
     else:
@@ -1027,7 +1072,7 @@ cdef enum:
 
 
 cdef int _push(Pair* pairs, Py_ssize_t* count, Py_ssize_t* total, unsigned int* maxchar,
-               object key, object text):
+               object key, object text) noexcept:
     """Own ``key`` and ``text`` in the next pair; returns ``_PAIR_FULL`` when out of room."""
     cdef unsigned int m
     if count[0] >= _MAX_PAIRS:
@@ -1874,6 +1919,36 @@ cdef class Tag:
         return e
 
 
+cdef int _first_leaf_newline(object node, int depth) except -2:
+    """Inspect the first non-empty output of ``node``:
+    1 if it starts with LF/CR, -1 if it starts with anything else, 0 if empty.
+    """
+    cdef PyObject* node_type = stario_type(<PyObject*>node)
+    cdef object text
+    cdef Py_UCS4 c
+    cdef int r
+    if node is None:
+        return 0
+    if node_type == <PyObject*>str:
+        text = node
+    elif node_type == <PyObject*>SafeString:
+        text = (<SafeString>node).rendered
+    elif node_type == <PyObject*>list:
+        if depth >= _MAX_DEPTH:
+            return -1
+        for item in <list>node:
+            r = _first_leaf_newline(item, depth + 1)
+            if r != 0:
+                return r
+        return 0
+    else:
+        return -1
+    if not PyUnicode_GET_LENGTH(text):
+        return 0
+    c = PyUnicode_READ_CHAR(text, 0)
+    return 1 if (c == 10 or c == 13) else -1
+
+
 cdef tuple _keep_leading_newline(tuple children, Py_ssize_t first):
     """``<textarea>``, ``<pre>``, ``<listing>``: one more newline in front.
 
@@ -1882,28 +1957,18 @@ cdef tuple _keep_leading_newline(tuple children, Py_ssize_t first):
     with one gets a second; the parser drops that one.
     """
     cdef Py_ssize_t i
-    cdef PyObject* child
-    cdef object text
-    cdef Py_UCS4 c
+    cdef int r
     for i in range(first, PyTuple_GET_SIZE(children)):
-        child = PyTuple_GET_ITEM(children, i)
-        if child == <PyObject*>None:
+        r = _first_leaf_newline(<object>PyTuple_GET_ITEM(children, i), 0)
+        if r == 0:
             continue
-        if stario_type(child) == <PyObject*>str:
-            text = <object>child
-        elif stario_type(child) == <PyObject*>SafeString:
-            text = (<SafeString><object>child).rendered
-        else:
-            return children
-        if not PyUnicode_GET_LENGTH(text):
-            continue
-        c = PyUnicode_READ_CHAR(text, 0)
-        if c == 10 or c == 13:
+        if r == 1:
             return children[:i] + ("\n",) + children[i:]
         return children
     return children
 
 
+@cython.final
 cdef class VoidTag(Tag):
     """VoidTag(name, *, prefix='')
 --
@@ -1996,13 +2061,13 @@ def classes(*tokens):
         or len(_classes_cache) >= _CLASSES_CACHE_MAX
         or PyUnicode_GET_LENGTH(text) > _CLASSES_CACHE_MAX_LEN
     ):
-        return Attrs.__new__(Attrs, text)
+        return _attrs_unchecked(text)
     # Every thread gets the cached fragment, and each element built with it
     # holds its string: on free-threaded builds both are immortal (an
     # interned string; the Attrs is new, so uniquely referenced, until
     # setdefault publishes it). One that loses the insert race is never
     # freed; at most one per racing thread and key.
-    result = Attrs.__new__(Attrs, stario_shared_str(text))
+    result = _attrs_unchecked(stario_shared_str(text))
     stario_immortalize(result)
     return _classes_cache.setdefault(stario_shared_tuple(tokens), result)
 
@@ -2026,29 +2091,55 @@ def remember_attrs(dict cache not None, tuple key not None, str text not None):
     The stored fragment is immortal on free-threaded builds, so threads
     returning it write no refcount.
     """
+    cdef PyObject* hit
+    cdef object result
+    cdef str clean = _as_str(text, "Attrs")
+    if PyUnicode_GET_LENGTH(clean) and not _is_html_space(
+        PyUnicode_READ_CHAR(clean, 0)
+    ):
+        raise StarioError(
+            "Attrs fragments must start with a space",
+            context={"rendered": clean[:100]},
+            help_text=(
+                "An Attrs fragment goes straight after the tag name, so it "
+                "must be empty or begin with whitespace."
+            ),
+            example="Attrs(' data-x=\"1\"')",
+        )
+    if stario_dict_get_ref(cache, key, &hit):
+        result = <object>hit
+        Py_DECREF(result)
+        return result
     if (
         len(cache) >= _FRAGMENT_CACHE_MAX
-        or PyUnicode_GET_LENGTH(text) > _CLASSES_CACHE_MAX_LEN
+        or PyUnicode_GET_LENGTH(clean) > _CLASSES_CACHE_MAX_LEN
     ):
         # Full, or a long text (rarely repeated, and it would stay forever):
         # build without storing.
-        return Attrs.__new__(Attrs, text)
-    result = Attrs.__new__(Attrs, stario_shared_str(text))
+        return _attrs_unchecked(clean)
+    result = _attrs_unchecked(stario_shared_str(clean))
     stario_immortalize(result)
     return cache.setdefault(stario_shared_tuple(key), result)
 
 
 def remember_str(dict cache not None, tuple key not None, str text not None):
     """``text``, stored in ``cache`` under ``key`` while it has room."""
+    cdef PyObject* hit
+    cdef object result
+    cdef str clean = _as_str(text, "remember_str")
+    if stario_dict_get_ref(cache, key, &hit):
+        result = <object>hit
+        Py_DECREF(result)
+        return result
     if (
         len(cache) >= _FRAGMENT_CACHE_MAX
-        or PyUnicode_GET_LENGTH(text) > _CLASSES_CACHE_MAX_LEN
+        or PyUnicode_GET_LENGTH(clean) > _CLASSES_CACHE_MAX_LEN
     ):
-        return text
-    return cache.setdefault(stario_shared_tuple(key), stario_shared_str(text))
+        return clean
+    return cache.setdefault(stario_shared_tuple(key), stario_shared_str(clean))
 
 
-# ``prefix`` -> {key: "prefix-key"}: validated wire names for data() / aria().
+# ``prefix`` -> {key: "prefix-key"}: validated wire names for prefixed().
 # Same rules as the other caches: refuse new entries past a cap and never
 # clear; insert with setdefault (the first value wins and is never replaced)
 # and read with stario_dict_get_ref.
@@ -2115,42 +2206,39 @@ cdef Attrs _prefixed(object prefix, object attrs):
             if fragment is not None:
                 PyList_Append(parts, fragment)
     if PyList_GET_SIZE(parts) == 1:
-        return Attrs.__new__(Attrs, <object>PyList_GET_ITEM(parts, 0))
-    return Attrs.__new__(Attrs, "".join(parts))
+        return _attrs_unchecked(<str>PyList_GET_ITEM(parts, 0))
+    return _attrs_unchecked("".join(parts))
 
 
 def prefixed(prefix, attrs):
     """Return pre-rendered `prefix-name` attribute fragments from a flat mapping.
 
-    Internal primitive for `data()` and `aria()`. For other prefixes import
-    from this submodule, e.g. `from stario.markup.attributes import prefixed`.
+    Import from `stario.markup.attributes`, e.g.
+    `from stario.markup.attributes import prefixed`.
     """
     return _prefixed(prefix, attrs)
-
-
-def data(attrs):
-    """Return pre-rendered `data-*` attribute fragments from a flat mapping."""
-    return _prefixed("data", attrs)
-
-
-def aria(attrs):
-    """Return pre-rendered `aria-*` attribute fragments from a flat mapping."""
-    return _prefixed("aria", attrs)
 
 
 # ---------------------------------------------------------------------------
 # styles()
 
-cdef bint _css_breakout(object s, bint colon):
-    """True if ``s`` has ``; { } \\`` (and ``:`` when ``colon``): text that
-    could end the declaration or open a block."""
+cdef bint _css_breakout(object s, bint colon) noexcept:
+    """True if ``s`` has ``; { } \\ /*`` (and ``:`` when ``colon``): text that
+    could end the declaration, open a block, or start a comment."""
     cdef int kind = PyUnicode_KIND(s)
     cdef const void* data = PyUnicode_DATA(s)
-    cdef Py_ssize_t i
+    cdef Py_ssize_t i, n = PyUnicode_GET_LENGTH(s)
     cdef Py_UCS4 c
-    for i in range(PyUnicode_GET_LENGTH(s)):
+    for i in range(n):
         c = PyUnicode_READ(kind, data, i)
-        if c == 59 or c == 123 or c == 125 or c == 92 or (colon and c == 58):
+        if (
+            c == 59
+            or c == 123
+            or c == 125
+            or c == 92
+            or (colon and c == 58)
+            or (c == 47 and i + 1 < n and PyUnicode_READ(kind, data, i + 1) == 42)
+        ):
             return True
     return False
 
@@ -2163,7 +2251,38 @@ for _c in (10, 12, 13, 34, 39, 40, 41, 47, 59, 91, 92, 93, 123, 125):
     _CSS_SPECIAL[_c] = 1
 
 
-cdef int _css_value_problem(object s):
+cdef inline bint _is_css_ws(Py_UCS4 c) noexcept:
+    return c == 32 or c == 9 or c == 10 or c == 12 or c == 13
+
+
+cdef inline bint _is_css_ident_char(Py_UCS4 c) noexcept:
+    return (
+        (65 <= c <= 90)
+        or (97 <= c <= 122)
+        or (48 <= c <= 57)
+        or c == 45  # -
+        or c == 95  # _
+        or c >= 128
+    )
+
+
+cdef inline bint _is_url_open(int kind, const void* data, Py_ssize_t i) noexcept:
+    cdef Py_UCS4 c0, c1, c2
+    if i < 3:
+        return False
+    if i > 3 and _is_css_ident_char(PyUnicode_READ(kind, data, i - 4)):
+        return False
+    c0 = PyUnicode_READ(kind, data, i - 3)
+    c1 = PyUnicode_READ(kind, data, i - 2)
+    c2 = PyUnicode_READ(kind, data, i - 1)
+    return (
+        (c0 == 117 or c0 == 85)
+        and (c1 == 114 or c1 == 82)
+        and (c2 == 108 or c2 == 76)
+    )
+
+
+cdef int _css_value_problem(object s) noexcept:
     """0 when ``s`` stays inside its declaration, else a code for
     ``css_value_problem``.
 
@@ -2174,9 +2293,11 @@ cdef int _css_value_problem(object s):
     """
     cdef int kind = PyUnicode_KIND(s)
     cdef const void* data = PyUnicode_DATA(s)
-    cdef Py_ssize_t i, n = PyUnicode_GET_LENGTH(s)
-    cdef Py_UCS4 c, quote = 0
-    cdef Py_ssize_t parens = 0, brackets = 0
+    cdef Py_ssize_t i, j, n = PyUnicode_GET_LENGTH(s)
+    cdef Py_UCS4 c, next_c, quote = 0
+    cdef char stack[64]
+    cdef int depth = 0
+    cdef bint in_unquoted_url = False
     for i in range(n):
         c = PyUnicode_READ(kind, data, i)
         if c >= 128 or not _CSS_SPECIAL[c]:
@@ -2188,32 +2309,59 @@ cdef int _css_value_problem(object s):
                 quote = 0
             elif c == 10 or c == 12 or c == 13:
                 return 8  # CSS ends the string at a line break
+        elif in_unquoted_url:
+            if c == 41:  # )
+                depth -= 1
+                in_unquoted_url = False
+            elif c == 34 or c == 39 or c == 40:  # " ' (
+                return 10
+            elif c == 47 and i + 1 < n and PyUnicode_READ(kind, data, i + 1) == 42:  # /*
+                return 7
         elif c == 34 or c == 39:  # " '
             quote = c
         elif c == 40:  # (
-            parens += 1
+            if depth >= 64:
+                return 9
+            if _is_url_open(kind, data, i):
+                j = i + 1
+                while j < n and _is_css_ws(PyUnicode_READ(kind, data, j)):
+                    j += 1
+                if j < n:
+                    next_c = PyUnicode_READ(kind, data, j)
+                    if next_c == 34 or next_c == 39:
+                        stack[depth] = 40
+                    else:
+                        stack[depth] = 117  # 'u': unquoted url(...)
+                        in_unquoted_url = True
+                else:
+                    stack[depth] = 117
+                    in_unquoted_url = True
+            else:
+                stack[depth] = 40
+            depth += 1
         elif c == 41:  # )
-            parens -= 1
-            if parens < 0:
+            if depth == 0 or stack[depth - 1] != 40:
                 return 4
+            depth -= 1
         elif c == 91:  # [
-            brackets += 1
+            if depth >= 64:
+                return 9
+            stack[depth] = 91
+            depth += 1
         elif c == 93:  # ]
-            brackets -= 1
-            if brackets < 0:
+            if depth == 0 or stack[depth - 1] != 91:
                 return 6
+            depth -= 1
         elif c == 47 and i + 1 < n and PyUnicode_READ(kind, data, i + 1) == 42:  # /*
             return 7
     if quote:
         return 2
-    if parens:
-        return 3
-    if brackets:
-        return 5
+    if depth:
+        return 5 if stack[depth - 1] == 91 else 3
     return 0
 
 
-def css_value_problem(value):
+def css_value_problem(str value not None):
     """Why a ``styles()`` value could leave its declaration, or None.
 
     Internal: the error messages in ``stario.markup.attributes``.
@@ -2226,12 +2374,33 @@ def css_value_problem(value):
         "has ';', '{', '}' or '\\', which could start another declaration",
         "has an unclosed quote",
         "has an unclosed '('",
-        "has a ')' with no '('",
+        "has a ')' with no matching '('",
         "has an unclosed '['",
-        "has a ']' with no '['",
+        "has a ']' with no matching '['",
         "has '/*', which starts a comment",
         "has a line break inside a quote, which ends the string there",
+        "nests '(' or '[' too deeply",
+        "has a quote or '(' inside an unquoted url(...)",
     )[code]
+
+
+cdef object _call_styles_checked(object declarations):
+    cdef object out = _styles_checked(declarations)
+    cdef object key, value
+    for key, value in declarations.items():
+        if value is None or value is False:
+            continue
+        if isinstance(key, str) and "/*" in key:
+            raise StarioError(
+                f"Invalid CSS property name: {key!r}",
+                context={"property": key},
+                help_text=(
+                    "CSS property names must not contain ':', ';', '{', '}', "
+                    "'\\', or '/*' characters."
+                ),
+                example='h.Div(styles({"background-color": "red"}))',
+            )
+    return out
 
 
 def styles(declarations):
@@ -2253,24 +2422,31 @@ def styles(declarations):
             or PyUnicode_READ_CHAR(key, 0) == 64  # "@"
             or _css_breakout(key, True)
         ):
-            return _styles_checked(declarations)
+            return _call_styles_checked(declarations)
         if value_type is str:
             # Check the value itself: its escaped form has `;` in every
             # entity (`&quot;`), which is not a breakout.
             if _css_value_problem(value):
-                return _styles_checked(declarations)
+                return _call_styles_checked(declarations)
             rendered_value = c_escape_attr(value)
         elif value_type is int or value_type is float:
             rendered_value = str(value)
         else:
-            return _styles_checked(declarations)
+            return _call_styles_checked(declarations)
         PyList_Append(parts, f"{c_escape_attr(key)}:{rendered_value};")
-    return Attrs.__new__(Attrs, f' style="{"".join(parts)}"')
+    return _attrs_unchecked(f' style="{"".join(parts)}"')
 
 
 cdef object _styles_checked(object declarations):
-    from stario.markup.attributes import _styles_checked as checked
-    return checked(declarations)
+    global _styles_checked_fn, _styles_bound
+    if not stario_flag_get(&_styles_bound):
+        with _bind_lock:
+            if not stario_flag_get(&_styles_bound):
+                from stario.markup.attributes import _styles_checked as checked
+
+                _styles_checked_fn = checked
+                stario_flag_set(&_styles_bound, 1)
+    return _styles_checked_fn(declarations)
 
 
 # ---------------------------------------------------------------------------
@@ -2285,9 +2461,17 @@ cdef struct Buf:
 
 
 cdef int _grow(Buf* b, Py_ssize_t need) except -1:
-    cdef Py_ssize_t cap = b.cap * 2
+    cdef Py_ssize_t target
+    cdef Py_ssize_t cap
     cdef char* p
-    while cap < b.len + need:
+    if need < 0 or need > PY_SSIZE_T_MAX - b.len:
+        raise MemoryError()
+    target = b.len + need
+    cap = b.cap
+    while cap < target:
+        if cap > PY_SSIZE_T_MAX // 2:
+            cap = target
+            break
         cap *= 2
     if b.heap:
         p = <char*>PyMem_Realloc(b.data, cap)
@@ -2306,7 +2490,7 @@ cdef int _grow(Buf* b, Py_ssize_t need) except -1:
 cdef inline int _write(Buf* b, const char* s, Py_ssize_t n) except -1:
     cdef Py_ssize_t i
     cdef char* d
-    if b.len + n > b.cap:
+    if n > b.cap - b.len:
         _grow(b, n)
     d = b.data + b.len
     if n <= 16:
@@ -2324,11 +2508,8 @@ cdef int _write_escaped(Buf* b, const unsigned char* p, Py_ssize_t n) except -1:
     """Copy UTF-8 (or ASCII) bytes, escaping ``& < >``.
 
     The clean prefix is found eight bytes at a time; for most text that is
-    all of it, and it goes out in one copy. Otherwise the copy goes byte by
-    byte (from the start, unless the clean prefix is long enough to be
-    worth a copy of its own) in chunks of ``_TEXT_CHUNK`` bytes. Each chunk
-    reserves its worst case (every byte becomes ``&amp;``) once; the chunks
-    keep a long text from reserving five times its size.
+    all of it, and it goes out in one copy. Otherwise the copy runs in chunks
+    of ``_TEXT_CHUNK`` bytes with one worst-case reserve per chunk.
     """
     cdef Py_ssize_t k, start, stop, w
     cdef unsigned char c
@@ -2337,14 +2518,12 @@ cdef int _write_escaped(Buf* b, const unsigned char* p, Py_ssize_t n) except -1:
     if start == n:
         return _write(b, <const char*>p, n)
     if start < 32:
-        # A short prefix costs less in the loop than in a call of its own.
         start = 0
     else:
         _write(b, <const char*>p, start)
-    # A while loop for the chunks: range() with a step is not a C loop here.
     while start < n:
         stop = n if n - start <= _TEXT_CHUNK else start + _TEXT_CHUNK
-        if b.len + (stop - start) * 5 > b.cap:
+        if (stop - start) * 5 > b.cap - b.len:
             _grow(b, (stop - start) * 5)
         d = b.data + b.len
         w = 0
@@ -2389,7 +2568,7 @@ cdef int _write_utf8(Buf* b, object s, bint escape) except -1:
     per = 5 if escape else kind + 1
     while start < n:
         stop = n if n - start <= _TEXT_CHUNK else start + _TEXT_CHUNK
-        if b.len + (stop - start) * per > b.cap:
+        if (stop - start) * per > b.cap - b.len:
             _grow(b, (stop - start) * per)
         w = stario_utf8_into(b.data + b.len, kind, data + start * kind, stop - start, escape)
         if w < 0:
@@ -2543,6 +2722,29 @@ cdef object _render_error(BaseException e, object root_count):
     )
 
 
+cdef bint _has_surrogate(object s) noexcept:
+    cdef int kind = PyUnicode_KIND(s)
+    cdef Py_ssize_t n = PyUnicode_GET_LENGTH(s)
+    cdef Py_ssize_t i
+    cdef const Py_UCS2* p2
+    cdef const Py_UCS4* p4
+    cdef Py_UCS4 ch
+    if kind == PyUnicode_1BYTE_KIND:
+        return False
+    if kind == PyUnicode_2BYTE_KIND:
+        p2 = <const Py_UCS2*>PyUnicode_DATA(s)
+        for i in range(n):
+            if 0xD800 <= p2[i] <= 0xDFFF:
+                return True
+        return False
+    p4 = <const Py_UCS4*>PyUnicode_DATA(s)
+    for i in range(n):
+        ch = p4[i]
+        if 0xD800 <= ch <= 0xDFFF:
+            return True
+    return False
+
+
 cdef object _render(object nodes, object root_count, bint as_bytes):
     cdef char stack[_STACK_BUF]
     cdef Buf b
@@ -2570,6 +2772,10 @@ cdef object _render(object nodes, object root_count, bint as_bytes):
                 return PyUnicode_AsUTF8String(out)
             if PyUnicode_IS_ASCII(out):
                 return out
+            if PyUnicode_KIND(out) == PyUnicode_1BYTE_KIND or not _has_surrogate(out):
+                return out
+            # Lone surrogate: encode so Python raises UnicodeEncodeError -> StarioError.
+            PyUnicode_AsUTF8String(out)
         _render_into(nodes, &b)
         if as_bytes:
             return PyBytes_FromStringAndSize(b.data, b.len)
@@ -2586,11 +2792,6 @@ cdef object _render(object nodes, object root_count, bint as_bytes):
     finally:
         if b.heap:
             PyMem_Free(b.data)
-
-
-def render_nodes_to_string(nodes, *, root_count=None):
-    """Render an iterable of nodes with the same error contract as `render`."""
-    return _render(nodes, root_count, False)
 
 
 def render(*nodes):

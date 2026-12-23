@@ -41,6 +41,9 @@ cimport cython
 from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc
 from libc.string cimport memchr, memcmp, memcpy, strlen
+
+cdef extern from "Python.h":
+    Py_ssize_t PY_SSIZE_T_MAX
 from cpython.bytearray cimport (
     PyByteArray_AS_STRING,
     PyByteArray_FromStringAndSize,
@@ -48,6 +51,7 @@ from cpython.bytearray cimport (
     PyByteArray_Resize,
 )
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
+from cpython.list cimport PyList_GET_ITEM
 from cpython.object cimport PyObject
 
 from stario_cython.exchange cimport Headers, Ticked, header_name_table
@@ -301,6 +305,31 @@ cdef bint _all_in(const uint8_t* table, bytes data, bint allow_empty) noexcept:
     return True
 
 
+cdef inline bint _all_in_raw(
+    const uint8_t* table, const char* raw, Py_ssize_t n, bint allow_empty
+) noexcept:
+    cdef const uint8_t* p = <const uint8_t*>raw
+    cdef Py_ssize_t i
+    if n == 0:
+        return allow_empty
+    for i in range(n):
+        if not table[p[i]]:
+            return False
+    return True
+
+
+cdef inline int _ba_append_raw(bytearray buf, const char* at, Py_ssize_t n) except -1:
+    cdef Py_ssize_t cur = PyByteArray_GET_SIZE(buf)
+    if n <= 0:
+        return 0
+    if n > PY_SSIZE_T_MAX - cur:
+        raise MemoryError()
+    if PyByteArray_Resize(buf, cur + n) < 0:
+        raise MemoryError()
+    memcpy(PyByteArray_AS_STRING(buf) + cur, at, <size_t>n)
+    return 0
+
+
 cdef Py_ssize_t _check_fields(bytes method, Headers headers, bint sized=False) except -2:
     """The method and every header field as either protocol may send them.
 
@@ -312,43 +341,67 @@ cdef Py_ssize_t _check_fields(bytes method, Headers headers, bint sized=False) e
     integer, and it is returned; otherwise ``content-length`` is refused and
     -1 is returned.
     """
-    cdef Py_ssize_t i
+    cdef Py_ssize_t i, j
     cdef Py_ssize_t declared = -1
-    cdef bytes digits
+    cdef Py_ssize_t nlen, vlen, val
+    cdef const char* np
+    cdef const char* vp
+    cdef uint8_t ch
     cdef bytes wire
     cdef bytes line
     cdef bytes name
+    cdef bytes digits
     if not _all_in(_TOKEN, method, False):
         raise ValueError(f"Invalid request method {method!r}: use a token such as GET.")
     for i in range(headers._n):
-        wire = <bytes>headers._names[i]
-        line = <bytes>headers._values[i]
-        # Stored as b"name: " and b"value\r\n".
-        name = wire[:PyBytes_GET_SIZE(wire) - 2]
-        if not _all_in(_TOKEN, name, False):
+        wire = <bytes>PyList_GET_ITEM(headers._names, i)
+        line = <bytes>PyList_GET_ITEM(headers._values, i)
+        # Stored as lowercased b"name: " and b"value\r\n".
+        np = PyBytes_AS_STRING(wire)
+        nlen = PyBytes_GET_SIZE(wire) - 2
+        vp = PyBytes_AS_STRING(line)
+        vlen = PyBytes_GET_SIZE(line) - 2
+        if not _all_in_raw(_TOKEN, np, nlen, False):
+            name = wire[:nlen]
             raise ValueError(f"Invalid header name {name!r}.")
-        if not _all_in(_VALUE, line[:PyBytes_GET_SIZE(line) - 2], True):
+        if not _all_in_raw(_VALUE, vp, vlen, True):
+            name = wire[:nlen]
             raise ValueError(
                 f"Invalid value for header {name.decode('latin-1')!r}: "
                 "CR, LF, NUL and other control characters are not allowed."
             )
-        name = name.lower()
-        if sized and name == b"content-length":
-            digits = line[:PyBytes_GET_SIZE(line) - 2]
-            if declared >= 0:
-                raise ValueError("Set content-length once: a request has one length.")
-            if (
-                PyBytes_GET_SIZE(digits) == 0
-                or PyBytes_GET_SIZE(digits) > 15
-                or not digits.isdigit()
-                or (digits[0] == 0x30 and PyBytes_GET_SIZE(digits) > 1)
-            ):
+        if nlen == 14 and memcmp(np, "content-length", 14) == 0:
+            if sized:
+                if declared >= 0:
+                    raise ValueError("Set content-length once: a request has one length.")
+                if vlen == 0 or vlen > 15 or (vp[0] == '0' and vlen > 1):
+                    digits = line[:vlen]
+                    raise ValueError(
+                        "content-length must be a non-negative integer in plain "
+                        f"digits, not {digits.decode('latin-1')!r}."
+                    )
+                val = 0
+                for j in range(vlen):
+                    ch = <uint8_t>vp[j]
+                    if ch < 0x30 or ch > 0x39:
+                        digits = line[:vlen]
+                        raise ValueError(
+                            "content-length must be a non-negative integer in plain "
+                            f"digits, not {digits.decode('latin-1')!r}."
+                        )
+                    val = val * 10 + (ch - 0x30)
+                declared = val
+            else:
                 raise ValueError(
-                    "content-length must be a non-negative integer in plain "
-                    f"digits, not {digits.decode('latin-1')!r}."
+                    "Do not set 'content-length' yourself: the client writes it "
+                    "from the URL and the body (only a streamed body may declare its "
+                    "own length)."
                 )
-            declared = int(digits)
-        elif name == b"host" or name == b"content-length" or name == b"transfer-encoding":
+        elif (
+            (nlen == 4 and memcmp(np, "host", 4) == 0)
+            or (nlen == 17 and memcmp(np, "transfer-encoding", 17) == 0)
+        ):
+            name = wire[:nlen]
             raise ValueError(
                 f"Do not set {name.decode('latin-1')!r} yourself: the client writes it "
                 "from the URL and the body (only a streamed body may declare its "
@@ -454,7 +507,8 @@ cdef int _keep_piece(object chunks, const char* data, Py_ssize_t n) except -1:
         if type(last) is bytearray:
             size = PyByteArray_GET_SIZE(last)
             if size < JOINED:
-                PyByteArray_Resize(last, size + n)
+                if PyByteArray_Resize(last, size + n) < 0:
+                    raise MemoryError()
                 memcpy(PyByteArray_AS_STRING(last) + size, data, <size_t>n)
                 return 0
     chunks.append(PyByteArray_FromStringAndSize(data, n))
@@ -485,6 +539,7 @@ cdef void _abort(object transport):
             transport.close()
 
 
+@cython.final
 cdef class Deadline(Ticked):
     """One request's deadlines, compared by the loop's tick.
 
@@ -694,6 +749,7 @@ cdef class Deadline(Ticked):
             self._arm_due()
 
 
+@cython.final
 cdef class ClientProtocol(Ticked):
     """One HTTP/1.1 client connection: write a request, parse its response.
 
@@ -856,7 +912,7 @@ cdef class ClientProtocol(Ticked):
         self._tls = _ssl_object(transport) is not None
 
     def data_received(self, data):
-        cdef bytes raw = bytes(data)
+        cdef bytes raw = <bytes>data if type(data) is bytes else bytes(data)
         cdef const char* base = PyBytes_AS_STRING(raw)
         cdef Py_ssize_t n = PyBytes_GET_SIZE(raw)
         cdef Py_ssize_t offset = 0
@@ -1065,20 +1121,38 @@ cdef class ClientProtocol(Ticked):
     cdef int _on_header_field(self, const char* at, size_t n) noexcept:
         if self._over_limit(n + 4):
             return -1
-        if self._in_value:
-            self._commit_pair()
-        self._field.extend(PyBytes_FromStringAndSize(at, <Py_ssize_t>n))
+        if self._state != ST_HEAD:
+            return 0
+        try:
+            if self._in_value:
+                self._commit_pair()
+            _ba_append_raw(self._field, at, <Py_ssize_t>n)
+        except MemoryError:
+            self.failure = "Out of memory while reading response headers"
+            return -1
         return 0
 
     cdef int _on_header_value(self, const char* at, size_t n) noexcept:
         if self._over_limit(n):
             return -1
+        if self._state != ST_HEAD:
+            return 0
         self._in_value = True
-        self._value.extend(PyBytes_FromStringAndSize(at, <Py_ssize_t>n))
+        try:
+            _ba_append_raw(self._value, at, <Py_ssize_t>n)
+        except MemoryError:
+            self.failure = "Out of memory while reading response headers"
+            return -1
         return 0
 
     cdef int _on_header_value_complete(self) noexcept:
-        self._commit_pair()
+        if self._state != ST_HEAD:
+            return 0
+        try:
+            self._commit_pair()
+        except MemoryError:
+            self.failure = "Out of memory while reading response headers"
+            return -1
         return 0
 
     cdef void _commit_pair(self):
@@ -1153,7 +1227,11 @@ cdef class ClientProtocol(Ticked):
     cdef int _on_body(self, const char* at, size_t n) noexcept:
         if self._interim:
             return 0
-        _keep_piece(self._chunks, at, <Py_ssize_t>n)
+        try:
+            _keep_piece(self._chunks, at, <Py_ssize_t>n)
+        except MemoryError:
+            self.failure = "Out of memory while reading response body"
+            return -1
         self.buffered += <Py_ssize_t>n
         if self.buffered > READ_HIGH and not self._reading_paused:
             self._pause_reading()
@@ -1698,6 +1776,7 @@ cdef ssize_t _h2_read_body(
         return NGHTTP2_ERR_CALLBACK_FAILURE
 
 
+@cython.final
 cdef class H2Stream:
     """One request on an ``H2Connection``: its response, as ``ClientProtocol`` reads one.
 
@@ -1774,18 +1853,30 @@ cdef class H2Stream:
 
     cdef int _on_header(self, const uint8_t* name, size_t nlen, const uint8_t* value, size_t vlen):
         cdef Py_ssize_t limit = self.connection._max_header_bytes
+        cdef Py_ssize_t add
         cdef int status = 0
         cdef size_t i
         self.received = True
         self._moved()
-        self._header_bytes += <Py_ssize_t>(nlen + vlen + H2_FIELD_OVERHEAD)
-        if self._header_bytes > limit:
+        if (
+            nlen > <size_t>(PY_SSIZE_T_MAX - H2_FIELD_OVERHEAD)
+            or vlen > <size_t>(PY_SSIZE_T_MAX - H2_FIELD_OVERHEAD) - nlen
+        ):
             self.failure = (
                 f"The response {'trailers are' if self._trailers else 'head is'} larger "
                 f"than max_header_bytes ({limit} bytes, counted as decoded, with "
                 f"{H2_FIELD_OVERHEAD} bytes per field)"
             )
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
+        add = <Py_ssize_t>nlen + <Py_ssize_t>vlen + H2_FIELD_OVERHEAD
+        if add > limit - self._header_bytes:
+            self.failure = (
+                f"The response {'trailers are' if self._trailers else 'head is'} larger "
+                f"than max_header_bytes ({limit} bytes, counted as decoded, with "
+                f"{H2_FIELD_OVERHEAD} bytes per field)"
+            )
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE
+        self._header_bytes += add
         if self._trailers:
             return 0
         if nlen > 0 and name[0] == 58:  # b":"
@@ -1812,6 +1903,10 @@ cdef class H2Stream:
         cdef int status = self._status
         if self._trailers or self.headers is not None:
             return 0
+        if status == 101:
+            self.failure = "The server switched protocols (101), which HTTP/2 forbids"
+            self.connection._reset(self, NGHTTP2_PROTOCOL_ERROR)
+            return -1
         if 100 <= status < 200:
             self._interims += 1
             self._pairs = []
@@ -1867,18 +1962,27 @@ cdef class H2Stream:
         self.closed = True
         self.error_code = code
         if not self.done and self.failure is None:
-            if self._not_sent or (code == NGHTTP2_REFUSED_STREAM and not self.received):
-                self.retry = True
-                self.failure = (
-                    "The server refused the stream (REFUSED_STREAM) before "
-                    "processing the request"
-                    if not self._not_sent else
-                    "The request could not be sent on this connection"
+            if (
+                self._not_sent
+                or (code == NGHTTP2_REFUSED_STREAM and not self.received)
+                or (
+                    conn.goaway
+                    and self.stream_id > conn.goaway_last_id
+                    and not self.received
                 )
+            ):
+                self.retry = True
                 if conn.goaway and self.stream_id > conn.goaway_last_id:
                     self.failure = (
                         "The server is going away (GOAWAY) and did not process "
                         "this request"
+                    )
+                elif self._not_sent:
+                    self.failure = "The request could not be sent on this connection"
+                else:
+                    self.failure = (
+                        "The server refused the stream (REFUSED_STREAM) before "
+                        "processing the request"
                     )
             elif why is not None:
                 self.failure = why
@@ -2046,6 +2150,7 @@ cdef inline bint memcmp_status(const uint8_t* name) noexcept:
     )  # b"status"
 
 
+@cython.final
 cdef class H2Connection(Ticked):
     """One HTTP/2 client connection: many ``H2Stream`` requests at once.
 
@@ -2071,10 +2176,12 @@ cdef class H2Connection(Ticked):
     cdef readonly bint settings_received
     cdef bint _in_recv
     cdef bint _in_send
+    cdef bint _failing
     cdef bint _writing
     cdef bint _feeding
     cdef bint _writing_paused
-    cdef list _pending_in
+    cdef object _pending_in
+    cdef bytearray _send_buf
     # Counts the pieces passed to nghttp2 (see ``H2Stream._moved``).
     cdef Py_ssize_t _recv_seq
     cdef Py_ssize_t _max_header_bytes
@@ -2103,7 +2210,8 @@ cdef class H2Connection(Ticked):
 
     def __cinit__(self):
         self._streams = {}
-        self._pending_in = []
+        self._pending_in = _new_deque()
+        self._send_buf = bytearray()
 
     def __dealloc__(self):
         if self._session != NULL:
@@ -2201,15 +2309,17 @@ cdef class H2Connection(Ticked):
         self._flush()
 
     def data_received(self, data):
+        cdef bytes raw
         if self.closed or self._session == NULL:
             return
         self._heard = True
+        raw = <bytes>data if type(data) is bytes else bytes(data)
         if self._writing or self._feeding:
             # Our own write is still running (the in-memory pair answers at
             # once): take these bytes after it returns, never re-entered.
-            self._pending_in.append(bytes(data))
+            self._pending_in.append(raw)
             return
-        self._feed(bytes(data))
+        self._feed(raw)
 
     cdef void _feed(self, bytes data):
         cdef Py_ssize_t rv
@@ -2233,7 +2343,7 @@ cdef class H2Connection(Ticked):
                 self._flush_now()
                 if self._session == NULL or not self._pending_in:
                     return
-                data = self._pending_in.pop(0)
+                data = self._pending_in.popleft()
         finally:
             self._in_recv = False
             self._feeding = False
@@ -2292,7 +2402,9 @@ cdef class H2Connection(Ticked):
     cdef void _flush_now(self):
         cdef const uint8_t* data = NULL
         cdef Py_ssize_t n
-        cdef bytearray out
+        cdef bytearray out = self._send_buf
+        cdef Py_ssize_t out_len
+        cdef bytes chunk
         cdef bint more = True
         cdef object transport = self.transport
         if self._session == NULL or transport is None or self._writing_paused:
@@ -2305,25 +2417,34 @@ cdef class H2Connection(Ticked):
             # progress) only as the socket drains, so a large window is not
             # flushed in one write that stall_timeout cannot see move.
             more = False
-            out = bytearray()
+            PyByteArray_Resize(out, 0)
             self._in_send = True
             try:
                 while True:
                     n = nghttp2_session_mem_send(self._session, &data)
                     if n < 0:
                         self._in_send = False
-                        self._fail("HTTP/2 connection error: " + (self._last_error or _lib_error(<int>n)))
+                        self._fail(
+                            "HTTP/2 connection error: "
+                            + (self._last_error or _lib_error(<int>n)),
+                            send=False,
+                        )
                         return
                     if n == 0:
                         break
-                    out += (<const char*>data)[:n]
+                    _ba_append_raw(out, <const char*>data, n)
                     if PyByteArray_GET_SIZE(out) >= H2_FLUSH_PIECE:
                         more = True
                         break
             finally:
                 self._in_send = False
-            if out:
-                self._write(bytes(out))
+            out_len = PyByteArray_GET_SIZE(out)
+            if out_len:
+                chunk = PyBytes_FromStringAndSize(PyByteArray_AS_STRING(out), out_len)
+                PyByteArray_Resize(out, 0)
+                if out_len > 2 * H2_FLUSH_PIECE:
+                    self._send_buf = out = bytearray()
+                self._write(chunk)
             if self._session == NULL or self._writing_paused or transport.is_closing():
                 return
         if (
@@ -2345,14 +2466,22 @@ cdef class H2Connection(Ticked):
         finally:
             self._writing = False
         if self._pending_in and not self._feeding and self._session != NULL:
-            pending = self._pending_in.pop(0)
+            pending = self._pending_in.popleft()
             self._feed(pending)
 
-    cdef void _fail(self, object why):
+    cdef void _fail(self, object why, bint send=True):
         """A connection-level error: every stream on it fails with ``why``."""
+        if self._failing:
+            return
+        self._failing = True
         if self.failure is None:
             self.failure = why
-        if self._session != NULL and self.transport is not None and not self.transport.is_closing():
+        if (
+            send
+            and self._session != NULL
+            and self.transport is not None
+            and not self.transport.is_closing()
+        ):
             # nghttp2 may have queued a GOAWAY saying why: try to send it.
             self._in_send = False
             self._flush_now()
@@ -2455,7 +2584,6 @@ cdef class H2Connection(Ticked):
         the connection cannot take a stream.
         """
         cdef H2Stream stream
-        cdef list keep = []
         cdef list fields = []
         cdef Py_ssize_t i
         cdef Py_ssize_t n
@@ -2463,6 +2591,7 @@ cdef class H2Connection(Ticked):
         cdef bytes line
         cdef bytes name
         cdef bytes value
+        cdef nghttp2_nv nva_stack[32]
         cdef nghttp2_nv* nva = NULL
         cdef nghttp2_data_provider provider
         cdef int32_t stream_id
@@ -2496,7 +2625,7 @@ cdef class H2Connection(Ticked):
         for i in range(headers._n):
             wire = <bytes>headers._names[i]
             line = <bytes>headers._values[i]
-            name = wire[:PyBytes_GET_SIZE(wire) - 2].lower()
+            name = wire[:PyBytes_GET_SIZE(wire) - 2]
             value = line[:PyBytes_GET_SIZE(line) - 2]
             if _h2_dropped(name, value):
                 continue
@@ -2505,9 +2634,12 @@ cdef class H2Connection(Ticked):
         if body is not None:
             fields.append((b"content-length", b"%d" % PyBytes_GET_SIZE(body)))
         n = len(fields)
-        nva = <nghttp2_nv*>malloc(sizeof(nghttp2_nv) * n)
-        if nva == NULL:
-            raise MemoryError()
+        if n <= 32:
+            nva = nva_stack
+        else:
+            nva = <nghttp2_nv*>malloc(sizeof(nghttp2_nv) * n)
+            if nva == NULL:
+                raise MemoryError()
         stream = H2Stream.__new__(H2Stream)
         stream.connection = self
         if body is not None and PyBytes_GET_SIZE(body) > 0:
@@ -2537,7 +2669,8 @@ cdef class H2Connection(Ticked):
                     self._session, NULL, nva, <size_t>n, NULL, <void*>stream
                 )
         finally:
-            free(nva)
+            if nva != nva_stack:
+                free(nva)
         if stream_id < 0:
             if stream_id == NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE:
                 self._no_new = True
@@ -2708,6 +2841,7 @@ cdef class EventReader:
     cdef Py_ssize_t _held      # bytes held for the event: data, type (not the open line)
     cdef Py_ssize_t _event_len
     cdef Py_ssize_t _limit
+    cdef bint _failed
 
     def __cinit__(self, Py_ssize_t limit=DEFAULT_MAX_EVENT_BYTES):
         if limit <= 0:
@@ -2734,6 +2868,8 @@ cdef class EventReader:
         if PyBytes_GET_SIZE(data) == 0:
             return
         with cython.critical_section(self):
+            if self._failed:
+                return
             if self._piece is None:
                 self._piece = data
                 self._pos = 0
@@ -2778,59 +2914,96 @@ cdef class EventReader:
         with cython.critical_section(self):
             self._limit = value
 
+    cdef void _fail_too_large(self) noexcept:
+        self._failed = True
+        self._piece = None
+        self._pos = 0
+        if self._more is not None:
+            self._more.clear()
+            self._more = None
+        if self._line != NULL:
+            PyMem_Free(self._line)
+            self._line = NULL
+        self._line_len = 0
+        self._line_cap = 0
+        self._first = None
+        self._rest = None
+        self._event = ""
+        self._held = 0
+        self._event_len = 0
+        self._bom = -1
+        self._after_cr = False
+
     cdef object _next(self):
         cdef object piece
         cdef const char* p
         cdef Py_ssize_t n, pos, i, after
+        cdef bint trailing_cr
         cdef unsigned char c
         cdef object event
+        if self._failed:
+            raise EventTooLarge(
+                f"A server-sent event is larger than {self._limit} bytes"
+            )
         while self._piece is not None:
             piece = self._piece  # holds the bytes while `p` points into them
             p = PyBytes_AS_STRING(piece)
             n = PyBytes_GET_SIZE(piece)
             pos = self._pos
-            if self._bom >= 0:
-                pos = self._skip_bom(p, n, pos)
-            if self._after_cr and pos < n:
-                self._after_cr = False
-                if p[pos] == 10:
-                    pos += 1
-            while pos < n:
-                i = pos
-                while i < n:
-                    c = <unsigned char>p[i]
-                    if c == 10 or c == 13:
+            try:
+                if self._bom >= 0:
+                    pos = self._skip_bom(p, n, pos)
+                if self._after_cr and pos < n:
+                    self._after_cr = False
+                    if p[pos] == 10:
+                        pos += 1
+                while pos < n:
+                    i = pos
+                    while i < n:
+                        c = <unsigned char>p[i]
+                        if c == 10 or c == 13:
+                            break
+                        i += 1
+                    if i == n:
+                        # The line goes on in the next piece: keep its bytes.
+                        self._keep(p + pos, n - pos)
+                        pos = n
                         break
-                    i += 1
-                if i == n:
-                    # The line goes on in the next piece: keep its bytes.
-                    self._keep(p + pos, n - pos)
-                    pos = n
-                    break
-                if p[i] == 13:
-                    if i + 1 < n:
-                        after = i + 2 if p[i + 1] == 10 else i + 1
+                    trailing_cr = False
+                    if p[i] == 13:
+                        if i + 1 < n:
+                            after = i + 2 if p[i + 1] == 10 else i + 1
+                        else:
+                            after = i + 1
+                            trailing_cr = True
                     else:
                         after = i + 1
+                    if self._line_len:
+                        self._keep(p + pos, i - pos)
+                        try:
+                            event = self._line_done(self._line, self._line_len)
+                        finally:
+                            self._line_len = 0
+                            # The line is done: keep a buffer only while one is open.
+                            PyMem_Free(self._line)
+                            self._line = NULL
+                            self._line_cap = 0
+                    else:
+                        self._check(i - pos)
+                        event = self._line_done(p + pos, i - pos)
+                    if trailing_cr:
                         self._after_cr = True
-                else:
-                    after = i + 1
-                if self._line_len:
-                    self._keep(p + pos, i - pos)
-                    event = self._line_done(self._line, self._line_len)
-                    self._line_len = 0
-                    # The line is done: keep a buffer only while one is open.
-                    PyMem_Free(self._line)
-                    self._line = NULL
-                    self._line_cap = 0
-                else:
-                    self._check(i - pos)
-                    event = self._line_done(p + pos, i - pos)
-                pos = after
-                if event is not None:
-                    self._advance(pos, n)
-                    return event
-            self._advance(pos, n)
+                    pos = after
+                    if event is not None:
+                        self._advance(pos, n)
+                        return event
+                self._advance(pos, n)
+            except EventTooLarge:
+                self._fail_too_large()
+                raise
+            except BaseException:
+                self._advance(pos, n)
+                raise
         return None
 
     cdef inline void _advance(self, Py_ssize_t pos, Py_ssize_t n):
@@ -2859,7 +3032,11 @@ cdef class EventReader:
         return pos
 
     cdef int _check(self, Py_ssize_t more) except -1:
-        if self._held + self._line_len + more > self._limit:
+        if (
+            self._held > self._limit
+            or self._line_len > self._limit - self._held
+            or more > self._limit - self._held - self._line_len
+        ):
             raise EventTooLarge(
                 f"A server-sent event is larger than {self._limit} bytes"
             )
@@ -2871,9 +3048,19 @@ cdef class EventReader:
         if n <= 0:
             return 0
         self._check(n)
+        if n > PY_SSIZE_T_MAX - self._line_len:
+            raise MemoryError()
         if self._line_len + n > self._line_cap:
-            cap = self._line_cap * 2 if self._line_cap else 64
+            if not self._line_cap:
+                cap = 64
+            elif self._line_cap > PY_SSIZE_T_MAX // 2:
+                cap = self._line_len + n
+            else:
+                cap = self._line_cap * 2
             while cap < self._line_len + n:
+                if cap > PY_SSIZE_T_MAX // 2:
+                    cap = self._line_len + n
+                    break
                 cap *= 2
             grown = <char*>PyMem_Realloc(self._line, <size_t>cap)
             if grown == NULL:

@@ -18,8 +18,8 @@ from stario.datastar import (
 `ModuleScript()` loads the Datastar client; `debug_inspector()` shows the
 page's live signals while you develop.
 
-`string_literal()` quotes text as a JavaScript string. `SignalValue` is
-the type of a signal value going out.
+`literal()` formats a Python value as a JavaScript literal. `SignalValue`
+is the type of a signal value going out.
 
 `at` and `data` are the stock `DatastarActions` / `DatastarAttributes`
 instances. Import the classes when you need a separate namespace (tests or
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         attributes,
         debug,
         format,
+        pro,
         signals,
         sse,
         tags,
@@ -50,7 +51,6 @@ if TYPE_CHECKING:
         SignalValue,
         Throttle,
         literal,
-        string_literal,
     )
     from .signals import FileSignal, is_datastar, read_signals
     from .sse import SSE
@@ -72,7 +72,6 @@ install(
         "Throttle": "stario.datastar.format",
         "literal": "stario.datastar.format",
         "SignalValue": "stario.datastar.format",
-        "string_literal": "stario.datastar.format",
         "FileSignal": "stario.datastar.signals",
         "is_datastar": "stario.datastar.signals",
         "read_signals": "stario.datastar.signals",
@@ -80,7 +79,17 @@ install(
         "DATASTAR_CDN_URL": "stario.datastar.tags",
         "ModuleScript": "stario.datastar.tags",
     },
-    ("_jsevents", "actions", "attributes", "debug", "format", "signals", "sse", "tags"),
+    (
+        "_jsevents",
+        "actions",
+        "attributes",
+        "debug",
+        "format",
+        "pro",
+        "signals",
+        "sse",
+        "tags",
+    ),
 )
 
 __all__ = [
@@ -99,6 +108,6 @@ __all__ = [
     "debug_inspector",
     "is_datastar",
     "literal",
+    "pro",
     "read_signals",
-    "string_literal",
 ]

@@ -1,21 +1,58 @@
 """Request-scoped handler bundle: Protocol plus route match and ``alive()``.
 
 Production ``c`` is the Cython ``RequestHandle`` (one per handler call, in front
-of the pooled ``RequestExchange``). TestClient supplies its own
-context. ``Match`` and ``_Alive`` stay as small Python helpers.
+of the pooled ``RequestExchange``). ``TestClient`` runs the production protocol
+and ``RequestHandle`` too. ``StateKey``, ``Match``, and ``_Alive`` stay as small
+Python helpers.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, overload
 
+from stario.exceptions import StarioError
 from stario.telemetry.core import Span
+from stario_cython.exchange import freeze
 
 _NO_PARAMS: MappingProxyType[str, str] = MappingProxyType({})
+
+
+class StateKey[T]:
+    """Typed identity key for per-request state (`c.get`, `c.set`, `c.require`, `c.delete`).
+
+    Define keys at module scope:
+
+    ```python
+    USER: StateKey[User] = StateKey("user")
+    ```
+
+    Keys compare by object identity, so two modules defining `StateKey("user")`
+    never collide.
+    """
+
+    __slots__ = ("name",)
+
+    name: str
+
+    def __init__(self, name: str) -> None:
+        if not isinstance(name, str) or not name:
+            raise StarioError(
+                "StateKey name must be a non-empty string",
+                context={"name": name},
+            )
+        object.__setattr__(self, "name", name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("StateKey is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("StateKey is immutable")
+
+    def __repr__(self) -> str:
+        return f"StateKey({self.name!r})"
 
 
 class Match:
@@ -57,6 +94,7 @@ class Match:
 EMPTY_MATCH = Match.__new__(Match)
 object.__setattr__(EMPTY_MATCH, "pattern", "")
 object.__setattr__(EMPTY_MATCH, "params", _NO_PARAMS)
+freeze(EMPTY_MATCH)
 
 if TYPE_CHECKING:
     from stario.http.app import App
@@ -70,8 +108,29 @@ class Context(Protocol):
     app: App
     req: Request
     span: Span
-    state: dict[str, Any]
     match: Match
+
+    @overload
+    def get[T](self, key: StateKey[T]) -> T | None: ...
+
+    @overload
+    def get[T, D](self, key: StateKey[T], default: D) -> T | D: ...
+
+    def get[T, D](self, key: StateKey[T], default: D | None = None) -> T | D | None:
+        """Return the value stored for `key`, or `default` when absent."""
+        ...
+
+    def set[T](self, key: StateKey[T], value: T) -> None:
+        """Store `value` under `key` for the remainder of this request."""
+        ...
+
+    def require[T](self, key: StateKey[T]) -> T:
+        """Return the value stored for `key`, or raise `StarioRuntime` if absent."""
+        ...
+
+    def delete(self, key: StateKey[Any]) -> None:
+        """Remove `key` from request state if present (no-op when absent)."""
+        ...
 
     @property
     def disconnect(self) -> asyncio.Future[None]:
@@ -132,7 +191,6 @@ class Context(Protocol):
         ...
 
 
-@dataclass(slots=True)
 class _Alive[T]:
     """Connection lifecycle helper bound to a request context.
 
@@ -152,13 +210,24 @@ class _Alive[T]:
     ours to swallow. ``async with`` around the source loop covers the body.
     """
 
-    c: Context
-    source: AsyncIterable[T] | None = None
-    expired: bool = False
-    _task: asyncio.Task[Any] | None = None
-    _futures: tuple[asyncio.Future[None], ...] = ()
-    _armed: bool = False
-    _cancelling: int = 0
+    __slots__ = (
+        "_armed",
+        "_cancelling",
+        "_futures",
+        "_task",
+        "c",
+        "expired",
+        "source",
+    )
+
+    def __init__(self, c: Context, source: AsyncIterable[T] | None = None) -> None:
+        self.c = c
+        self.source = source
+        self.expired = False
+        self._task: asyncio.Task[Any] | None = None
+        self._futures: tuple[asyncio.Future[None], ...] = ()
+        self._armed = False
+        self._cancelling = 0
 
     async def __aiter__(self) -> AsyncIterator[T]:
         if self.source is None:
@@ -186,14 +255,16 @@ class _Alive[T]:
             task.cancel()
 
     async def __aenter__(self) -> _Alive[T]:
-        self._task = asyncio.current_task()
+        task = asyncio.current_task()
+        self._task = task
+        loop = task.get_loop() if task is not None else asyncio.get_running_loop()
         # The loop's own shutdown future, not the `app.shutdown` shield: a
         # done-callback cannot cancel it, and each shield would leave a
         # callback on that future until shutdown (one per scope).
-        shutdown = self.c.app._future_for(asyncio.get_running_loop())
+        shutdown = self.c.app._future_for(loop)
         self._futures = (self.c.disconnect, shutdown)
-        if self._task is not None:
-            self._cancelling = self._task.cancelling()
+        if task is not None:
+            self._cancelling = task.cancelling()
         self._armed = True
         for fut in self._futures:
             fut.add_done_callback(self._fire)
@@ -205,20 +276,27 @@ class _Alive[T]:
         exc_val: BaseException | None,
         exc_tb: object | None,
     ) -> bool:
-        self._armed = False
-        for fut in self._futures:
-            fut.remove_done_callback(self._fire)
+        if self._armed:
+            self._armed = False
+            for fut in self._futures:
+                fut.remove_done_callback(self._fire)
 
-        if (
-            exc_type is None
-            or not issubclass(exc_type, asyncio.CancelledError)
-            or not self.expired
-        ):
+        if not self.expired:
             return False
-        # Swallow only our own cancel: after uncancel(), anything left in the
-        # count is a request somebody else made — it must propagate.
-        task = asyncio.current_task()
-        return task is not None and task.uncancel() <= self._cancelling
+        task = self._task
+        if task is None:
+            return False
+        # Always match our cancel() with uncancel(), even if the block caught
+        # CancelledError or raised another exception in finally:, so the task's
+        # cancelling() count never leaks.
+        cancelling = task.uncancel()
+        # Swallow only our own cancel: anything left in the count is a request
+        # somebody else made — it must propagate.
+        return (
+            exc_type is not None
+            and issubclass(exc_type, asyncio.CancelledError)
+            and cancelling <= self._cancelling
+        )
 
 
 type Handler = Callable[[Context, "Writer"], Awaitable[None]]

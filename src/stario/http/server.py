@@ -13,8 +13,8 @@ import signal
 import socket
 import stat
 import sys
-import sysconfig
 import threading
+import time
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import Token
@@ -27,12 +27,12 @@ from stario.http.drain import cancel_pending, record_cancelled
 from stario.telemetry.core import Span, Tracer
 from stario.telemetry.env import tracer_from_env
 from stario.telemetry.spans import ProxySpan
-from stario_cython.protocol import (
+from stario_cython.exchange import (
     Connections,
-    HttpProtocol,
     bind_loop_connections,
     loop_connections,
 )
+from stario_cython.protocol import HttpProtocol
 
 from .app import App
 from .bootstrap import AppRun, Bootstrap, run_app
@@ -142,10 +142,7 @@ def _same_loop_factory(
 
 def gil_is_enabled() -> bool:
     """True when this process cannot run Python bytecode in parallel."""
-    check = getattr(sys, "_is_gil_enabled", None)
-    if check is None:
-        return True
-    return bool(check())
+    return bool(sys._is_gil_enabled())
 
 
 def require_thread_workers(threads: int) -> None:
@@ -156,6 +153,8 @@ def require_thread_workers(threads: int) -> None:
         return
     if env_bool("STARIO_THREADS_ALLOW_GIL", False):
         return
+    import sysconfig
+
     if sysconfig.get_config_var("Py_GIL_DISABLED") == 1:
         raise StarioError(
             "STARIO_THREADS>1 needs the GIL to stay disabled",
@@ -165,8 +164,8 @@ def require_thread_workers(threads: int) -> None:
             ),
         )
     raise StarioError(
-        "STARIO_THREADS>1 requires free-threaded Python (3.14t)",
-        help_text="Run a 3.14t interpreter or set STARIO_THREADS=1.",
+        "STARIO_THREADS>1 requires free-threaded Python (3.14t+)",
+        help_text="Run a 3.14t+ interpreter or set STARIO_THREADS=1.",
     )
 
 
@@ -247,28 +246,27 @@ def _probe_unix_reuseport(flag: int) -> bool:
     global _unix_reuseport_ok
     if _unix_reuseport_ok is not None:
         return _unix_reuseport_ok
-    path = os.path.join(
-        os.getenv("TMPDIR", "/tmp"), f"stario-reuseport-{os.getpid()}.sock"
-    )
+    from tempfile import TemporaryDirectory
+
     first = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     second: socket.socket | None = None
     try:
-        first.setsockopt(socket.SOL_SOCKET, flag, 1)
-        first.bind(path)
-        first.listen(1)
-        second = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        second.setsockopt(socket.SOL_SOCKET, flag, 1)
-        second.bind(path)
-        second.listen(1)
-        _unix_reuseport_ok = True
+        with TemporaryDirectory(prefix="stario-reuseport-") as tmpdir:
+            path = os.path.join(tmpdir, "probe.sock")
+            first.setsockopt(socket.SOL_SOCKET, flag, 1)
+            first.bind(path)
+            first.listen(1)
+            second = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            second.setsockopt(socket.SOL_SOCKET, flag, 1)
+            second.bind(path)
+            second.listen(1)
+            _unix_reuseport_ok = True
     except OSError:
         _unix_reuseport_ok = False
     finally:
         first.close()
         if second is not None:
             second.close()
-        with suppress(FileNotFoundError, OSError):
-            os.unlink(path)
     return _unix_reuseport_ok
 
 
@@ -359,7 +357,7 @@ class Server:
     `await Server(bootstrap, tracer, config=cfg).serve()` inside `asyncio.run`.
 
     `STARIO_THREADS>1` is N `SO_REUSEPORT` listeners (thread 0 included).
-    Without kernel support the server stays single-threaded.
+    Without kernel support `serve()` raises `StarioError`.
     """
 
     def __init__(
@@ -430,7 +428,7 @@ class Server:
                     if self._thread_count > 1:
                         await self._serve_reuseport(run)
                     else:
-                        with self._listen_socket() as listen_sock:
+                        with self._unix_listen_socket() as listen_sock:
                             async with self._listener(listen_sock, run):
                                 # Blocks until a signal (or test code) completes app.shutdown.
                                 await app.shutdown
@@ -470,6 +468,7 @@ class Server:
             tls = {
                 "ssl": self.config.ssl,
                 "ssl_handshake_timeout": self.config.requests.header_timeout,
+                "ssl_shutdown_timeout": min(self.config.requests.header_timeout, 5.0),
             }
         if listen_sock is not None:
             if listen_sock.family == socket.AF_UNIX:
@@ -542,8 +541,15 @@ class Server:
         )
         close_deadline = loop.time() + force_close_budget
         while connections and not self._urgent_drain and loop.time() < close_deadline:
-            force_closed += await self._force_close_open_transports(connections)
-            await asyncio.sleep(0)
+            closed_now = await self._force_close_open_transports(connections)
+            force_closed += closed_now
+            if closed_now == 0:
+                remaining = close_deadline - loop.time()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(0.01, remaining))
+            else:
+                await asyncio.sleep(0)
 
         # A close()d transport flushes forever against a peer that stopped
         # reading; wait_closed() would hang on it. abort() drops the socket.
@@ -571,6 +577,7 @@ class Server:
                     "server.shutdown.force_closed": force_closed,
                     "server.shutdown.aborted": aborted,
                     "server.shutdown.stale_connections": stale_connections,
+                    "server.shutdown.rejected_connections": connections.rejected,
                     "server.shutdown.cancelled_tasks": len(cancelled),
                 }
             )
@@ -630,53 +637,28 @@ class Server:
         return self.config.reuse_addr and not WINDOWS
 
     def _effective_threads(self) -> int:
-        """`STARIO_THREADS` if SO_REUSEPORT can share the listen address, else 1."""
+        """`STARIO_THREADS` if SO_REUSEPORT can share the listen address; fail fast otherwise."""
         requested = self.config.threads
         if requested <= 1:
             return 1
         unix = self.config.unix_socket is not None
         if reuseport_supported(unix=unix):
             return requested
-        return 1
-
-    def _bind_reuseport(self, *, leader: bool) -> socket.socket:
-        if self.config.unix_socket is not None:
-            return self._bind_unix_reuseport(leader=leader)
-        return self._bind_tcp_reuseport()
-
-    def _bind_tcp_reuseport(self) -> socket.socket:
-        """One TCP listener in the SO_REUSEPORT group."""
-        flag = getattr(socket, "SO_REUSEPORT", None)
-        if flag is None:
-            raise StarioError(
-                "SO_REUSEPORT is not available",
-                help_text="Set STARIO_THREADS=1.",
-            )
-        infos = socket.getaddrinfo(
-            self.config.host,
-            self.config.port,
-            type=socket.SOCK_STREAM,
-            proto=socket.IPPROTO_TCP,
-            flags=socket.AI_PASSIVE,
+        raise StarioError(
+            f"threads={requested} requires SO_REUSEPORT, which is not available on this platform",
+            help_text="Set threads=1 (or STARIO_THREADS=1), or run on a platform that supports SO_REUSEPORT.",
         )
-        if not infos:
+
+    def _remove_stale_unix_socket(self, path: str) -> None:
+        if not os.path.exists(path):
+            return
+        if stat.S_ISSOCK(os.stat(path).st_mode):
+            os.unlink(path)
+        else:
             raise StarioError(
-                f"could not resolve listen address {self.config.host!r}",
-                help_text="Set STARIO_HOST to a bindable address.",
+                f"Unix socket path exists and is not a socket: {path}",
+                help_text="Remove the file or choose a different STARIO_UNIX_SOCKET path.",
             )
-        family, socktype, proto, _canon, sockaddr = infos[0]
-        sock = socket.socket(family, socktype, proto)
-        try:
-            if self.config.reuse_addr:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.setsockopt(socket.SOL_SOCKET, flag, 1)
-            sock.bind(sockaddr)
-            sock.listen(self.config.backlog)
-            sock.setblocking(False)
-            return sock
-        except Exception:
-            sock.close()
-            raise
 
     def _bind_unix_reuseport(self, *, leader: bool) -> socket.socket:
         """Join (or create) the Unix SO_REUSEPORT group on `unix_socket`."""
@@ -687,19 +669,14 @@ class Server:
                 "Unix SO_REUSEPORT is not available",
                 help_text="Set STARIO_THREADS=1 or listen on TCP.",
             )
-        if leader and os.path.exists(path):
-            st_mode = os.stat(path).st_mode
-            if stat.S_ISSOCK(st_mode):
-                os.unlink(path)
-            else:
-                raise StarioError(
-                    f"Unix socket path exists and is not a socket: {path}",
-                    help_text="Remove the file or choose a different STARIO_UNIX_SOCKET path.",
-                )
+        if leader:
+            self._remove_stale_unix_socket(path)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bound = False
         try:
             sock.setsockopt(socket.SOL_SOCKET, flag, 1)
             sock.bind(path)
+            bound = True
             if leader:
                 os.chmod(path, self.config.unix_socket_mode)
             sock.listen(self.config.backlog)
@@ -707,7 +684,7 @@ class Server:
             return sock
         except Exception:
             sock.close()
-            if leader:
+            if leader and bound:
                 with suppress(FileNotFoundError, OSError):
                     os.unlink(path)
             raise
@@ -726,15 +703,6 @@ class Server:
         ):
             with suppress(FileNotFoundError, OSError):
                 os.unlink(path)
-
-    @contextmanager
-    def _listen_socket(self) -> Generator[socket.socket | None]:
-        """N=1 listen socket. `None` = TCP via `create_server`."""
-        if self.config.unix_socket is not None:
-            with self._unix_listen_socket() as sock:
-                yield sock
-            return
-        yield None
 
     @contextmanager
     def _signal_handlers(
@@ -758,15 +726,15 @@ class Server:
             app.signal_shutdown()
 
         previous_handlers: dict[signal.Signals, PreviousSignalHandler] = {}
+
+        def _on_signal(_signum: int, _frame: FrameType | None) -> None:
+            loop.call_soon_threadsafe(on_signal)
+
         for sig in SHUTDOWN_SIGNALS:
             try:
                 previous_handlers[sig] = signal.getsignal(sig)
-
-                def _on_signal(_signum: int, _frame: FrameType | None) -> None:
-                    loop.call_soon_threadsafe(on_signal)
-
                 signal.signal(sig, _on_signal)
-            except (RuntimeError, ValueError):
+            except RuntimeError, ValueError:
                 continue
 
         try:
@@ -778,7 +746,7 @@ class Server:
                         signal.signal(sig, signal.SIG_IGN)
                     else:
                         signal.signal(sig, previous)
-                except (RuntimeError, ValueError):
+                except RuntimeError, ValueError:
                     continue
 
     @contextmanager
@@ -794,15 +762,7 @@ class Server:
                 help_text="Pass unix_socket=None or use host and port.",
             )
 
-        if os.path.exists(path):
-            st_mode = os.stat(path).st_mode
-            if stat.S_ISSOCK(st_mode):
-                os.unlink(path)
-            else:
-                raise StarioError(
-                    f"Unix socket path exists and is not a socket: {path}",
-                    help_text="Remove the file or choose a different STARIO_UNIX_SOCKET path.",
-                )
+        self._remove_stale_unix_socket(path)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.setblocking(False)
         bound_file_id: tuple[int, int] | None = None
@@ -818,18 +778,7 @@ class Server:
             yield sock
         finally:
             sock.close()
-            if bound_file_id is not None:
-                try:
-                    current_stat = os.stat(path)
-                except FileNotFoundError:
-                    pass
-                else:
-                    # Skip unlink if another process rebound the path after we closed.
-                    if (
-                        stat.S_ISSOCK(current_stat.st_mode)
-                        and (current_stat.st_dev, current_stat.st_ino) == bound_file_id
-                    ):
-                        os.unlink(path)
+            self._unlink_unix_listener(bound_file_id)
 
     @asynccontextmanager
     async def _listener(
@@ -863,7 +812,7 @@ class Server:
         worker.loop_kind = kind
         worker.app.attach_loop(loop)
         unix = self.config.unix_socket is not None
-        sock = self._bind_reuseport(leader=False) if unix else None
+        sock = self._bind_unix_reuseport(leader=False) if unix else None
         try:
             listener = await self._create_listener(
                 sock,
@@ -909,16 +858,23 @@ class Server:
             span.attr("server.pin_threads", leader_cpu is not None)
         unix_socket = self.config.unix_socket
         unix = unix_socket is not None
-        sock = self._bind_reuseport(leader=True) if unix else None
+        sock = self._bind_unix_reuseport(leader=True) if unix else None
         unix_file_id: tuple[int, int] | None = None
         if unix_socket is not None:
             bound = os.stat(unix_socket)
             unix_file_id = (bound.st_dev, bound.st_ino)
         connections = self._new_connections()
+        # Cover worker graceful drain, force-close cap, cancel_pending's 5 s wait,
+        # and slack so bootstrap teardown does not start while workers still drain.
         join_timeout = (
-            max(self.config.graceful_shutdown_timeout, 0.0) + _FORCE_CLOSE_CAP + 1.0
+            max(self.config.graceful_shutdown_timeout, 0.0)
+            + _FORCE_CLOSE_CAP
+            + 5.0
+            + 1.0
         )
         cancelled: list[str] = []
+        started_workers: list[_LoopWorker] = []
+        joined = False
         try:
             listener = await self._create_listener(
                 sock,
@@ -928,10 +884,12 @@ class Server:
             )
             self._leader_sock = sock
             sock = None
-            for worker in extras:
-                worker.start()
+            drained = False
             try:
                 for worker in extras:
+                    worker.start()
+                    started_workers.append(worker)
+                for worker in started_workers:
                     started = await asyncio.to_thread(worker.ready.wait, 5.0)
                     if not started:
                         raise StarioError(
@@ -951,31 +909,47 @@ class Server:
                 else:
                     run.begin_shutdown("expected_stop")
                 finally:
+                    drained = True
                     cancelled = await self._drain_listener(
                         listener, app, connections, run.span
                     )
             finally:
                 app.signal_shutdown()
-                for worker in extras:
-                    await asyncio.to_thread(worker.join, join_timeout)
+                if not drained:
+                    run.begin_shutdown("runtime_failure")
+                    cancelled = await self._drain_listener(
+                        listener, app, connections, run.span
+                    )
+                joined = True
+                join_deadline = time.monotonic() + join_timeout
+                for worker in started_workers:
+                    remaining = max(0.0, join_deadline - time.monotonic())
+                    await asyncio.to_thread(worker.join, remaining)
                 # Workers drain on their own loops; thread 0 owns the span.
-                if any(worker.cancelled for worker in extras):
-                    for worker in extras:
+                total_rejected = connections.rejected + sum(
+                    worker.connections.rejected for worker in started_workers
+                )
+                span.attr("server.shutdown.rejected_connections", total_rejected)
+                if any(worker.cancelled for worker in started_workers):
+                    for worker in started_workers:
                         record_cancelled(
                             span, worker.cancelled, {"server.thread": worker.index}
                         )
                     span.attr(
                         "server.shutdown.cancelled_tasks",
                         len(cancelled)
-                        + sum(len(worker.cancelled) for worker in extras),
+                        + sum(len(worker.cancelled) for worker in started_workers),
                     )
-                errors = [worker.error for worker in extras if worker.error is not None]
-                if errors:
-                    raise errors[0]
+            errors = [
+                worker.error for worker in started_workers if worker.error is not None
+            ]
+            if errors:
+                raise errors[0]
         except BaseException:
-            app.signal_shutdown()
-            for worker in extras:
-                await asyncio.to_thread(worker.join, min(join_timeout, 1.0))
+            if not joined:
+                app.signal_shutdown()
+                for worker in started_workers:
+                    await asyncio.to_thread(worker.join, min(join_timeout, 1.0))
             raise
         finally:
             if sock is not None:
@@ -998,10 +972,6 @@ class Server:
             "server.threads": self._thread_count,
             "server.tls": self.config.ssl is not None,
         }
-        # More than one thread always means SO_REUSEPORT balancing, so the
-        # thread count says it all; the request only matters when it was cut.
-        if self.config.threads != self._thread_count:
-            attrs["server.threads_requested"] = self.config.threads
         if self.config.compression.zstd_window_log is not None:
             attrs["server.compression.zstd_window_log"] = (
                 self.config.compression.zstd_window_log

@@ -6,29 +6,31 @@ Write outbound cookies with `set_cookie` / `delete_cookie` on a `Writer`.
 `morsels_from_lines` reads `Set-Cookie` lines into `(name, Morsel)` pairs.
 """
 
+from __future__ import annotations
+
 import base64
 import hashlib
 import hmac
-import http.cookies
 import re
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from email.utils import format_datetime
-from typing import Any, Literal
+from http.cookies import CookieError
+from typing import TYPE_CHECKING, Any, Literal
 
+from stario._cookie_wire import RESERVED, _has_control
 from stario._cookie_wire import cookie_pair as _cookie_pair
 from stario._cookie_wire import morsels_from_lines as morsels_from_lines
 from stario.exceptions import StarioError
-from stario.http.request import Request
-from stario.http.writer import Writer
 from stario.json import dumps_bytes, loads
 from stario_cython.exchange import ParsedCookies
 
-_SAMESITE = frozenset(("lax", "strict", "none"))
+if TYPE_CHECKING:
+    from stario.http.request import Request
+    from stario.http.writer import Writer
 
-_has_control = re.compile(r"[\x00-\x1F\x7F]").search
+_SAMESITE = frozenset(("lax", "strict", "none"))
 
 
 def _cookie_line(
@@ -61,8 +63,8 @@ def _cookie_line(
     if secure:
         parts.append("Secure")
     line = "; ".join(parts)
-    if _has_control(line) or _has_control(text):
-        raise http.cookies.CookieError("Control characters are not allowed in cookies")
+    if _has_control(line):
+        raise CookieError("Control characters are not allowed in cookies")
     return line.strip()
 
 
@@ -137,9 +139,30 @@ def set_cookie(
     `domain`; one that starts with `__Secure-` needs `secure=True`. Browsers
     drop such a cookie otherwise, so this raises `StarioError`.
     """
+    samesite_lower = samesite.lower() if samesite is not None else None
+    if samesite_lower is not None and samesite_lower not in _SAMESITE:
+        raise StarioError(
+            "Invalid cookie samesite",
+            context={"samesite": samesite},
+            help_text="SameSite must be 'lax', 'strict', 'none', or None.",
+        )
+    if samesite_lower == "none" and not secure:
+        raise StarioError(
+            "SameSite=None cookies require secure=True",
+            context={"name": name},
+            help_text="Pass secure=True explicitly; browsers reject SameSite=None without Secure.",
+        )
+    if max_age is not None and (
+        isinstance(max_age, bool) or not isinstance(max_age, int)
+    ):
+        raise StarioError(
+            "Invalid cookie max_age",
+            context={"max_age": max_age},
+            help_text="Cookie max_age must be an int or None.",
+        )
     _check_prefix(
         name,
-        secure=secure or (samesite is not None and samesite.lower() == "none"),
+        secure=secure,
         path=path,
         domain=domain,
     )
@@ -155,11 +178,13 @@ def set_cookie(
             context={"domain": domain},
             help_text="Cookie Domain must not contain ';' or ','.",
         )
-    if samesite is not None and samesite.lower() not in _SAMESITE:
+    if expires is not None and (
+        isinstance(expires, bool) or not isinstance(expires, (datetime, str, int))
+    ):
         raise StarioError(
-            "Invalid cookie samesite",
-            context={"samesite": samesite},
-            help_text="SameSite must be 'lax', 'strict', 'none', or None.",
+            "Invalid cookie expires",
+            context={"expires": expires},
+            help_text="Cookie Expires must be a datetime, str, int, or None.",
         )
     if isinstance(expires, str) and ";" in expires:
         raise StarioError(
@@ -170,8 +195,12 @@ def set_cookie(
 
     try:
         if isinstance(expires, datetime):
+            from email.utils import format_datetime
+
             expires_text: str | None = format_datetime(expires, usegmt=True)
         elif isinstance(expires, int):
+            from email.utils import format_datetime
+
             expires_text = format_datetime(
                 datetime.fromtimestamp(expires, tz=UTC), usegmt=True
             )
@@ -186,10 +215,10 @@ def set_cookie(
             domain,
             httponly,
             samesite,
-            secure or (samesite is not None and samesite.lower() == "none"),
+            secure,
         )
         w.headers.add("set-cookie", line)
-    except (http.cookies.CookieError, ValueError) as exc:
+    except (CookieError, ValueError, OverflowError, OSError) as exc:
         raise StarioError(
             "Invalid cookie name, value, or attribute",
             context={"name": name},
@@ -315,11 +344,17 @@ class SignedCookie:
         httponly: bool = True,
         samesite: Literal["lax", "strict", "none"] | None = "lax",
     ) -> None:
-        if not _TOKEN.fullmatch(name):
+        if not isinstance(name, str) or not _TOKEN.fullmatch(name):
             raise StarioError(
                 "Invalid signed cookie name",
                 context={"name": name},
                 help_text="A cookie name is letters, digits, and !#$%&'*+-.^_`|~.",
+            )
+        if name.lower() in RESERVED:
+            raise StarioError(
+                "Reserved signed cookie name",
+                context={"name": name},
+                help_text="Cookie names cannot match Set-Cookie attributes like Path, Domain, or Expires.",
             )
         if not keys:
             raise StarioError(
@@ -334,10 +369,34 @@ class SignedCookie:
                 help_text="Generate one with: python -c 'import secrets; "
                 "print(secrets.token_urlsafe(32))'",
             )
-        _check_prefix(name, secure=secure, path=path, domain=domain)
-        if max_age <= 0:
+        if path and (";" in path or "," in path or _has_control(path)):
             raise StarioError(
-                "SignedCookie max_age must be greater than 0",
+                "Invalid cookie path",
+                context={"path": path},
+                help_text="Cookie Path must not contain ';', ',', or control characters.",
+            )
+        if domain and (";" in domain or "," in domain or _has_control(domain)):
+            raise StarioError(
+                "Invalid cookie domain",
+                context={"domain": domain},
+                help_text="Cookie Domain must not contain ';', ',', or control characters.",
+            )
+        if samesite is not None and samesite.lower() not in _SAMESITE:
+            raise StarioError(
+                "Invalid cookie samesite",
+                context={"samesite": samesite},
+                help_text="SameSite must be 'lax', 'strict', 'none', or None.",
+            )
+        if samesite is not None and samesite.lower() == "none" and not secure:
+            raise StarioError(
+                "SameSite=None cookies require secure=True",
+                context={"name": name},
+                help_text="Pass secure=True explicitly; browsers reject SameSite=None without Secure.",
+            )
+        _check_prefix(name, secure=secure, path=path, domain=domain)
+        if isinstance(max_age, bool) or not isinstance(max_age, int) or max_age <= 0:
+            raise StarioError(
+                "SignedCookie max_age must be an int greater than 0",
                 context={"max_age": max_age},
             )
         label = f"stario.cookie.{name}".encode()
@@ -352,15 +411,18 @@ class SignedCookie:
         self.httponly = httponly
         self.samesite = samesite
 
+    def _sign_bytes(self, key: bytes, body: bytes) -> str:
+        return _b64encode(hmac.new(key, body, hashlib.sha256).digest())
+
     def _sign(self, key: bytes, body: str) -> str:
-        return _b64encode(hmac.new(key, body.encode("ascii"), hashlib.sha256).digest())
+        return self._sign_bytes(key, body.encode("ascii"))
 
     def set(self, w: Writer, data: Mapping[str, Any]) -> Writer:
         """Sign `data` (JSON) and add `Set-Cookie`; a new expiry starts now."""
         now = int(time.time())
         payload = dumps_bytes({"d": dict(data), "i": now, "e": now + self.max_age})
         body = f"{_SIGNED_VERSION}.{_b64encode(payload)}"
-        value = f"{body}.{self._sign(self._keys[0], body)}"
+        value = f"{body}.{self._sign_bytes(self._keys[0], body.encode('ascii'))}"
         # Leave about 200 bytes of the browser limit for the attributes.
         if len(self.name) + len(value) > _MAX_COOKIE_BYTES - 200:
             raise StarioError(
@@ -395,8 +457,10 @@ class SignedCookie:
             or not raw.isascii()
         ):
             return None
+        body_bytes = body.encode("ascii")
         if not any(
-            hmac.compare_digest(self._sign(key, body), signature) for key in self._keys
+            hmac.compare_digest(self._sign_bytes(key, body_bytes), signature)
+            for key in self._keys
         ):
             return None
         try:

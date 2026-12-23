@@ -21,7 +21,7 @@ from stario import App, Assets
 from stario.cookies import set_cookie
 from stario.exceptions import RequestBodyError, StarioError
 from stario.forms import read_form
-from stario.http.config import RequestPolicy, ServerConfig, request_policy_from_env
+from stario.http.config import RequestPolicy, ServerConfig
 from stario.http.headers import Headers
 from stario.relay import Relay
 from stario.testing import TestClient
@@ -79,7 +79,7 @@ async def test_wildcards_still_match_deep_and_shallow_subjects() -> None:
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(other.receive(), 0.01)
     # Every subscription left: no prefix stays registered.
-    assert relay.subs == {}
+    assert relay._subs == {}
     assert relay._prefixes == ()
 
 
@@ -282,7 +282,7 @@ def _simplecookie_line(
         if secure or (samesite is not None and samesite.lower() == "none"):
             cookie[name]["secure"] = True
         return cookie.output(header="").strip()
-    except (http.cookies.CookieError, ValueError):
+    except http.cookies.CookieError, ValueError:
         return None
 
 
@@ -357,6 +357,7 @@ def test_set_cookie_writes_what_simplecookie_wrote(
         assert (
             any(_CONTROL.search(f) for f in fields)
             or name.lower().startswith(("__host-", "__secure-"))
+            or (samesite == "none" and not secure)
             or any(c in (path or "") for c in ";,")
             or any(c in (domain or "") for c in ";,")
             or ";" in (expires or "")
@@ -412,7 +413,7 @@ def test_request_policy_rejects_nan_timeouts(field: str) -> None:
 def test_nan_timeout_from_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STARIO_REQUESTS_HEADER_TIMEOUT", "nan")
     with pytest.raises(StarioError, match="header_timeout"):
-        request_policy_from_env()
+        RequestPolicy.from_env()
 
 
 def test_server_config_rejects_nan_shutdown_timeout() -> None:

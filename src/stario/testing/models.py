@@ -13,7 +13,7 @@ class TelemetryEvent:
     name: str
     time_ns: int
     attributes: dict[str, Any] = field(default_factory=lambda: {})
-    body: Any | None = None
+    body: str | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -35,6 +35,7 @@ class TelemetrySpan:
     attributes: dict[str, Any] = field(default_factory=lambda: {})
     events: tuple[TelemetryEvent, ...] = ()
     links: tuple[TelemetryLink, ...] = ()
+    trace_id: UUID | None = None
 
     @property
     def duration_ns(self) -> int:

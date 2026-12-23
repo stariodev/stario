@@ -72,6 +72,7 @@ def test_json_tracer_counts_background_write_errors(capsys) -> None:
     assert "json tracer write error" in capsys.readouterr().err
     stats = tracer.stats()
     assert stats == TelemetryStats(
+        dropped_spans=1,
         writer_error_count=1,
         last_writer_error="OSError: closed collector",
         last_writer_error_at_ns=stats.last_writer_error_at_ns,
@@ -86,12 +87,13 @@ def test_json_tracer_skips_non_serializable_span(capsys) -> None:
         max_batch_spans=10,
     )
 
-    cyclical: dict[str, object] = {}
-    cyclical["self"] = cyclical
+    class _BrokenRepr:
+        def __str__(self) -> str:
+            raise ValueError("cannot serialize")
 
     with tracer:
         with tracer.create("bad") as span:
-            span.attr("key", cyclical)
+            span.attr("key", _BrokenRepr())
         with tracer.create("good") as span:
             span.attr("ok", True)
 

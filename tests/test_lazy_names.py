@@ -16,7 +16,6 @@ import pytest
 # when every package init imported its submodules. Each still is one.
 SUBMODULES = {
     "stario": [
-        "_env",
         "exceptions",
         "filesystem",
         "http",
@@ -49,7 +48,7 @@ SUBMODULES = {
     ],
     "stario.http.client": [],  # its submodules are private
     "stario.markup": ["attributes", "escape", "html", "slots", "svg", "tag", "types"],
-    "stario.telemetry": ["core", "env", "formatters", "noop", "spans"],
+    "stario.telemetry": ["core", "env", "formatters", "json", "noop", "spans", "tty"],
     "stario.datastar": [
         "_jsevents",
         "actions",

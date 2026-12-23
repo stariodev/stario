@@ -810,6 +810,7 @@ def _patch_terminal(monkeypatch, *, columns=80, lines=24, now=_NOW) -> _TermPatc
     import stario.telemetry.tty as tty_module
 
     term = _TermPatch(columns, lines, now)
+    monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setattr(tty_module, "_terminal_size", term.size)
     monkeypatch.setattr(tty_module, "_terminal_columns", term.cols)
     monkeypatch.setattr(tty_module, "_clock_ns", term.clock)

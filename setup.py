@@ -39,14 +39,20 @@ from setuptools.errors import CompileError
 
 WINDOWS = sys.platform == "win32"
 # Windows has no system zlib: vcpkg installs one with a zlib.pc.
-_NATIVE_PACKAGES = (
-    "libnghttp2",
+_H2_PACKAGES = ("libnghttp2",)
+_CODEC_PACKAGES = (
     "libbrotlienc",
     "libbrotlidec",
     "libbrotlicommon",
     "libzstd",
     *(("zlib",) if WINDOWS else ()),
 )
+_NATIVE_PACKAGES = (*_H2_PACKAGES, *_CODEC_PACKAGES)
+_EXTENSION_PACKAGES: dict[str, tuple[str, ...]] = {
+    "stario_cython.codecs": _CODEC_PACKAGES,
+    "stario_cython.protocol": _H2_PACKAGES,
+    "stario_cython.client": _H2_PACKAGES,
+}
 # 1.66: MadeYouReset (CVE-2025-8671). 1.68.1: CVE-2026-27135, an assertion
 # failure (abort) when frames keep arriving after
 # nghttp2_session_terminate_session(), which the HTTP/2 reset budget calls
@@ -55,10 +61,10 @@ _MIN_NGHTTP2 = (1, 68, 1)
 _PKG_CONFIG = os.environ.get("PKG_CONFIG") or "pkg-config"
 
 
-def _pkg_config(option: str) -> list[str]:
+def _pkg_config(option: str, packages: tuple[str, ...] = _NATIVE_PACKAGES) -> list[str]:
     try:
         result = subprocess.run(
-            [_PKG_CONFIG, option, *_NATIVE_PACKAGES],
+            [_PKG_CONFIG, option, *packages],
             check=True,
             capture_output=True,
             text=True,
@@ -159,25 +165,41 @@ class native_build_ext(build_ext):
         _pkg_config("--exists")
         _require_nghttp2_version()
         _require_brotli_version()
-        include_dirs = [
-            f[2:] for f in _pkg_config("--cflags-only-I") if f.startswith("-I")
-        ]
-        library_dirs = [
-            f[2:] for f in _pkg_config("--libs-only-L") if f.startswith("-L")
-        ]
-        libraries = [f[2:] for f in _pkg_config("--libs-only-l") if f.startswith("-l")]
-        if not WINDOWS and "z" not in libraries:
-            libraries.append("z")
-        compile_args = _pkg_config("--cflags-only-other")
-        link_args = _pkg_config("--libs-only-other")
         msvc = self.compiler.compiler_type == "msvc"
         own_compile, own_link = _compiler_args(msvc=msvc, accepts=self._accepts)
+        pkg_flags: dict[
+            tuple[str, ...],
+            tuple[list[str], list[str], list[str], list[str], list[str]],
+        ] = {}
+        for group in (_CODEC_PACKAGES, _H2_PACKAGES):
+            inc = [
+                f[2:]
+                for f in _pkg_config("--cflags-only-I", group)
+                if f.startswith("-I")
+            ]
+            lib_dirs = [
+                f[2:] for f in _pkg_config("--libs-only-L", group) if f.startswith("-L")
+            ]
+            libs = [
+                f[2:] for f in _pkg_config("--libs-only-l", group) if f.startswith("-l")
+            ]
+            if group is _CODEC_PACKAGES and not WINDOWS and "z" not in libs:
+                libs.append("z")
+            cflags = _pkg_config("--cflags-only-other", group)
+            lflags = _pkg_config("--libs-only-other", group)
+            pkg_flags[group] = (inc, lib_dirs, libs, cflags, lflags)
         for ext in self.extensions:
-            ext.include_dirs.extend(include_dirs)
-            ext.library_dirs.extend(library_dirs)
-            ext.libraries.extend(libraries)
-            ext.extra_compile_args.extend([*own_compile, *compile_args])
-            ext.extra_link_args.extend([*own_link, *link_args])
+            group = _EXTENSION_PACKAGES.get(ext.name)
+            if group is not None:
+                inc, lib_dirs, libs, cflags, lflags = pkg_flags[group]
+                ext.include_dirs.extend(inc)
+                ext.library_dirs.extend(lib_dirs)
+                ext.libraries.extend(libs)
+                ext.extra_compile_args.extend([*own_compile, *cflags])
+                ext.extra_link_args.extend([*own_link, *lflags])
+            else:
+                ext.extra_compile_args.extend(own_compile)
+                ext.extra_link_args.extend(own_link)
         pgo = os.environ.get("STARIO_PGO", "")
         if pgo not in ("", "0", "1", "require"):
             raise RuntimeError(f"STARIO_PGO must be 1 or require, got {pgo!r}")
@@ -218,7 +240,7 @@ class native_build_ext(build_ext):
                 capture_output=True,
                 text=True,
             ).stdout
-        except (OSError, subprocess.CalledProcessError, IndexError, AttributeError):
+        except OSError, subprocess.CalledProcessError, IndexError, AttributeError:
             return False
         return "Free Software Foundation" in banner
 
@@ -241,26 +263,28 @@ class native_build_ext(build_ext):
             ext.extra_link_args.append("-fprofile-generate")
         self.build_lib, self.inplace, self.force = train_lib, 0, 1
         try:
+            try:
+                super().build_extensions()
+                trained = self._train(train_lib)
+            finally:
+                self.build_lib, self.inplace = build_lib, inplace
+                for ext in self.extensions:
+                    del ext.extra_compile_args[-len(generate) :]
+                    del ext.extra_link_args[-1]
+            if trained:
+                print("stario: PGO training run finished; building with its profile")
+                for ext in self.extensions:
+                    ext.extra_compile_args.extend(use)
+            elif required:
+                raise RuntimeError("STARIO_PGO=require: the training run failed")
+            else:
+                print(
+                    "stario: PGO training failed; building without a profile",
+                    file=sys.stderr,
+                )
             super().build_extensions()
-            trained = self._train(train_lib)
         finally:
-            self.build_lib, self.inplace = build_lib, inplace
-            for ext in self.extensions:
-                del ext.extra_compile_args[-len(generate) :]
-                del ext.extra_link_args[-1]
-        if trained:
-            print("stario: PGO training run finished; building with its profile")
-            for ext in self.extensions:
-                ext.extra_compile_args.extend(use)
-        elif required:
-            raise RuntimeError("STARIO_PGO=require: the training run failed")
-        else:
-            print(
-                "stario: PGO training failed; building without a profile",
-                file=sys.stderr,
-            )
-        super().build_extensions()
-        self.force = force
+            self.force = force
 
     def _train(self, train_lib: str) -> bool:
         script = os.path.join("scripts", "pgo_train.py")
@@ -376,7 +400,7 @@ extensions = [
     ),
     Extension(
         "stario_cython.exchange",
-        sources=["src/stario_cython/exchange.pyx", "vendor/compression_buf.c"],
+        sources=["src/stario_cython/exchange.pyx"],
         include_dirs=list(include_dirs),
     ),
     Extension(

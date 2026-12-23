@@ -10,9 +10,6 @@ from stario.telemetry.tty import TTYTracer
 from stario.telemetry.noop import NoOpTracer
 ```
 
-`SqliteTracer` (`stario.telemetry.sqlite`) is deprecated since 5.3 and goes
-in 6.0: constructing it warns. Use `JsonTracer` and query its NDJSON file.
-
 `stario.serve` reads `STARIO_TRACER` via `tracer_from_env()` when no
 tracer is passed.
 """
@@ -26,12 +23,15 @@ if TYPE_CHECKING:
         core,
         env,
         formatters,
+        json,
         noop,
         spans,
+        tty,
     )
     from .core import EventBody, Span, TelemetryStats, Tracer
     from .env import tracer_from_env
-    from .spans import NoOpSpan, ProxySpan, RecordedEvent, RecordedLink, RecordingSpan
+    from .noop import NoOpSpan
+    from .spans import ProxySpan, RecordedEvent, RecordedLink, RecordingSpan
 
 # Every name loads on first use, and the package imports none of its
 # submodules when it loads (see stario._lazy: no import cycle, no deadlock
@@ -44,13 +44,13 @@ install(
         "TelemetryStats": "stario.telemetry.core",
         "Tracer": "stario.telemetry.core",
         "tracer_from_env": "stario.telemetry.env",
-        "NoOpSpan": "stario.telemetry.spans",
+        "NoOpSpan": "stario.telemetry.noop",
         "ProxySpan": "stario.telemetry.spans",
         "RecordedEvent": "stario.telemetry.spans",
         "RecordedLink": "stario.telemetry.spans",
         "RecordingSpan": "stario.telemetry.spans",
     },
-    ("core", "env", "formatters", "noop", "spans"),
+    ("core", "env", "formatters", "json", "noop", "spans", "tty"),
 )
 
 __all__ = [

@@ -9,7 +9,7 @@ what `finish` and `close` do with the connection.
 from __future__ import annotations
 
 from asyncio import get_running_loop, shield, wait, wait_for
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterable, Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -84,8 +84,23 @@ def wire_target(url: str) -> tuple[bytes, bytes]:
         ) from None
 
 
-async def _whole(data: bytes) -> AsyncIterator[bytes]:
-    yield data
+class _SingleChunk:
+    """One bytes body yielded once, clearing its reference on first read."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: bytes) -> None:
+        self._data: bytes | None = data
+
+    def __aiter__(self) -> _SingleChunk:
+        return self
+
+    async def __anext__(self) -> bytes:
+        data = self._data
+        if data is None:
+            raise StopAsyncIteration
+        self._data = None
+        return data
 
 
 def start_request(
@@ -96,6 +111,8 @@ def start_request(
     proxy_authorization: bytes | None = None,
     absolute: bool = False,
     pieces: bool = False,
+    target: bytes | None = None,
+    authority: bytes | None = None,
 ) -> AsyncIterable[bytes] | None:
     """Write the head and a bytes body; return an async body still to send.
 
@@ -107,10 +124,14 @@ def start_request(
     returned to be sent by `send_chunks` in pieces, with its length in the
     head.
     """
-    target, authority = wire_target(request.url)
+    if target is None or authority is None:
+        target, authority = wire_target(request.url)
     if absolute:
         # The fragment is the caller's (RFC 9110 4.2.4): never on the wire.
-        target = request.url.partition("#")[0].encode("ascii")
+        head = request.url.partition("#")[0]
+        scheme, sep, rest = head.partition("://")
+        raw_target = f"{scheme.lower()}{sep}{rest}" if sep else head
+        target = raw_target.encode("ascii")
     content = request.content
     stream: AsyncIterable[bytes] | None = None
     body: bytes | None
@@ -128,23 +149,18 @@ def start_request(
         raise TypeError("Request.headers must be a stario Headers object.")
     if host is not None:
         authority = host.strip().encode("latin-1")
-        headers = Headers()
-        for name, value in request.headers.unsafe_items():
-            if name != b"host":
-                headers.unsafe_add(name, value)
+        headers = headers.copy()
+        headers.remove("host")
     if proxy_authorization is not None:
-        headers = Headers()
-        for name, value in request.headers.unsafe_items():
-            if name != b"proxy-authorization":
-                headers.unsafe_add(name, value)
+        if headers is request.headers:
+            headers = headers.copy()
+        headers.remove("proxy-authorization")
         headers.unsafe_add(b"proxy-authorization", proxy_authorization)
     if sized is not None:
         if headers is request.headers:
-            headers = Headers()
-            for name, value in request.headers.unsafe_items():
-                headers.unsafe_add(name, value)
+            headers = headers.copy()
         headers.unsafe_add(b"content-length", b"%d" % len(sized))
-        stream = Declared(_whole(sized), len(sized))
+        stream = Declared(_SingleChunk(sized), len(sized))
         length = len(sized)
     else:
         length = None if stream is None else declared_length(request, stream)
@@ -308,7 +324,7 @@ async def wait_progress(
         done, _ = await wait((future,), timeout=idle)
         if not done:
             raise TimeoutError(
-                f"No bytes arrived for {idle}s (stall_timeout); the exchange was ended."
+                f"No bytes moved for {idle}s (stall_timeout); the exchange was ended."
             )
         return
     if timeout is None:

@@ -8,11 +8,9 @@ from typing import Any, cast
 
 from stario.exceptions import StarioError
 from stario_cython.markup import CLASSES_CACHE_MAX as _CLASSES_CACHE_MAX_C
-from stario_cython.markup import aria as aria
 from stario_cython.markup import classes as classes
 from stario_cython.markup import classes_cache as _classes_cache
 from stario_cython.markup import css_value_problem
-from stario_cython.markup import data as data
 from stario_cython.markup import prefixed as prefixed
 from stario_cython.markup import styles as styles
 
@@ -59,12 +57,21 @@ def _styles_checked(declarations: StyleDeclarations) -> Attrs:
         # block. Literal checks, not a module-level regex: free-threaded
         # CPython increfs a module global (a compiled pattern) on every load,
         # from every thread, and string constants are immortal.
-        if ":" in key or ";" in key or "{" in key or "}" in key or "\\" in key:
+        if (
+            not key
+            or ":" in key
+            or ";" in key
+            or "{" in key
+            or "}" in key
+            or "\\" in key
+            or "/*" in key
+        ):
             raise StarioError(
                 f"Invalid CSS property name: {key!r}",
                 context={"property": key},
                 help_text=(
-                    "CSS property names must not contain ':', ';', '{', '}', or '\\' characters."
+                    "CSS property names must not contain ':', ';', '{', '}', '\\', "
+                    "or '/*' characters."
                 ),
                 example='h.Div(styles({"background-color": "red"}))',
             )

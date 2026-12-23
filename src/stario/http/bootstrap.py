@@ -6,9 +6,9 @@ is startup, code after is shutdown. The framework advances it with `anext()` so
 server failures never enter the generator.
 """
 
-import inspect
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from types import AsyncGeneratorType, CoroutineType
 from typing import Literal, cast
 
 from stario.exceptions import StarioError
@@ -85,7 +85,7 @@ async def run_app(
     span.start()
     run = AppRun(app, span, tracer)
 
-    body_failed = False
+    recorded_exc: BaseException | None = None
     try:
         async with bootstrap_run(bootstrap, app, span):
             app.compiled()
@@ -93,17 +93,17 @@ async def run_app(
             try:
                 yield run
             except BaseException as exc:
-                body_failed = True
+                recorded_exc = exc
                 run.begin_shutdown("runtime_failure")
                 span.exception(exc)
-                span.fail(str(exc))
+                span.fail(str(exc) or type(exc).__name__)
                 raise
             else:
                 run.begin_shutdown("expected_stop")
     except BaseException as exc:
-        if not body_failed:
+        if exc is not recorded_exc:
             span.exception(exc)
-            span.fail(str(exc))
+            span.fail(str(exc) or type(exc).__name__)
         raise
     finally:
         app.signal_shutdown()
@@ -124,13 +124,13 @@ async def bootstrap_run(
     failures in the scoped body never enter bootstrap teardown via `.athrow()`.
     """
     result = bootstrap(app, span)
-    if inspect.iscoroutine(result):
+    if isinstance(result, CoroutineType):
         result.close()
         raise StarioError(
             "Bootstrap must yield exactly once",
             help_text="Define `async def bootstrap(app, span): ...; yield` (one yield).",
         )
-    if not inspect.isasyncgen(result):
+    if not isinstance(result, AsyncGeneratorType):
         raise StarioError(
             "Bootstrap must be an async generator",
             context={"type": type(result).__name__},

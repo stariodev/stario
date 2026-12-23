@@ -6,9 +6,7 @@ a redirect, and the TestClient returns every reply as the server sent it.
 
 from __future__ import annotations
 
-import pytest
-
-from stario import App, Context, RedirectException, Route, Writer
+from stario import App, Context, Route, Writer
 from stario.datastar import SSE, is_datastar
 from stario.testing import TestClient
 
@@ -28,9 +26,6 @@ def _app() -> App:
     async def plain_redirect(_c: Context, w: Writer) -> None:
         w.redirect("/login", 303)
 
-    async def raised_redirect(_c: Context, _w: Writer) -> None:
-        raise RedirectException(303, "/login")
-
     async def missing(_c: Context, w: Writer) -> None:
         w.text("not found", 404)
 
@@ -41,7 +36,6 @@ def _app() -> App:
     app.add(Route("GET /kind"), kind)
     app.add(Route("POST /guard"), guard)
     app.add(Route("POST /redirect"), plain_redirect)
-    app.add(Route("POST /raised"), raised_redirect)
     app.add(Route("POST /missing"), missing)
     app.add(Route("POST /nothing"), nothing)
     return app
@@ -69,10 +63,9 @@ async def test_plain_request_redirects_as_before() -> None:
     assert response.status_code == 303
 
 
-@pytest.mark.parametrize("path", ["/redirect", "/raised"])
-async def test_redirect_ignores_the_datastar_header(path: str) -> None:
+async def test_redirect_ignores_the_datastar_header() -> None:
     async with TestClient(_app(), follow_redirects=False) as client:
-        response = await client.post(path, headers=DS)
+        response = await client.post("/redirect", headers=DS)
     assert response.status_code == 303
     assert response.headers.get("location") == "/login"
 

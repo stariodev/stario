@@ -1,5 +1,9 @@
 """``ParsedCookies``: scan ``Cookie`` headers, decode only what is asked for. Included into ``exchange.pyx``."""
 
+cdef object _COOKIE_MISSING = object()
+stario_immortalize(<PyObject*>_COOKIE_MISSING)
+
+
 cdef inline bint _is_ows(char c) noexcept:
     return c == 32 or c == 9
 
@@ -455,15 +459,13 @@ cdef class ParsedCookies:
         return self._has_any()
 
     def __contains__(self, name):
-        cdef object sentinel = object()
         if not isinstance(name, str):
             return False
-        return self.get(name, sentinel) is not sentinel
+        return self.get(name, _COOKIE_MISSING) is not _COOKIE_MISSING
 
     def __getitem__(self, name):
-        cdef object sentinel = object()
-        cdef object found = self.get(name, sentinel)
-        if found is sentinel:
+        cdef object found = self.get(name, _COOKIE_MISSING)
+        if found is _COOKIE_MISSING:
             raise KeyError(name)
         return found
 

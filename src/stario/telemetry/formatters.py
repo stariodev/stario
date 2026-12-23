@@ -7,9 +7,8 @@ types); event bodies are stricter — see `serialize_event_body`.
 
 import json as json_module
 import math
+import os
 from functools import lru_cache
-from pathlib import Path
-from traceback import StackSummary, format_exception_only, format_list
 from types import TracebackType
 from typing import Any, cast
 
@@ -19,26 +18,30 @@ from .core import EventBody
 
 
 @lru_cache(maxsize=1)
-def _stario_install_root() -> Path:
+def _stario_install_root() -> str | None:
     import stario
 
-    return Path(stario.__file__).resolve().parent
+    stario_file = getattr(stario, "__file__", None)
+    if not stario_file:
+        return None
+    return os.path.dirname(os.path.realpath(stario_file))
 
 
 @lru_cache(maxsize=4096)
 def _should_hide_frame(filename: str) -> bool:
     if filename.startswith("<"):
         return True
+    root = _stario_install_root()
+    if root is None:
+        return False
     try:
-        path = Path(filename).resolve()
+        resolved = os.path.realpath(filename)
     except OSError:
         return False
     try:
-        if path.is_relative_to(_stario_install_root()):
-            return True
+        return os.path.commonpath((resolved, root)) == root
     except ValueError:
-        pass
-    return False
+        return False
 
 
 def _walk_tb_application_frames(tb: TracebackType | None):
@@ -49,8 +52,9 @@ def _walk_tb_application_frames(tb: TracebackType | None):
         tb = tb.tb_next
 
 
-def format_exception_for_telemetry(exc: BaseException) -> str:
-    """Format `exc` while hiding Stario install frames from the traceback."""
+def _format_single_exception(exc: BaseException) -> str:
+    from traceback import StackSummary, format_exception_only, format_list
+
     tb = exc.__traceback__
     if tb is None:
         return "".join(format_exception_only(type(exc), exc))
@@ -70,14 +74,78 @@ def format_exception_for_telemetry(exc: BaseException) -> str:
     return "".join(parts)
 
 
-def _finite_safe(value: Any) -> Any:
-    """Stringify non-finite floats so `allow_nan=False` cannot raise."""
+def format_exception_for_telemetry(exc: BaseException) -> str:
+    """Format `exc` (and its cause/context chain) while hiding Stario frames."""
+    chain: list[tuple[BaseException, str | None]] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cause = cur.__cause__
+        if cause is not None:
+            chain.append(
+                (
+                    cur,
+                    "\nThe above exception was the direct cause "
+                    "of the following exception:\n\n",
+                )
+            )
+            cur = cause
+        elif cur.__context__ is not None and not cur.__suppress_context__:
+            chain.append(
+                (
+                    cur,
+                    "\nDuring handling of the above exception, "
+                    "another exception occurred:\n\n",
+                )
+            )
+            cur = cur.__context__
+        else:
+            chain.append((cur, None))
+            break
+
+    if len(chain) == 1:
+        return _format_single_exception(exc)
+
+    parts: list[str] = []
+    for item, sep in reversed(chain):
+        parts.append(_format_single_exception(item))
+        if sep is not None:
+            parts.append(sep)
+    return "".join(parts)
+
+
+def _finite_safe(value: Any, seen: set[int] | None = None) -> Any:
+    """Stringify non-finite floats, non-str dict keys, and cycles safely."""
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     if isinstance(value, dict):
-        return {k: _finite_safe(v) for k, v in cast(dict[Any, Any], value).items()}
+        obj_id = id(value)
+        if seen is None:
+            seen = set()
+        if obj_id in seen:
+            return "<circular>"
+        seen.add(obj_id)
+        try:
+            return {
+                (k if type(k) is str else str(k)): _finite_safe(v, seen)
+                for k, v in cast(dict[Any, Any], value).items()
+            }
+        finally:
+            seen.discard(obj_id)
     if isinstance(value, (list, tuple)):
-        return [_finite_safe(v) for v in cast(list[Any] | tuple[Any, ...], value)]
+        obj_id = id(value)
+        if seen is None:
+            seen = set()
+        if obj_id in seen:
+            return "<circular>"
+        seen.add(obj_id)
+        try:
+            return [
+                _finite_safe(v, seen) for v in cast(list[Any] | tuple[Any, ...], value)
+            ]
+        finally:
+            seen.discard(obj_id)
     return value
 
 
@@ -85,7 +153,7 @@ def dumps_json(value: Any) -> str:
     """Compact JSON for span export; unknown value types become strings."""
     try:
         return json_dumps(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return json_module.dumps(
             _finite_safe(value),
             allow_nan=False,
@@ -113,10 +181,3 @@ def serialize_event_body(body: EventBody) -> str | None:
         "Telemetry event body must be str, BaseException, or None; "
         "put structured data in attributes."
     )
-
-
-def serialize_json(value: Any) -> str | None:
-    """JSON-encode a value for SQLite columns; `None` stays `None`."""
-    if value is None:
-        return None
-    return dumps_json(value)

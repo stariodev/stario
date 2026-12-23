@@ -9,7 +9,6 @@ environment), so a change of output shows here.
 
 import http.cookies
 import string
-import sys
 from datetime import UTC, datetime
 from typing import Any
 
@@ -72,10 +71,7 @@ def outcome(call: Any) -> str:
 
 
 def test_the_reserved_names_are_morsels() -> None:
-    if sys.version_info >= (3, 14):
-        assert MORSEL_RESERVED == RESERVED
-    else:  # `partitioned` became a Morsel attribute in 3.14
-        assert RESERVED - {"partitioned"} == MORSEL_RESERVED
+    assert MORSEL_RESERVED == RESERVED
     legal = string.ascii_letters + string.digits + "!#$%&'*+-.^_`|~:"
     assert set(LEGAL_CHARS) == set(legal)
 
@@ -256,6 +252,12 @@ FIVE_NINE_LINES = [
         "sid",
         "x",
         {"samesite": "none"},
+        "error",
+    ),
+    (
+        "sid",
+        "x",
+        {"samesite": "none", "secure": True},
         "sid=x; HttpOnly; Path=/; SameSite=none; Secure",
     ),
     ("sid", "x", {"samesite": None, "httponly": False, "path": ""}, "sid=x"),

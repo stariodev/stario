@@ -149,8 +149,8 @@ the allocator alone.
 
 | File | Holds |
 | --- | --- |
-| `protocol.pyx` | `HttpProtocol`: socket, llhttp / nghttp2 session, pause/resume, pipeline queue, timeouts. `Connections`: one loop's registry with the C timeout sweep |
-| `exchange.pyx` | `RequestExchange` (arena, upload body, response writer, HTTP/2 stream), `Request`, `RequestHeaders`, `RequestHandle` (`c` / `w`), the thread-local spare list; the process-wide immortal helpers (`freeze`, `freeze_owned`, `new_shared`, `freeze_code`, the `Shared` metaclass, `FREE_THREADED`) |
+| `protocol.pyx` | `HttpProtocol`: socket, llhttp / nghttp2 session, pause/resume, pipeline queue, timeouts |
+| `exchange.pyx` | `RequestExchange` (arena, upload body, response writer, HTTP/2 stream), `Request`, `RequestHeaders`, `RequestHandle` (`c` / `w`), `Connections` (one loop's registry with the C timeout sweep and `Date` cache), the thread-local spare list; the process-wide immortal helpers (`freeze`, `freeze_owned`, `new_shared`, `freeze_code`, the `Shared` metaclass, `FREE_THREADED`) |
 | `path.pxi` | Request-target scan, percent decoding, canonical 308 path, host parsing |
 | `query.pxi` | `ParsedQuery` |
 | `cookies.pxi` | `ParsedCookies` |
@@ -158,7 +158,6 @@ the allocator alone.
 | `router.pxi` | `CRouter` trie compiled from the Python `Router` |
 | `client.pyx` | The client side (`stario.http.client` drives it): `ClientProtocol` (HTTP/1.1 request writer and llhttp response parser), `H2Connection` / `H2Stream` (nghttp2 client session), `Deadline`, and `EventReader` (server-sent events for `iter_events`) |
 | `codecs.pyx` | Brotli / zstd / gzip for Python callers (`Assets`, `Files`), and `xxh64` (asset fingerprints) |
-| `xxh64.py` | Deprecated: 5.9's `stario_cython.xxh64` path. It returns `codecs.xxh64` with a warning and goes in 6.0 |
 | `markup.pyx` | `Tag.__call__` (element builder), the render walk, `escape_text` / `escape_attribute_value`; `stario.markup` re-exports them |
 | `vendor/compression_buf.c` | Encoder pools (thread-local), one-shot Brotli, decoders |
 | `vendor/stario_immortal.h` | Immortal objects on free-threaded builds (`stario_immortalize`, `stario_immortalize_owned`, `stario_shared_str`): the one copy that `exchange`, `markup` and `client` include |
@@ -200,9 +199,9 @@ the value snapshots it *before* `handler_finished()`. Encoding, Expect, and
 HEAD stay on the exchange for the whole request; the protocol does not keep
 a second copy.
 
-Recycle uniqueness uses `PyUnstable_Object_IsUniquelyReferenced` on 3.14+
-(else `Py_REFCNT == 1`) and a thread-local retained-copy counter. Do not
-put a process-global increment on that path.
+Recycle uniqueness uses `PyUnstable_Object_IsUniquelyReferenced` and a
+thread-local retained-copy counter. Do not put a process-global increment on
+that path.
 
 ## Request lifetime and paths
 

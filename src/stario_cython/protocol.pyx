@@ -10,10 +10,21 @@ H1 vs H2 is chosen once (TLS ALPN or the cleartext H2 preface). Timeouts:
 ``Connections.sweep`` compares stored deadlines once a second.
 """
 
+cimport cython
+
 import asyncio
 import logging
 from collections import deque
+from socket import (
+    AF_INET as _AF_INET,
+    AF_INET6 as _AF_INET6,
+    inet_ntop as _inet_ntop,
+    inet_pton as _inet_pton,
+)
 from threading import Lock
+
+cdef extern from "Python.h":
+    Py_ssize_t PY_SSIZE_T_MAX
 
 from libc.stddef cimport size_t
 from libc.stdint cimport int32_t, uint8_t, uint16_t, uint32_t, uint64_t
@@ -53,6 +64,8 @@ from stario.http.request import (
 from stario_cython.exchange cimport (
     ABORT_TOO_LARGE,
     BODY_LIMIT_MAX,
+    CLEANUP_OFF,
+    CLEANUP_SWEEP,
     SMALL_BODY,
     PATH_BAD,
     PATH_HAS_PCT,
@@ -60,6 +73,7 @@ from stario_cython.exchange cimport (
     PATH_REDIRECT,
     AppState,
     CRouter,
+    Connections,
     HttpConnection,
     Headers,
     Ticked,
@@ -80,58 +94,24 @@ from stario_cython.exchange cimport (
     scan_request_path,
     _status_line,
 )
+from stario_cython.exchange import (
+    Connections as _Connections,
+    bind_loop_connections as _bind_loop_connections,
+    loop_connections as _loop_connections,
+)
+
+globals()["Connections"] = _Connections
+globals()["bind_loop_connections"] = _bind_loop_connections
+globals()["loop_connections"] = _loop_connections
 
 cdef extern from *:
     """
-    #include <stdio.h>
-    #include <time.h>
-
-    /* Wall-clock second for the Date header. The coarse clock is a few ns
-       (no syscall); macOS has no coarse variant, and the plain one is ~30 ns.
-       Windows has no clock_gettime; time() reads the system time without a
-       kernel transition. ``long long``: Windows ``long`` is 32 bits. */
-    static long long stario_wall_second(void) {
-    #if defined(_WIN32)
-        return (long long)time(NULL);
-    #else
-        struct timespec ts;
-    #if defined(CLOCK_REALTIME_COARSE)
-        clock_gettime(CLOCK_REALTIME_COARSE, &ts);
-    #else
-        clock_gettime(CLOCK_REALTIME, &ts);
-    #endif
-        return (long long)ts.tv_sec;
-    #endif
-    }
-
-    /* ``date: Tue, 18 Aug 2026 00:00:00 GMT\\r\\n`` (RFC 9110 IMF-fixdate). */
-    static int stario_date_line(long long second, char* out, size_t cap) {
-        static const char days[] = "SunMonTueWedThuFriSat";
-        static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-        struct tm parts;
-        time_t t = (time_t)second;
-    #if defined(_WIN32)
-        if (gmtime_s(&parts, &t) != 0) {
-            return -1;
-        }
-    #else
-        if (gmtime_r(&t, &parts) == NULL) {
-            return -1;
-        }
-    #endif
-        return snprintf(
-            out, cap, "date: %.3s, %02d %.3s %04d %02d:%02d:%02d GMT\\r\\n",
-            days + parts.tm_wday * 3, parts.tm_mday, months + parts.tm_mon * 3,
-            parts.tm_year + 1900, parts.tm_hour, parts.tm_min, parts.tm_sec
-        );
-    }
-
     /* glibc only. Keeps 128 KiB - 64 MiB buffers (bodies, compressor
        scratch, compressed output) on the heap instead of mmap/munmap per
        allocation, and stops the heap top being trimmed back after each
        large response. Process-wide, and per malloc arena (one per thread
        that allocates): STARIO_MALLOC_TUNE=0 turns it off. */
-    #if defined(__linux__)
+    #if defined(__GLIBC__)
     #include <malloc.h>
     static void stario_malloc_tune(void) {
         static int once;
@@ -147,8 +127,6 @@ cdef extern from *:
     #endif
     """
     void stario_malloc_tune() noexcept
-    long long stario_wall_second() noexcept nogil
-    int stario_date_line(long long second, char* out, size_t cap) noexcept nogil
 from stario_cython.llhttp cimport *
 from stario_cython.nghttp2 cimport (
     ssize_t,
@@ -250,6 +228,9 @@ cdef enum:
     # this, and wakes once nghttp2 has sent it down to the low mark.
     H2_DRAIN_HIGH = 256 * 1024
     H2_DRAIN_LOW = 64 * 1024
+    # Forward DATA bytes a flow-control-blocked stream must send before the
+    # write-stall deadline resets (blocks 1-byte WINDOW_UPDATE trickles).
+    H2_SEND_STALL_MIN_PROGRESS = 1024
     # DATA frames up to this size are copied into the outbound scratch with
     # their header; bigger ones go out zero-copy as a memoryview.
     H2_INLINE_DATA_MAX = 4096
@@ -279,6 +260,7 @@ cdef enum:
     H2_HEAD_BUDGET_MIN = 2 * 1024 * 1024
 
 cdef bytes H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+cdef bytes _V4_MAPPED_PREFIX = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
 # A handler whose client left (HTTP/2 stream reset, or the connection lost)
 # runs on; its writes go nowhere and never raise. Handlers of reset streams
 # still running when their connection closes are cancelled this long after
@@ -288,6 +270,41 @@ cdef object _settings_lock = Lock()
 cdef object _asyncio_Task = asyncio.Task
 cdef object _task_done = asyncio.Task.done
 cdef object _log = logging.getLogger("stario.http")
+
+
+cdef str _normalize_peer(object peername):
+    """Extract and normalize an IPv4/IPv6 peer address once per connection.
+
+    Unix domain sockets (``str`` peername) and in-memory transports yield ``""``.
+    IPv6 zone suffixes are stripped and IPv4-mapped IPv6 addresses are unwrapped.
+    """
+    cdef str addr
+    cdef bytes packed
+    if not (
+        isinstance(peername, tuple)
+        and len(peername) >= 1
+        and isinstance(peername[0], str)
+    ):
+        return ""
+    addr = <str>peername[0]
+    if not addr:
+        return ""
+    if ":" in addr:
+        addr = addr.partition("%")[0]
+        if not addr:
+            return ""
+        try:
+            packed = _inet_pton(_AF_INET6, addr)
+        except OSError:
+            return addr
+        if packed[:12] == _V4_MAPPED_PREFIX:
+            return _inet_ntop(_AF_INET, packed[12:])
+        return _inet_ntop(_AF_INET6, packed)
+    try:
+        packed = _inet_pton(_AF_INET, addr)
+    except OSError:
+        return addr
+    return _inet_ntop(_AF_INET, packed)
 
 
 cdef object _span_path(const char* url, Py_ssize_t n):
@@ -433,22 +450,22 @@ cdef bytes H1_OVERLOADED = (
     b"retry-after: 1\r\n"
     b"\r\n"
 )
-cdef int CLEANUP_OFF = 0
-cdef int CLEANUP_SWEEP = 1
 
 cdef object METH_DELETE = "DELETE"
 cdef object METH_GET = "GET"
 cdef object METH_HEAD = "HEAD"
 cdef object METH_POST = "POST"
-cdef object METH_PUT = "PUT"
-cdef object METH_CONNECT = "CONNECT"
-cdef object METH_OPTIONS = "OPTIONS"
-cdef object METH_TRACE = "TRACE"
-cdef object METH_PATCH = "PATCH"
-cdef object METH_QUERY = "QUERY"
-cdef object VER_10 = "1.0"
-cdef object VER_11 = "1.1"
-cdef object VER_20 = "2"
+from sys import intern as _intern
+
+cdef object METH_PUT = _intern("PUT")
+cdef object METH_CONNECT = _intern("CONNECT")
+cdef object METH_OPTIONS = _intern("OPTIONS")
+cdef object METH_TRACE = _intern("TRACE")
+cdef object METH_PATCH = _intern("PATCH")
+cdef object METH_QUERY = _intern("QUERY")
+cdef object VER_10 = _intern("1.0")
+cdef object VER_11 = _intern("1.1")
+cdef object VER_20 = _intern("2")
 
 cdef llhttp_settings_t* _SETTINGS = NULL
 
@@ -787,268 +804,7 @@ cdef int _h2_send_data(
     return proto._h2_send_data_frame(frame, framehd, length, source)
 
 
-cdef class Connections:
-    """One event loop's live connections, their timeout tick, and the clock.
-
-    The ``Server`` creates one per loop and hands it to every protocol on
-    that loop. It is the only thing that reads a clock:
-
-    - ``tick()`` runs from one ``loop.call_later`` handle while a connection
-      with timeouts exists, reads ``loop.time()`` once, and walks the live
-      list in C comparing stored deadlines (``sweep``). No Task, no wakeup
-      when idle, no Python call per connection.
-    - ``c_date()`` is the ``date: ...\\r\\n`` line for responses: one coarse
-      wall-clock read per call, reformatted only when the second changed.
-      ``pin_date()`` fixes it for tests.
-
-    Nothing here is shared between loops, so nothing is locked. Iterable and
-    sized like the set it replaces.
-
-    The client's connections and request deadlines (``Ticked`` objects) are
-    held in a second list, ``watch()`` / ``unwatch()``: the same tick
-    compares them, and they are not counted, iterated or capped as server
-    connections. ``drain_clients()`` closes the idle ones when the server
-    drains.
-    """
-
-    cdef list _live
-    cdef list _ticked
-    cdef Py_ssize_t _timed
-    cdef object _tick_handle
-    cdef object _loop
-    cdef double _interval
-    # Loop time of the next scheduled tick (``_tick_handle.when()``).
-    cdef double _next_at
-    # ``loop.time()`` at the last tick, for anything that wants a cheap,
-    # slightly stale clock.
-    cdef public double now
-    cdef long long _date_second
-    cdef object _date_line
-    cdef bint _date_fixed
-    # 0 means unlimited; `rejected` counts connections refused at the cap.
-    cdef public Py_ssize_t max_connections
-    cdef public Py_ssize_t rejected
-    # ``Task(coro, loop=..., eager_start=...)`` kwargs, built once per loop
-    # and borrowed by every protocol on it (``_bind_task_kwargs``).
-    cdef object _task_loop
-    cdef dict _task_kw_eager
-    cdef dict _task_kw_lazy
-
-    def __cinit__(self):
-        self._live = []
-        self._ticked = []
-        self._timed = 0
-        self._tick_handle = None
-        self._loop = None
-        self._interval = 1.0
-        self._next_at = 0.0
-        self.now = 0.0
-        self._date_second = -1
-        self._date_line = b""
-        self._date_fixed = False
-        self.max_connections = 0
-        self.rejected = 0
-        self._task_loop = None
-        self._task_kw_eager = None
-        self._task_kw_lazy = None
-
-    def __init__(self, *, sweep_interval=1.0, max_connections=0, date=None):
-        interval = float(sweep_interval)
-        if interval < 0.001:
-            interval = 0.001
-        self._interval = interval
-        self.max_connections = max(int(max_connections), 0)
-        if date is not None:
-            self.pin_date(date)
-
-    def pin_date(self, bytes line not None):
-        """Serve ``line`` (``date: ...\\r\\n``) on every response; tests only."""
-        if not line.endswith(b"\r\n"):
-            raise ValueError("date line must end with CRLF")
-        self._date_line = line
-        self._date_fixed = True
-
-    cdef inline object c_date(self):
-        cdef long long second
-        if self._date_fixed:
-            return self._date_line
-        second = stario_wall_second()
-        if second != self._date_second:
-            self._refresh_date(second)
-        return self._date_line
-
-    cdef void _refresh_date(self, long long second):
-        cdef char buf[48]
-        cdef int n = stario_date_line(second, buf, sizeof(buf))
-        if n > 0 and n < <int>sizeof(buf):
-            self._date_line = PyBytes_FromStringAndSize(buf, n)
-            self._date_second = second
-
-    @property
-    def date_line(self):
-        """The current ``date: ...\\r\\n`` line."""
-        return self.c_date()
-
-    def add(self, proto):
-        if not isinstance(proto, CHttpProtocol):
-            raise TypeError("Connections holds HttpProtocol objects")
-        self._connection_opened(<CHttpProtocol>proto)
-
-    def discard(self, proto):
-        if isinstance(proto, CHttpProtocol):
-            self._connection_closed(<CHttpProtocol>proto)
-
-    def __len__(self):
-        return len(self._live)
-
-    def __iter__(self):
-        # A snapshot: a close inside the loop body unregisters from the list.
-        return iter(list(self._live))
-
-    def __contains__(self, proto):
-        cdef Py_ssize_t i
-        if not isinstance(proto, CHttpProtocol):
-            return False
-        i = (<CHttpProtocol>proto)._live_index
-        return i >= 0 and i < len(self._live) and self._live[i] is proto
-
-    def __bool__(self):
-        return len(self._live) > 0
-
-    @property
-    def sweep_interval(self):
-        return self._interval
-
-    @property
-    def sweeping(self):
-        """True while a tick is scheduled (a connection with timeouts exists)."""
-        return self._tick_handle is not None
-
-    def watch(self, Ticked entry not None, loop):
-        """Compare ``entry``'s deadlines on every tick until ``unwatch``."""
-        if entry._tick_index >= 0:
-            return
-        entry._tick_index = len(self._ticked)
-        self._ticked.append(entry)
-        if self._loop is None:
-            self._loop = loop
-        if self._tick_handle is None:
-            self._schedule()
-        entry.due(self._next_at)
-
-    def unwatch(self, Ticked entry not None):
-        cdef Py_ssize_t i = entry._tick_index
-        cdef Ticked last
-        if i < 0 or i >= len(self._ticked) or self._ticked[i] is not entry:
-            return
-        entry._tick_index = -1
-        entry.unwatched()
-        last = <Ticked>self._ticked[len(self._ticked) - 1]
-        if last is not entry:
-            self._ticked[i] = last
-            last._tick_index = i
-        self._ticked.pop()
-        if self._timed == 0 and not self._ticked and self._tick_handle is not None:
-            self._tick_handle.cancel()
-            self._tick_handle = None
-
-    @property
-    def watched(self):
-        """How many client entries (connections, request deadlines) the tick holds."""
-        return len(self._ticked)
-
-    def drain_clients(self):
-        """The server is draining: client connections close when idle, now or later."""
-        cdef Ticked entry
-        for entry in list(self._ticked):
-            try:
-                entry.drain()
-            except Exception:
-                _log.exception("Draining a client connection failed")
-
-    cpdef void sweep(self, double now):
-        """Compare every connection's stored deadlines to ``now``."""
-        cdef Py_ssize_t i = 0
-        cdef list live = self._live
-        cdef list ticked = self._ticked
-        cdef CHttpProtocol proto
-        cdef Ticked entry
-        cdef double next_tick = now + self._interval
-        self.now = now
-        while i < len(ticked):
-            entry = <Ticked>ticked[i]
-            try:
-                entry.tick(now)
-                if entry._tick_index >= 0:
-                    entry.due(next_tick)
-            except Exception:
-                _log.exception("Timeout sweep failed for a client entry")
-            if i < len(ticked) and ticked[i] is entry:
-                i += 1
-        i = 0
-        # A firing timeout may close the connection, which swaps the last
-        # entry into this slot: only advance when the slot is unchanged.
-        while i < len(live):
-            proto = <CHttpProtocol>live[i]
-            try:
-                proto._check_timeouts(now)
-            except Exception:
-                # One connection's failure must not leave the rest unchecked.
-                _log.exception("Timeout sweep failed for a connection")
-            if i < len(live) and live[i] is proto:
-                i += 1
-
-    def _tick(self):
-        self._tick_handle = None
-        try:
-            self.sweep(self._loop.time())
-        finally:
-            # A failing sweep must not stop every later timeout on this loop.
-            if self._timed > 0 or self._ticked:
-                self._schedule()
-
-    cdef void _schedule(self):
-        self._tick_handle = self._loop.call_later(self._interval, self._tick)
-        self._next_at = self._tick_handle.when()
-
-    cdef void _bind_task_kwargs(self, object loop):
-        """Build the task kwargs for ``loop`` once; later protocols reuse them."""
-        if self._task_loop is not loop:
-            self._task_loop = loop
-            self._task_kw_eager = {"loop": loop, "eager_start": True}
-            self._task_kw_lazy = {"loop": loop, "eager_start": False}
-
-    cdef void _connection_opened(self, CHttpProtocol proto):
-        if proto._live_index >= 0:
-            return
-        proto._live_index = len(self._live)
-        self._live.append(proto)
-        if proto.timeout_cleanup != CLEANUP_SWEEP:
-            return
-        self._timed += 1
-        if self._tick_handle is None:
-            self._loop = proto.loop
-            self._schedule()
-
-    cdef void _connection_closed(self, CHttpProtocol proto):
-        cdef Py_ssize_t i = proto._live_index
-        cdef CHttpProtocol last
-        if i < 0:
-            return
-        proto._live_index = -1
-        last = <CHttpProtocol>self._live[len(self._live) - 1]
-        if last is not proto:
-            self._live[i] = last
-            last._live_index = i
-        self._live.pop()
-        if proto.timeout_cleanup != CLEANUP_SWEEP:
-            return
-        self._timed -= 1
-        if self._timed == 0 and not self._ticked and self._tick_handle is not None:
-            self._tick_handle.cancel()
-            self._tick_handle = None
-
-
+@cython.final
 cdef class _AbandonedAfterClose(Ticked):
     """Handlers of reset streams whose connection closed: cancelled at
     ``deadline`` by the loop's tick (no timer of their own)."""
@@ -1077,43 +833,15 @@ cdef class _AbandonedAfterClose(Ticked):
             self._owner = None
 
 
-_LOOP_ATTRIBUTE = "_stario_connections"
-
-
-def loop_connections(loop):
-    """The ``Connections`` of ``loop``: the server's, or one made on first use.
-
-    Stored on the loop object, so a loop with no server (a script, a job in
-    its own thread) still gets one clock for its client deadlines.
-    """
-    try:
-        return getattr(loop, _LOOP_ATTRIBUTE)
-    except AttributeError:
-        pass
-    connections = Connections()
-    setattr(loop, _LOOP_ATTRIBUTE, connections)
-    return connections
-
-
-def bind_loop_connections(loop, Connections connections not None):
-    """Make ``connections`` the loop's clock for client deadlines, unless it has one."""
-    if getattr(loop, _LOOP_ATTRIBUTE, None) is None:
-        setattr(loop, _LOOP_ATTRIBUTE, connections)
-    return getattr(loop, _LOOP_ATTRIBUTE)
-
-
 cdef class CHttpProtocol(HttpConnection):
     """asyncio connection: socket, parser, pipeline queue, and timeouts."""
 
     cdef llhttp_t* parser
-    cdef public object loop
     cdef object app
     cdef object tracer
     cdef object noop_span
     cdef object compression
     cdef Connections connections
-    # Slot in ``connections``' live list, -1 when not registered.
-    cdef Py_ssize_t _live_index
     # This thread's ``app.tasks`` set, bound once: handler Tasks that did not
     # finish eagerly join it so shutdown drain can await them.
     cdef set _tasks
@@ -1274,6 +1002,7 @@ cdef class CHttpProtocol(HttpConnection):
         self.last_task = None
         self._in_buf = None
         self._in_view = None
+        self._peer = ""
 
     def __dealloc__(self):
         if self.parser != NULL:
@@ -1372,12 +1101,16 @@ cdef class CHttpProtocol(HttpConnection):
             # Refuse before registering: nothing tracks this socket.
             conns.rejected += 1
             self.rejected = True
-            if transport.get_extra_info("ssl_object") is None:
+            ssl_object = transport.get_extra_info("ssl_object")
+            if ssl_object is None:
                 transport.write(H1_OVERLOADED)
-            transport.close()
+                transport.close()
+            else:
+                transport.abort()
             return
         self.transport = transport
         self._t_is_closing = transport.is_closing
+        self._peer = _normalize_peer(transport.get_extra_info("peername"))
         self.closed = False
         self.disconnect = None
         self.pause_reasons = 0
@@ -1848,27 +1581,32 @@ cdef class CHttpProtocol(HttpConnection):
             self._h2_send()
 
     cdef void _check_h2_send_stall(self, RequestExchange ex, double now) noexcept:
-        """Reset a stream whose unsent DATA has made no progress.
+        """Reset a stream whose unsent DATA has made no forward progress.
 
         Flow-control-blocked bytes live on the exchange, not the transport
-        buffer, so ``_check_write_stall`` cannot see them. Sent progress
-        re-arms the deadline; a window that never opens gets CANCEL.
+        buffer, so ``_check_write_stall`` cannot see them. Meaningful forward
+        bytes sent (``H2_SEND_STALL_MIN_PROGRESS``) re-arm the deadline; a
+        stalled window or 1-byte WINDOW_UPDATE trickle gets CANCEL.
         """
+        cdef Py_ssize_t unsent
         if ex is None:
             return
+        unsent = _h2_unsent(ex)
         if (
             ex._h2_end_sent
             or self.write_timeout <= 0.0
             or self.timeout_cleanup == CLEANUP_OFF
-            or _h2_unsent(ex) <= 0
+            or unsent <= 0
         ):
             ex._h2_send_deadline = 0.0
+            ex._h2_send_mark = ex._h2_sent_total
             return
-        if ex._h2_sent_total != ex._h2_send_mark:
+        if ex._h2_send_deadline <= 0.0:
             ex._h2_send_mark = ex._h2_sent_total
             ex._h2_send_deadline = now + self.write_timeout
             return
-        if ex._h2_send_deadline <= 0.0:
+        if ex._h2_sent_total - ex._h2_send_mark >= H2_SEND_STALL_MIN_PROGRESS:
+            ex._h2_send_mark = ex._h2_sent_total
             ex._h2_send_deadline = now + self.write_timeout
             return
         if now >= ex._h2_send_deadline:
@@ -3038,13 +2776,14 @@ cdef class CHttpProtocol(HttpConnection):
             self._drop_pending()
             return
 
-        conn = exchange.headers.c_get(b"connection")
-        if conn is not None and (
-            conn == b"close" or conn.lower() == b"close"
-        ):
-            self._close_when_done(exchange)
-            self._drop_pending()
-            return
+        if not exchange.headers.c_empty():
+            conn = exchange.headers.c_get(b"connection")
+            if conn is not None and (
+                conn == b"close" or conn.lower() == b"close"
+            ):
+                self._close_when_done(exchange)
+                self._drop_pending()
+                return
 
         keep = exchange._keep_alive
         if not keep or (
@@ -3464,17 +3203,22 @@ cdef class CHttpProtocol(HttpConnection):
         self.h2_out_used = used + n
         return 0
 
-    cdef void _h2_flush_out(self) noexcept:
+    cdef int _h2_flush_out(self) noexcept:
         """Move what nghttp2 wrote into ``h2_out`` onto the batch."""
         cdef Py_ssize_t used = self.h2_out_used
+        cdef object chunk
         if used <= 0:
-            return
-        self.h2_out_used = 0
-        self.h2_batch.append(
-            PyBytes_FromStringAndSize(PyByteArray_AS_STRING(self.h2_out), used)
-        )
-        if PyByteArray_GET_SIZE(self.h2_out) > H2_OUT_RETAIN_MAX:
-            self.h2_out = bytearray()
+            return 0
+        try:
+            chunk = PyBytes_FromStringAndSize(PyByteArray_AS_STRING(self.h2_out), used)
+            self.h2_batch.append(chunk)
+            self.h2_out_used = 0
+            if PyByteArray_GET_SIZE(self.h2_out) > H2_OUT_RETAIN_MAX:
+                self.h2_out = bytearray()
+            return 0
+        except Exception:
+            self.h2_out_used = 0
+            return -1
 
     cdef void _h2_write_batch(self) noexcept:
         """One transport call per send pass: every frame nghttp2 produced,
@@ -3517,7 +3261,9 @@ cdef class CHttpProtocol(HttpConnection):
                     return
         finally:
             self.h2_in_send = False
-        self._h2_flush_out()
+        if self._h2_flush_out() != 0:
+            self._protocol_error(500, "Internal Server Error")
+            return
         self._h2_write_batch()
 
         if (
@@ -3612,9 +3358,12 @@ cdef class CHttpProtocol(HttpConnection):
         cdef Py_ssize_t limit
         if ex is None:
             return True
-        add = <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
-        if add < 0:
+        if (
+            namelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD)
+            or valuelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD) - namelen
+        ):
             return True
+        add = <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
         limit = <Py_ssize_t>self.max_header_bytes
         if ex._h2_head_bytes > limit - add:
             return True
@@ -3633,15 +3382,20 @@ cdef class CHttpProtocol(HttpConnection):
         A stream that is the only one holding header bytes always fits: its
         own fields stop at ``max_header_bytes``.
         """
-        cdef Py_ssize_t budget = 2 * <Py_ssize_t>self.max_header_bytes
-        cdef Py_ssize_t add = (
-            <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
-        )
+        cdef Py_ssize_t limit = <Py_ssize_t>self.max_header_bytes
+        cdef Py_ssize_t budget = PY_SSIZE_T_MAX if limit > PY_SSIZE_T_MAX // 2 else limit * 2
+        cdef Py_ssize_t add
         if budget < H2_HEAD_BUDGET_MIN:
             budget = H2_HEAD_BUDGET_MIN
         if self.h2_head_live == ex._h2_head_bytes:
             return False
-        return add < 0 or self.h2_head_live > budget - add
+        if (
+            namelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD)
+            or valuelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD) - namelen
+        ):
+            return True
+        add = <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
+        return self.h2_head_live > budget - add
 
     cdef inline void _h2_head_release(self, RequestExchange ex) noexcept:
         self.h2_head_live -= ex._h2_head_bytes
@@ -3656,12 +3410,18 @@ cdef class CHttpProtocol(HttpConnection):
     ) noexcept:
         """Count a field nobody reads; True once the block must stop."""
         cdef Py_ssize_t limit = <Py_ssize_t>self.max_header_bytes
-        cdef Py_ssize_t add = (
-            <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
+        cdef Py_ssize_t max_ignored = (
+            PY_SSIZE_T_MAX if limit > PY_SSIZE_T_MAX // 2 else limit * 2
         )
-        if add < 0:
-            return False
-        if ex._h2_head_bytes <= 2 * limit - add:
+        cdef Py_ssize_t add
+        if (
+            namelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD)
+            or valuelen > <size_t>(PY_SSIZE_T_MAX - HEADER_FIELD_OVERHEAD) - namelen
+        ):
+            self._h2_reject_stream(ex._h2_stream_id, NGHTTP2_ENHANCE_YOUR_CALM)
+            return True
+        add = <Py_ssize_t>namelen + <Py_ssize_t>valuelen + HEADER_FIELD_OVERHEAD
+        if ex._h2_head_bytes <= max_ignored - add:
             ex._h2_head_bytes += add
             self.h2_head_live += add
             return False
@@ -3775,9 +3535,10 @@ cdef class CHttpProtocol(HttpConnection):
             return True
 
         if namelen == 4 and memcmp(hn, "host", 4) == 0:
-            if not host_value_ok(hv, valuelen):
+            if ex._h2_got_host or not host_value_ok(hv, valuelen):
                 self._h2_reject_stream(stream_id, NGHTTP2_PROTOCOL_ERROR)
                 return True
+            ex._h2_got_host = True
             if ex._req_host_index >= 0:
                 if not ex.header_value_equals(ex._req_host_index, hv, valuelen):
                     self._h2_reject_stream(stream_id, NGHTTP2_PROTOCOL_ERROR)
@@ -4010,9 +3771,14 @@ cdef class CHttpProtocol(HttpConnection):
         )
 
     cdef void _h2_response_sent(self, int32_t stream_id):
-        cdef RequestExchange ex = self.h2_streams.get(stream_id)
-        if ex is None:
+        cdef void* ptr
+        cdef RequestExchange ex
+        if self.h2 == NULL:
             return
+        ptr = nghttp2_session_get_stream_user_data(self.h2, stream_id)
+        if ptr == NULL:
+            return
+        ex = <RequestExchange>ptr
         ex._h2_end_sent = True
         self._h2_reset_if_half_open(ex)
 
@@ -4021,7 +3787,7 @@ cdef class CHttpProtocol(HttpConnection):
         # the request, so stop the client sending it (and pinning the stream).
         if self.h2 == NULL or not ex._h2_end_sent or not ex.handler_done:
             return
-        if self.h2_streams.get(ex._h2_stream_id) is not ex:
+        if nghttp2_session_get_stream_user_data(self.h2, ex._h2_stream_id) != <void*>ex:
             return
         if nghttp2_session_get_stream_remote_close(self.h2, ex._h2_stream_id) != 0:
             return
@@ -4063,10 +3829,11 @@ cdef class CHttpProtocol(HttpConnection):
         self._h2_send()
 
     cdef void _h2_reject_stream(self, int32_t stream_id, uint32_t error_code) noexcept:
-        cdef RequestExchange ex = self.h2_streams.get(stream_id)
-        if ex is not None:
-            self._h2_settle(ex)
+        cdef void* ptr
         if self.h2 != NULL:
+            ptr = nghttp2_session_get_stream_user_data(self.h2, stream_id)
+            if ptr != NULL:
+                self._h2_settle(<RequestExchange>ptr)
             nghttp2_submit_rst_stream(self.h2, NGHTTP2_FLAG_NONE, stream_id, error_code)
 
     cdef ssize_t _h2_read_data(
@@ -4114,6 +3881,8 @@ cdef class CHttpProtocol(HttpConnection):
     ) noexcept:
         cdef RequestExchange ex
         cdef list batch
+        cdef object hdr_bytes
+        cdef object body_chunk
         cdef Py_ssize_t off
         cdef Py_ssize_t n = 0
         cdef const char* src = NULL
@@ -4153,18 +3922,24 @@ cdef class CHttpProtocol(HttpConnection):
             # queued behind its 9-byte header and written with the rest of
             # the pass by ``_h2_write_batch``. No transport call runs inside
             # this nghttp2 callback.
-            self._h2_flush_out()
-            batch = self.h2_batch
-            batch.append(PyBytes_FromStringAndSize(<const char*>framehd, 9))
-            if PyBytes_Check(ex._h2_pending):
-                batch.append(
-                    memoryview(ex._h2_pending)[off:off + <Py_ssize_t>length]
-                )
-            else:
-                # A bytearray is extended in place by later writes: copy the slice.
-                batch.append(
-                    PyBytes_FromStringAndSize(src + off, <Py_ssize_t>length)
-                )
+            if self._h2_flush_out() != 0:
+                return NGHTTP2_ERR_CALLBACK_FAILURE
+            try:
+                batch = self.h2_batch
+                hdr_bytes = PyBytes_FromStringAndSize(<const char*>framehd, 9)
+                if PyBytes_Check(ex._h2_pending):
+                    body_chunk = memoryview(ex._h2_pending)[
+                        off : off + <Py_ssize_t>length
+                    ]
+                else:
+                    # A bytearray is extended in place by later writes: copy the slice.
+                    body_chunk = PyBytes_FromStringAndSize(
+                        src + off, <Py_ssize_t>length
+                    )
+                batch.append(hdr_bytes)
+                batch.append(body_chunk)
+            except Exception:
+                return NGHTTP2_ERR_CALLBACK_FAILURE
         if length == 0:
             return 0
 
@@ -4266,7 +4041,10 @@ cdef class CHttpProtocol(HttpConnection):
         """The stream is still mapped: a reset or released stream must not
         be written to, and must not mark the exchange outbound (it would
         never return to the pool)."""
-        return self.h2_streams.get(ex._h2_stream_id) is ex
+        return (
+            self.h2 != NULL
+            and nghttp2_session_get_stream_user_data(self.h2, ex._h2_stream_id) == <void*>ex
+        )
 
     cdef int _h2_submit(
         self,
@@ -4400,9 +4178,13 @@ cdef class CHttpProtocol(HttpConnection):
             return
         if nva and nva[0][0] == b":status" and nva[0][1] == b"100":
             # Interim 100-continue: non-final HEADERS; the real response follows.
-            self._h2_submit(
+            rv = self._h2_submit(
                 ex, nva, not skip_user, skip_ce, skip_cl, skip_ct, True, False
             )
+            if rv != 0:
+                if rv < 0:
+                    self._h2_submit_failed(ex, rv)
+                return
             self._h2_send()
             return
         if ex._h2_headers_sent:
@@ -4427,63 +4209,67 @@ cdef class CHttpProtocol(HttpConnection):
         ex._h2_outbound = True
         self._h2_send()
 
-    cdef void _h2_pending_extend(self, RequestExchange ex, object data) noexcept:
+    cdef int _h2_pending_extend(self, RequestExchange ex, object data) noexcept:
         cdef object pending = ex._h2_pending
         cdef Py_ssize_t off
         cdef Py_ssize_t keep
         cdef Py_ssize_t n
-        if pending == b"" or pending is None:
-            # A caller's bytearray is copied: it is extended in place below
-            # and may be reused by the caller before nghttp2 sends it.
-            if PyBytes_Check(data):
-                ex._h2_pending = data
-            else:
+        try:
+            if pending is None or pending == b"":
+                # A caller's bytearray is copied: it is extended in place below
+                # and may be reused by the caller before nghttp2 sends it.
+                if PyBytes_Check(data):
+                    ex._h2_pending = data
+                else:
+                    pending = bytearray()
+                    pending.extend(data)
+                    ex._h2_pending = pending
+                ex._h2_pending_off = 0
+                return 0
+
+            off = ex._h2_pending_off
+            if not PyByteArray_Check(pending):
+                # bytes cannot grow: copy the unsent tail into a bytearray, append.
+                n = PyBytes_GET_SIZE(pending) if PyBytes_Check(pending) else 0
+                keep = n - off if n > off else 0
                 pending = bytearray()
+                if keep:
+                    if PyByteArray_Resize(pending, keep) < 0:
+                        PyErr_Clear()
+                        return -1
+                    memcpy(
+                        PyByteArray_AS_STRING(pending),
+                        PyBytes_AS_STRING(ex._h2_pending) + off,
+                        <size_t>keep,
+                    )
                 pending.extend(data)
                 ex._h2_pending = pending
-            ex._h2_pending_off = 0
-            return
+                ex._h2_pending_off = 0
+                return 0
 
-        off = ex._h2_pending_off
-        if not PyByteArray_Check(pending):
-            # bytes cannot grow: copy the unsent tail into a bytearray, append.
-            n = PyBytes_GET_SIZE(pending) if PyBytes_Check(pending) else 0
-            keep = n - off if n > off else 0
-            pending = bytearray()
-            if keep:
+            if off:
+                # Compact the sent prefix out of the bytearray only once it is at
+                # least half of it, so a slow reader costs one move per two bytes
+                # sent instead of one move of the whole backlog per DATA frame.
+                n = PyByteArray_GET_SIZE(pending)
+                if off * 2 < n:
+                    pending.extend(data)
+                    return 0
+                keep = n - off if n > off else 0
+                if keep:
+                    memmove(
+                        PyByteArray_AS_STRING(pending),
+                        PyByteArray_AS_STRING(pending) + off,
+                        <size_t>keep,
+                    )
                 if PyByteArray_Resize(pending, keep) < 0:
                     PyErr_Clear()
-                    return
-                memcpy(
-                    PyByteArray_AS_STRING(pending),
-                    PyBytes_AS_STRING(ex._h2_pending) + off,
-                    <size_t>keep,
-                )
-            ex._h2_pending = pending
-            ex._h2_pending_off = 0
+                    return -1
+                ex._h2_pending_off = 0
             pending.extend(data)
-            return
-
-        if off:
-            # Compact the sent prefix out of the bytearray only once it is at
-            # least half of it, so a slow reader costs one move per two bytes
-            # sent instead of one move of the whole backlog per DATA frame.
-            n = PyByteArray_GET_SIZE(pending)
-            if off * 2 < n:
-                pending.extend(data)
-                return
-            keep = n - off if n > off else 0
-            if keep:
-                memmove(
-                    PyByteArray_AS_STRING(pending),
-                    PyByteArray_AS_STRING(pending) + off,
-                    <size_t>keep,
-                )
-            if PyByteArray_Resize(pending, keep) < 0:
-                PyErr_Clear()
-                return
-            ex._h2_pending_off = 0
-        pending.extend(data)
+            return 0
+        except Exception:
+            return -1
 
     cdef void h2_write_data(self, RequestExchange ex, object data, bint end):
         if self.h2 == NULL or ex is None or ex.in_pool:
@@ -4491,7 +4277,11 @@ cdef class CHttpProtocol(HttpConnection):
         if not self._h2_stream_live(ex):
             return
         if data:
-            self._h2_pending_extend(ex, data)
+            if self._h2_pending_extend(ex, data) != 0:
+                ex._h2_pending = b""
+                ex._h2_pending_off = 0
+                self._h2_fail_stream(ex._h2_stream_id)
+                return
         if end:
             ex._h2_body_done = True
         nghttp2_session_resume_data(self.h2, ex._h2_stream_id)

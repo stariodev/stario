@@ -73,6 +73,11 @@ class Writer(Protocol):
         """
         ...
 
+    @property
+    def server_closed(self) -> bool:
+        """``True`` when the server closed the connection on a protocol error."""
+        ...
+
     def respond(self, body: bytes, content_type: bytes, status: int = 200) -> None:
         """Send a full response in one shot."""
         ...
@@ -134,8 +139,8 @@ class Writer(Protocol):
         """
         ...
 
-    def redirect(self, url: str, status: int = 307) -> None:
-        """Send a redirect with an empty body and a ``Location`` header."""
+    def redirect(self, url: str, status: int = 303) -> None:
+        """Send a redirect with an empty body and a ``Location`` header (default ``303 See Other``)."""
         ...
 
     def empty(self, status: int = 204) -> None:

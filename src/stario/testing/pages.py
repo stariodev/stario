@@ -32,18 +32,17 @@ first to check those pages.
 
 from __future__ import annotations
 
-import unittest
+import math
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from stario.http.route import Route
-
 if TYPE_CHECKING:
-    from stario.http.dispatch import Node
+    from uuid import UUID
+
     from stario.testing.client import TestClient
-    from stario.testing.response import TestStreamResponse
 
 type SkipErrors = Iterable[type[BaseException]]
 type PageCheck = Callable[[TestClient, str, HtmlPage], Awaitable[list[str]]]
@@ -112,9 +111,9 @@ def _duplicate_ids(url: str, page: HtmlPage) -> list[str]:
     return found
 
 
-def _failure(client: TestClient, r: TestStreamResponse) -> tuple[str, str]:
-    """The type name and first message line of the exception behind `r`."""
-    span = client.tracer.get_span(r.span_id)
+def _failure(client: TestClient, span_id: UUID) -> tuple[str, str]:
+    """The type name and first message line of the exception behind `span_id`."""
+    span = client.tracer.get_span(span_id)
     for event in span.events if span is not None else ():
         if event.name == "exception":
             message = str(event.attributes.get("exc.message", "")).splitlines()[:1]
@@ -130,21 +129,17 @@ def _app_url(href: str) -> str | None:
     return parts.path + (f"?{parts.query}" if parts.query else "")
 
 
-def _get_routes(node: Node, out: list[Route]) -> None:
-    for method, endpoint in (node.endpoints or {}).items():
-        if method == "GET":
-            out.append(endpoint.route)
-    for child in node.exact.values():
-        _get_routes(child, out)
-
-
 def _route_urls(client: TestClient) -> list[str]:
-    """`href()` of each GET route without a path parameter."""
-    routes: list[Route] = []
-    _get_routes(client.app._path, routes)
+    """`href()` of each hostless GET route without a path parameter."""
     # A path parameter needs a value the checker cannot guess: start at a
     # page that links to such routes, or check one with check_page().
-    return [route.href() for route in routes if "{" not in route.target]
+    return [
+        entry.route.href()
+        for entry in client.app.routes()
+        if entry.route.method == "GET"
+        and not entry.route.host
+        and not entry.route.has_params
+    ]
 
 
 class _Checker:
@@ -155,6 +150,10 @@ class _Checker:
         checks: Iterable[PageCheck],
         timeout: float,
     ) -> None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError("timeout must be a finite number greater than 0")
+        if not (math.isfinite(timeout) and timeout > 0):
+            raise ValueError("timeout must be a finite number greater than 0")
         self.client = client
         self.skip_errors = tuple(skip_errors)
         self.checks = tuple(checks)
@@ -173,40 +172,54 @@ class _Checker:
         """
         client, result = self.client, self.result
         where = f" (linked from {linked_from})" if linked_from else ""
+        status = 0
+        span_id: UUID | None = None
+        location = ""
+        html: str | None = None
         try:
             async with client.stream(
                 "GET", url, headers=_IDENTITY, timeout=self.timeout
             ) as r:
-                if r.status_code >= 500:
-                    exc_type, message = _failure(client, r)
-                    if exc_type and self._skip_reason(exc_type):
-                        result.skipped.append(
-                            f"{url}: needs a service that is not running "
-                            f"({exc_type}: {message})"
-                        )
-                        return None
-                    result.pages.append(url)
-                    cause = f"{exc_type}: {message}" if exc_type else "see the log"
-                    result.append(f"{url}: answers {r.status_code} ({cause}){where}")
-                    return []
-                result.pages.append(url)
-                if r.status_code >= 400:
-                    if linked_from is not None:
-                        result.append(f"{url}: answers {r.status_code}{where}")
-                    return []
-                if 300 <= r.status_code < 400:
-                    target = _app_url(r.headers.get("location") or "")
-                    return [target] if target else []
-                content_type = r.headers.get("content-type") or ""
-                if r.status_code != 200 or "text/html" not in content_type:
-                    return []  # JSON, a file, a stream: not a page
-                html = (await r.body()).decode("utf-8", "replace")
+                status = r.status_code
+                span_id = r.span_id
+                if 300 <= status < 400:
+                    location = r.headers.get("location") or ""
+                elif status == 200:
+                    content_type = (r.headers.get("content-type") or "").lower()
+                    if "text/html" in content_type:
+                        html = (await r.body()).decode("utf-8", "replace")
         except TimeoutError:
             result.skipped.append(
                 f"{url}: sent no page within {self.timeout:g} s (a stream that "
                 "waits for news?). Pass timeout= to wait longer."
             )
             return []
+        if status >= 500:
+            # Inspect the span after exiting `client.stream()` so async 5xx
+            # handlers have finished and closed their request span.
+            exc_type, message = (
+                _failure(client, span_id) if span_id is not None else ("", "")
+            )
+            if exc_type and self._skip_reason(exc_type):
+                result.skipped.append(
+                    f"{url}: needs a service that is not running "
+                    f"({exc_type}: {message})"
+                )
+                return None
+            result.pages.append(url)
+            cause = f"{exc_type}: {message}" if exc_type else "see the log"
+            result.append(f"{url}: answers {status} ({cause}){where}")
+            return []
+        result.pages.append(url)
+        if status >= 400:
+            if linked_from is not None:
+                result.append(f"{url}: answers {status}{where}")
+            return []
+        if 300 <= status < 400:
+            target = _app_url(location)
+            return [target] if target else []
+        if html is None:
+            return []  # JSON, a file, a stream: not a page
         page = _parse(html)
         result += _duplicate_ids(url, page)
         for check in self.checks:
@@ -252,8 +265,9 @@ async def check_pages(
     - `routes`: also check each GET route without a path parameter
       (default `True`).
     - `skip_errors`: exception classes of a service the test does not run,
-      for example `(httpx.ConnectError,)`. A page that answers 5xx because
-      of one is skipped, not failed. The default `()` fails on every 5xx.
+      for example `(stario.http.client.ConnectError,)`. A page that answers
+      5xx because of one is skipped, not failed. The default `()` fails on
+      every 5xx.
     - `checks`: more checks to run on each HTML page. Each is an async
       function `check(client, url, page) -> list[str]`; `page` is an
       `HtmlPage`.
@@ -263,22 +277,28 @@ async def check_pages(
     Raises `unittest.SkipTest` when the first start page needs a service
     in `skip_errors`.
     """
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError("check_pages(limit=) must be an integer at least 1")
     if limit < 1:
         raise ValueError("check_pages(limit=) must be at least 1")
     checker = _Checker(client, skip_errors, checks, timeout)
-    queue: list[tuple[str, str | None]] = [(url, "") for url in start or ("/",)]
+    queue: deque[tuple[str, str | None]] = deque((url, "") for url in start or ("/",))
     # Routes come after the pages that links reach, so a route that a page
     # links to is checked as a link: its 4xx is a broken link.
-    tail = [(url, None) for url in _route_urls(client)] if routes else []
+    tail = deque((url, None) for url in _route_urls(client)) if routes else deque()
     seen: set[str] = set()
     while queue or tail:
         if not queue:
-            queue.append(tail.pop(0))
-        url, linked_from = queue.pop(0)
+            queue.append(tail.popleft())
+        url, linked_from = queue.popleft()
         if url in seen:
             continue
         if len(seen) == limit:
-            left = {u for u, _ in queue + tail if u not in seen} | {url}
+            left = (
+                {u for u, _ in queue if u not in seen}
+                | {u for u, _ in tail if u not in seen}
+                | {url}
+            )
             checker.result.append(
                 f"checked {limit} URLs and stopped; {len(left)} more are not "
                 f"checked, such as {min(left)}. Pass limit= to check them all."
@@ -287,9 +307,12 @@ async def check_pages(
         seen.add(url)
         found = await checker.check(url, linked_from)
         if found is None and not seen - {url}:
+            import unittest
+
             first = checker.result.skipped[-1]
             raise unittest.SkipTest(first)
-        queue += [(u, url) for u in found or ()]
+        if found:
+            queue.extend((u, url) for u in found)
     return checker.result
 
 

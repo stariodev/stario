@@ -6,7 +6,7 @@ import logging
 import pytest
 
 from stario import App, Route
-from stario.exceptions import RedirectException, RequestBodyError, StarioError
+from stario.exceptions import RequestBodyError, StarioError
 from stario.http.context import Context
 from stario.http.middleware import catch_errors, same_origin, security_headers
 from stario.http.writer import Writer
@@ -26,7 +26,7 @@ class TestCatchErrors:
             raise AppError("nope")
 
         def setup(app) -> None:
-            app.use("/", catch_errors(AppError, respond=respond))
+            app.use(catch_errors(AppError, respond=respond))
             app.add(Route("GET /x"), handler)
 
         _context, writer = run_with_app(setup, "/x")
@@ -48,7 +48,7 @@ class TestCatchErrors:
 
         async def run() -> None:
             app = App()
-            app.use("/", catch_errors(AppError, respond=respond))
+            app.use(catch_errors(AppError, respond=respond))
             app.add(Route("GET /x"), handler)
             async with TestClient(app) as client:
                 response = await client.get("/x")
@@ -66,7 +66,7 @@ class TestCatchErrors:
 
 
 class TestFrameworkExceptions:
-    """The protocol answers RedirectException/RequestBodyError itself."""
+    """The protocol answers RequestBodyError itself."""
 
     def test_request_body_error_maps_to_its_status(self):
         async def handler(_c: Context, _w: Writer) -> None:
@@ -85,44 +85,6 @@ class TestFrameworkExceptions:
 
         asyncio.run(run())
 
-    def test_redirect_exception_maps_to_its_location(self):
-        async def handler(_c: Context, _w: Writer) -> None:
-            raise RedirectException(301, "/new")
-
-        async def run() -> None:
-            app = App()
-            app.add(Route("GET /old"), handler)
-            async with TestClient(app) as client:
-                response = await client.get("/old", follow_redirects=False)
-            assert response.status_code == 301
-            assert response.headers.get("location") == "/new"
-            span = client.tracer.get_span(response.span_id)
-            assert span is not None
-            assert span.ok is True
-
-        asyncio.run(run())
-
-    def test_redirect_exception_after_response_started_keeps_it(self, caplog):
-        async def handler(_c: Context, w: Writer) -> None:
-            w.text("kept")
-            raise RedirectException(301, "/new")
-
-        async def run() -> None:
-            app = App()
-            app.add(Route("GET /old"), handler)
-            async with TestClient(app) as client:
-                response = await client.get("/old", follow_redirects=False)
-            assert response.status_code == 200
-            assert response.text == "kept"
-            span = client.tracer.get_span(response.span_id)
-            assert span is not None
-            assert span.error
-
-        with caplog.at_level(logging.ERROR, logger="stario.http"):
-            asyncio.run(run())
-
-        assert "Handler failed" not in caplog.text
-
 
 class TestSameOrigin:
     """`same_origin` blocks cross-origin state-changing requests (403)."""
@@ -133,7 +95,7 @@ class TestSameOrigin:
         async def handler(_c: Context, w: Writer) -> None:
             w.text("ok")
 
-        app.use("/", same_origin(**kwargs))
+        app.use(same_origin(**kwargs))
         app.add(Route("POST /x"), handler)
         app.add(Route("GET /x"), handler)
         return app
@@ -240,7 +202,7 @@ class TestSameOrigin:
         async def handler(_c: Context, w: Writer) -> None:
             w.text("ok")
 
-        app.use("/", same_origin(exempt=["/hooks/"]))
+        app.use(same_origin(exempt=["/hooks/"]))
         app.add(Route(f"POST {path}"), handler)
         async with TestClient(app) as client:
             response = await client.post(path, headers={"sec-fetch-site": "cross-site"})
@@ -255,7 +217,7 @@ class TestSameOrigin:
         async def handler(_c: Context, w: Writer) -> None:
             w.text("ok")
 
-        app.use("/", same_origin(exempt=["/hooks"]))
+        app.use(same_origin(exempt=["/hooks"]))
         app.add(Route("POST /{page}"), handler)
         async with TestClient(app) as client:
             response = await client.post(path, headers={"sec-fetch-site": "cross-site"})
@@ -273,7 +235,7 @@ class TestSecurityHeaders:
         async def handler(_c: Context, w: Writer) -> None:
             w.text("ok")
 
-        app.use("/", security_headers(**kwargs))
+        app.use(security_headers(**kwargs))
         app.add(Route("GET /x"), handler)
         return app
 
@@ -314,7 +276,7 @@ class TestSecurityHeaders:
             w.headers.set("x-frame-options", "SAMEORIGIN")
             w.text("ok")
 
-        app.use("/", security_headers(frame="DENY"))
+        app.use(security_headers(frame="DENY"))
         app.add(Route("GET /x"), handler)
         async with TestClient(app) as client:
             response = await client.get("/x")

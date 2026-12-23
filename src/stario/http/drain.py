@@ -23,14 +23,21 @@ def task_name(task: asyncio.Task[Any]) -> str:
     return getattr(task.get_coro(), "__qualname__", name)
 
 
-async def cancel_pending(tasks: Iterable[asyncio.Task[Any]]) -> list[str]:
-    """Cancel every unfinished task, wait for each to settle, return their names."""
+async def cancel_pending(
+    tasks: Iterable[asyncio.Task[Any]],
+    *,
+    timeout: float | None = 5.0,
+) -> list[str]:
+    """Cancel every unfinished task, wait up to `timeout` for them to settle, return their names."""
     pending = [task for task in tasks if not task.done()]
     names = [task_name(task) for task in pending]
     for task in pending:
         task.cancel()
     if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
+        done, _ = await asyncio.wait(pending, timeout=timeout)
+        for task in done:
+            if not task.cancelled():
+                task.exception()
     return names
 
 

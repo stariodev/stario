@@ -217,11 +217,15 @@ async def test_plain_requests_never_take_the_retained_copy_path() -> None:
     """Recycle must see no outside reference unless user code kept one."""
     app = App()
 
+    from stario import StateKey
+
+    key_x: StateKey[int] = StateKey("x")
+
     async def sync(c, w) -> None:
         c.req.headers.get("host")
         c.req.query.get("q")
         c.req.cookies.get("a")
-        c.state["x"] = 1
+        c.set(key_x, 1)
         w.text("sync")
 
     async def suspended(c, w) -> None:
@@ -304,11 +308,15 @@ async def test_handle_is_per_request_but_exchange_is_reused() -> None:
     handles = []
     exchange_ids = []
 
+    from stario import StateKey
+
+    key_n: StateKey[int] = StateKey("n")
+
     async def endpoint(c, w) -> None:
         assert c is w
         handles.append(c)
         exchange_ids.append(c._exchange_id)
-        c.state["n"] = len(handles)
+        c.set(key_n, len(handles))
         w.text("ok")
 
     app.add(Route("GET /"), endpoint)
@@ -321,8 +329,8 @@ async def test_handle_is_per_request_but_exchange_is_reused() -> None:
 
     assert handles[0] is not handles[1]
     assert exchange_ids[0] == exchange_ids[1]
-    assert handles[0].state == {"n": 1}
-    assert handles[1].state == {"n": 2}
+    assert handles[0].get(key_n) == 1
+    assert handles[1].get(key_n) == 2
 
 
 @pytest.mark.asyncio

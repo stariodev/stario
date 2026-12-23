@@ -10,10 +10,8 @@ from stario.markup import (
     Comment,
     SafeString,
     Tag,
-    aria,
     baked,
     classes,
-    data,
     render,
     styles,
 )
@@ -489,7 +487,7 @@ class TestAttributeTypes:
             render(h.Div(styles({"@media": "screen"})))
 
     def test_data_helper(self):
-        attrs = data({"user-id": "123", "role": "admin"})
+        attrs = prefixed("data", {"user-id": "123", "role": "admin"})
         assert type(attrs) is Attrs
         result = render(h.Div(attrs))
         assert 'data-user-id="123"' in result
@@ -497,15 +495,13 @@ class TestAttributeTypes:
 
     def test_data_helper_key_is_validated(self):
         with pytest.raises(StarioError, match="Invalid attribute name"):
-            render(h.Div(data({"bad key=1": "x"})))
-
-    def test_aria_helper(self):
-        attrs = aria({"label": "Close"})
-        assert type(attrs) is Attrs
-        result = render(h.Button(attrs, "×"))
-        assert 'aria-label="Close"' in result
+            render(h.Div(prefixed("data", {"bad key=1": "x"})))
 
     def test_prefixed_helper(self):
+        attrs = prefixed("aria", {"label": "Close"})
+        assert type(attrs) is Attrs
+        assert 'aria-label="Close"' in render(h.Button(attrs, "×"))
+
         attrs = prefixed("aria", {"expanded": True, "hidden": False})
         result = render(h.Div(attrs))
         # One rule for every attribute: True is present, False is absent.
@@ -906,7 +902,7 @@ class TestBakedAttributeSlots:
 
     def test_slot_inside_data_helper_rejected(self):
         def bad(user_id):
-            return h.Div(data({"id": user_id}))
+            return h.Div(prefixed("data", {"id": user_id}))
 
         with pytest.raises(StarioError, match="not supported inside data"):
             baked(bad)

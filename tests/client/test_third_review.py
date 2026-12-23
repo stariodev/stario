@@ -306,46 +306,29 @@ def _echo_app() -> App:
     return app
 
 
-async def test_testclient_drops_a_content_length_and_warns_at_the_test() -> None:
-    """5.9 overwrote it with the body's length; 5.10.0 raised ValueError."""
+async def test_testclient_refuses_framing_headers_in_6_0() -> None:
     async with TestClient(_echo_app()) as client:
-        with pytest.warns(DeprecationWarning, match="'content-length'") as caught:
-            r = await client.post(
+        with pytest.raises(ValueError, match="content-length"):
+            await client.post(
                 "/echo", headers={"Content-Length": "999"}, content=b"hello"
             )
-        assert (r.status_code, r.text) == (200, "5|hello")
-        assert caught[0].filename == __file__
-        with pytest.warns(DeprecationWarning, match="'content-length'") as caught:
+        with pytest.raises(ValueError, match="content-length"):
             async with client.stream(
                 "POST", "/stream", headers={"content-length": "1"}, content=b"abc"
-            ) as streamed:
-                assert await streamed.body() == b"3"
-        assert caught[0].filename == __file__
-
-
-async def test_testclient_sends_a_transfer_encoding_and_the_app_answers_400() -> None:
-    """5.9 sent it next to its own content-length; the app answered 400."""
-    async with TestClient(_echo_app()) as client:
-        with pytest.warns(DeprecationWarning, match="'transfer-encoding'") as caught:
-            r = await client.post(
+            ):
+                pass
+        with pytest.raises(ValueError, match="transfer-encoding"):
+            await client.post(
                 "/echo",
                 headers={"transfer-encoding": "chunked"},
                 content=b"5\r\nhello\r\n0\r\n\r\n",
             )
-        assert r.status_code == 400
-        assert caught[0].filename == __file__
-        assert (
-            client.exchanges[-1].request.headers.get("transfer-encoding") == "chunked"
-        )
 
 
-async def test_testclient_over_http2_drops_content_length_and_refuses_framing() -> None:
+async def test_testclient_over_http2_refuses_framing_in_6_0() -> None:
     async with TestClient(_echo_app(), http2=True) as client:
-        with pytest.warns(DeprecationWarning, match="'content-length'"):
-            r = await client.post(
-                "/echo", headers={"content-length": "9"}, content=b"hi"
-            )
-        assert r.text == "2|hi"
+        with pytest.raises(ValueError, match="content-length"):
+            await client.post("/echo", headers={"content-length": "9"}, content=b"hi")
         with pytest.raises(ValueError, match="transfer-encoding"):
             await client.post(
                 "/echo", headers={"transfer-encoding": "chunked"}, content=b"hi"
@@ -383,8 +366,8 @@ def _slow_cleanup_app(log: list[str]) -> App:
     return app
 
 
-async def test_leaving_a_testclient_stream_waits_for_the_handler_as_59_did() -> None:
-    """5.10.0 cancelled the handler 5 s after the block; 5.9 waited until the deadline."""
+async def test_leaving_a_testclient_stream_uses_default_close_grace() -> None:
+    """TestClient uses the same close grace as AppTransport."""
     log: list[str] = []
     loop = asyncio.get_running_loop()
     async with TestClient(_slow_cleanup_app(log)) as client:
@@ -392,8 +375,8 @@ async def test_leaving_a_testclient_stream_waits_for_the_handler_as_59_did() -> 
         async with client.stream("GET", "/s") as response:
             async for _ in response.iter_bytes():
                 break
-        assert log == ["cleanup done"]
-        assert 7 - TIMER_SLACK <= loop.time() - started < 8
+        assert log == ["cancelled"]
+        assert 5 - TIMER_SLACK <= loop.time() - started < 6
 
 
 async def test_leaving_a_testclient_stream_cancels_the_handler_at_the_deadline() -> (

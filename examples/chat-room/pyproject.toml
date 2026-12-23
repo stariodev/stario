@@ -2,9 +2,9 @@
 name = "chat-room"
 version = "0.0.0"
 description = "Stario multi-room chat — larger-app example (app.main:bootstrap)"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
-    "stario>=5,<6",
+    "stario>=5.11.3,<7",
 ]
 
 [tool.uv.sources]

@@ -136,4 +136,70 @@ int stario_zstd_decoder_push_bounded(
 int stario_zstd_decoder_finished(const StarioZstdDecoder* decoder);
 void stario_zstd_decoder_free(StarioZstdDecoder* decoder);
 
+#define STARIO_CODECS_CAPSULE_NAME "stario_cython.codecs._C_API"
+
+typedef struct StarioCodecsAPI {
+    size_t struct_size;
+    StarioBrotli* (*brotli_acquire)(int level, int window_log, int lgblock);
+    int (*brotli_block_borrowed)(
+        StarioBrotli* brotli,
+        const unsigned char* in,
+        size_t in_len,
+        const unsigned char** out,
+        size_t* out_len
+    );
+    int (*brotli_finish_borrowed)(
+        StarioBrotli* brotli,
+        const unsigned char* in,
+        size_t in_len,
+        const unsigned char** out,
+        size_t* out_len
+    );
+    void (*brotli_release)(StarioBrotli* brotli);
+    int (*brotli_compress_borrowed)(
+        int level,
+        int window_log,
+        const unsigned char* in,
+        size_t in_len,
+        const unsigned char** out,
+        size_t* out_len
+    );
+    StarioGzip* (*gzip_acquire)(int level, int window_bits, int mem_level);
+    int (*gzip_block_borrowed)(
+        StarioGzip* gzip,
+        const unsigned char* in,
+        size_t in_len,
+        const unsigned char** out,
+        size_t* out_len
+    );
+    int (*gzip_finish_borrowed)(
+        StarioGzip* gzip,
+        const unsigned char* in,
+        size_t in_len,
+        const unsigned char** out,
+        size_t* out_len
+    );
+    void (*gzip_release)(StarioGzip* gzip);
+    StarioZstd* (*zstd_acquire)(
+        int level, int window_log, int hash_log, int chain_log
+    );
+    int (*zstd_block_borrowed)(
+        StarioZstd* zstd,
+        const unsigned char* in,
+        size_t in_len,
+        const unsigned char** out,
+        size_t* out_len
+    );
+    int (*zstd_finish_borrowed)(
+        StarioZstd* zstd,
+        const unsigned char* in,
+        size_t in_len,
+        const unsigned char** out,
+        size_t* out_len
+    );
+    void (*zstd_release)(StarioZstd* zstd);
+} StarioCodecsAPI;
+
+const StarioCodecsAPI* stario_codecs_api(void);
+
 #endif

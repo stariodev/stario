@@ -241,26 +241,29 @@ class TestClientBasics:
             with pytest.raises(RuntimeError, match="Too many redirects"):
                 await client.get("/loop")
 
-    @pytest.mark.parametrize(
-        ("client_timeout", "request_timeout"),
-        [
-            (0.01, None),
-            (None, 0.01),
-        ],
-    )
-    async def test_request_timeout_default_applies(
-        self, client_timeout, request_timeout
-    ):
+    async def test_request_timeout_default_applies(self):
         app = App()
 
         async def slow(c, w):
             await asyncio.sleep(10)
             w.text("late")
 
+        async def quick_delay(c, w):
+            await asyncio.sleep(0.03)
+            w.text("ok")
+
         app.add(Route("GET /slow"), slow)
-        async with TestClient(app, request_timeout=client_timeout) as client:
+        app.add(Route("GET /quick"), quick_delay)
+        async with TestClient(app, request_timeout=0.01) as client:
+            # Default request_timeout applies when timeout is omitted.
             with pytest.raises(TimeoutError):
-                await client.get("/slow", timeout=request_timeout)
+                await client.get("/slow")
+            # Explicit timeout=None disables the timeout (matching Client).
+            resp = await client.get("/quick", timeout=None)
+            assert resp.text == "ok"
+        async with TestClient(app, request_timeout=None) as client:
+            with pytest.raises(TimeoutError):
+                await client.get("/slow", timeout=0.01)
 
     async def test_response_raise_for_status(self):
         async with TestClient(_make_app()) as client:

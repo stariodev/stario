@@ -198,7 +198,7 @@ async def test_routes_freeze_after_startup() -> None:
 
         for register in (
             lambda: app.add(Route("GET", "/late"), late),
-            lambda: app.use("/api", lambda h: h),
+            lambda: app.use(lambda h: h),
             lambda: app.not_found("/api", late),
             lambda: app.method_not_allowed("/api", lambda a: late),
         ):

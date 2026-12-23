@@ -8,11 +8,10 @@ from typing import Any, cast
 import pytest
 
 from stario.exceptions import StarioError
-from stario.http.config import server_config_from_env
+from stario.http.config import ServerConfig
 from stario.telemetry import tracer_from_env
 from stario.telemetry.json import JsonTracer
 from stario.telemetry.noop import NoOpTracer
-from stario.telemetry.sqlite import SqliteTracer
 from stario.telemetry.tty import TTYTracer
 
 
@@ -26,7 +25,7 @@ def test_server_config_from_env_reads_overrides(monkeypatch) -> None:
     monkeypatch.setenv("STARIO_REUSE_ADDR", "0")
     monkeypatch.setenv("STARIO_THREADS", "4")
 
-    config = server_config_from_env()
+    config = ServerConfig.from_env()
     assert config.host == "0.0.0.0"
     assert config.port == 9000
     assert config.unix_socket == "/tmp/stario.sock"
@@ -45,7 +44,7 @@ def test_server_config_from_env_reads_overrides(monkeypatch) -> None:
         (
             "STARIO_REQUESTS_HEADER_TIMEOUT",
             "0",
-            "header_timeout must be greater than 0",
+            "header_timeout must be a finite number greater than 0",
         ),
         ("STARIO_REUSE_ADDR", "maybe", "STARIO_REUSE_ADDR"),
     ],
@@ -53,7 +52,7 @@ def test_server_config_from_env_reads_overrides(monkeypatch) -> None:
 def test_invalid_server_env_raises(monkeypatch, env_name, value, fragment) -> None:
     monkeypatch.setenv(env_name, value)
     with pytest.raises(StarioError, match=fragment):
-        server_config_from_env()
+        ServerConfig.from_env()
 
 
 def test_tracer_from_env_defaults_to_auto_tty_or_json(monkeypatch) -> None:
@@ -123,32 +122,9 @@ def test_tracer_from_env_json_defaults_to_stdout(monkeypatch) -> None:
     assert tracer._path is None
 
 
-def test_tracer_from_env_sqlite_is_deprecated(monkeypatch, capsys, tmp_path) -> None:
+def test_tracer_from_env_sqlite_was_removed(monkeypatch) -> None:
     monkeypatch.setenv("STARIO_TRACER", "sqlite")
-    monkeypatch.setenv("STARIO_TRACERS_SQLITE", str(tmp_path / "traces.sqlite3"))
-
-    tracer = tracer_from_env()
-
-    assert isinstance(tracer, SqliteTracer)
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == (
-        "[stario] STARIO_TRACER=sqlite is deprecated: set STARIO_TRACER=json "
-        "and STARIO_TRACERS_JSON=<path>. Removed in 6.0.\n"
-    )
-
-
-def test_tracer_from_env_invalid_sqlite_env_raises(monkeypatch) -> None:
-    monkeypatch.setenv("STARIO_TRACER", "sqlite")
-    monkeypatch.setenv("STARIO_TRACERS_SQLITE_FLUSH_INTERVAL", "not-a-number")
-    with pytest.raises(StarioError, match="STARIO_TRACERS_SQLITE_FLUSH_INTERVAL"):
-        tracer_from_env()
-
-
-def test_stario_traces_sqlite_empty_env_raises(monkeypatch) -> None:
-    monkeypatch.setenv("STARIO_TRACER", "sqlite")
-    monkeypatch.setenv("STARIO_TRACERS_SQLITE", "   ")
-    with pytest.raises(StarioError, match="must not be empty"):
+    with pytest.raises(StarioError, match="sqlite"):
         tracer_from_env()
 
 

@@ -75,7 +75,8 @@ async def test_a_stream_is_decoded_as_it_arrives() -> None:
         TestClient(app, compression=CompressionConfig(min_size=1)) as client,
         client.stream("GET", "/", headers={"accept-encoding": "br"}) as response,
     ):
-        assert response.headers.get("content-encoding") == "br"
+        assert response.decoded_from == "br"
+        assert response.headers.get("content-encoding") is None
         assert b"".join([p async for p in response.iter_bytes()]) == b"z" * 5000
 
 

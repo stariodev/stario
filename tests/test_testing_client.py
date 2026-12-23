@@ -71,9 +71,10 @@ async def test_compression_is_real_and_decoded_for_buffered_calls() -> None:
     async with TestClient(app, compression=CompressionConfig(min_size=1)) as client:
         plain = await client.get("/")
         zipped = await client.get("/", headers={"accept-encoding": "gzip"})
-    assert plain.headers.get("content-encoding") is None
+    assert plain.decoded_from is None
     assert plain.text == body
-    assert zipped.headers.get("content-encoding") == "gzip"
+    assert zipped.decoded_from == "gzip"
+    assert zipped.headers.get("content-encoding") is None
     assert zipped.text == body  # decoded for you
     assert "accept-encoding" in (zipped.headers.get("vary") or "").lower()
 
@@ -261,29 +262,6 @@ async def test_buffered_call_returns_after_the_handler_finished() -> None:
     assert order == ["after respond", "background"]
 
 
-def test_response_reader_frames_chunked_and_length_bodies() -> None:
-    # stario.testing.wire is deprecated (removed in 6.0); it still works.
-    with pytest.deprecated_call():
-        from stario.testing.wire import ResponseReader
-
-    chunked = ResponseReader(head_request=False)
-    chunked.feed(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n")
-    chunked.feed(b"2\r\nde\r\n0\r\n\r\n")
-    assert chunked.status_code == 200
-    assert chunked.done
-    assert b"".join(chunked._chunks) == b"abcde"
-
-    sized = ResponseReader(head_request=False)
-    sized.feed(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab")
-    assert not sized.done
-    sized.feed(b"cd")
-    assert sized.done
-
-    head = ResponseReader(head_request=True)
-    head.feed(b"HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n")
-    assert head.done
-
-
 async def test_body_limit_is_a_default_each_read_can_raise() -> None:
     """`RequestPolicy.max_body_bytes` is the default; `max_size` overrides it."""
 
@@ -412,7 +390,7 @@ async def test_head_runs_the_get_route_middleware() -> None:
         w.text("page")
 
     app = App()
-    app.use("/admin", track)
+    app.use(track)
     app.add(Route("GET /admin/page"), page)
     async with TestClient(app) as client:
         head = await client.head("/admin/page")

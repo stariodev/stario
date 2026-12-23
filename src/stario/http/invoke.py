@@ -1,6 +1,6 @@
 """Handler-task finish: record failures on the span, send 500, close the span.
 
-The framework's own exceptions (`RedirectException`, `RequestBodyError`) map to
+The framework's own exception (`RequestBodyError`) maps to
 HTTP when nothing was sent; everything else is recorded and becomes a 500.
 A write-then-raise keeps the bytes already on the wire. Cancellation still aborts.
 A handler that returns with no bytes is a span error while the client is still
@@ -22,19 +22,32 @@ from typing import Any
 
 from stario.exceptions import (
     ClientDisconnected,
-    RedirectException,
     RequestBodyError,
     StarioError,
 )
 from stario.http.context import Context
 from stario.http.writer import Writer
 from stario.telemetry.core import Span
-from stario.telemetry.spans import NoOpSpan
+from stario.telemetry.noop import NoOpSpan
 
 _log = logging.getLogger("stario.http")
 
 _INTERNAL_ERROR = b"Internal Server Error"
 _PLAIN = b"text/plain; charset=utf-8"
+_ERROR_ENTITY_HEADERS = (
+    "date",
+    "transfer-encoding",
+    "content-type",
+    "content-length",
+    "content-encoding",
+)
+
+
+def _clear_error_headers(w: Writer) -> None:
+    """Drop entity headers a handler staged before failing; respond() supplies its own."""
+    headers = w.headers
+    for name in _ERROR_ENTITY_HEADERS:
+        headers.remove(name)
 
 
 def _server_closed(w: Writer) -> bool:
@@ -63,23 +76,23 @@ def _finish_incomplete(w: Writer) -> None:
     if w.started:
         w.abort()
         return
-    w.headers.remove("transfer-encoding")
-    w.headers.set("connection", "close")
-    w.respond(_INTERNAL_ERROR, _PLAIN, 500)
+    try:
+        _clear_error_headers(w)
+        w.headers.set("connection", "close")
+        w.respond(_INTERNAL_ERROR, _PLAIN, 500)
+    except Exception:
+        w.abort()
 
 
 def _answer_framework_exception(w: Writer, exc: BaseException) -> BaseException | None:
     """Map Stario's own exceptions to a response.
 
     Returns ``None`` when answered, else the exception to log on the 500
-    path: ``exc`` itself, or the ``StarioError`` that answering raised (a
-    ``RedirectException`` with a bad location or status).
+    path: ``exc`` itself, or the ``StarioError`` that answering raised.
     """
     try:
-        if isinstance(exc, RedirectException):
-            w.redirect(exc.location, exc.status_code)
-            return None
         if isinstance(exc, RequestBodyError):
+            _clear_error_headers(w)
             if exc.status_code == 408:
                 # The upload stalled; the connection is not worth keeping
                 # (RFC 9110 15.5.9: a 408 carries the close option).
@@ -87,8 +100,6 @@ def _answer_framework_exception(w: Writer, exc: BaseException) -> BaseException 
             w.text(exc.detail, exc.status_code)
             return None
     except StarioError as error:
-        # Log the error that names the fix (a bad location), not the bare
-        # RedirectException that led to it.
         return error
     return exc
 
@@ -121,7 +132,19 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
     if not task.done():
         return
     span = c.span
-    record = type(span) is not NoOpSpan
+    record = span is not None and type(span) is not NoOpSpan
+
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is None and w.completed:
+            if record:
+                status = w.status_code
+                if status is not None:
+                    span.attr("response.status_code", status)
+                span.end()
+            return
+    else:
+        exc = None
 
     if task.cancelled():
         if not w.completed:
@@ -130,11 +153,18 @@ def on_handler_done(c: Context, w: Writer, task: asyncio.Task[Any]) -> None:
                 span.attr("request.client_left", True)
             w.abort()
     else:
-        exc = task.exception()
         if exc is None:
             if w.started and not w.completed:
                 # Streamed body, clean return: finish the frame the handler left open.
-                w.end()
+                try:
+                    w.end()
+                except Exception as end_exc:
+                    if record:
+                        span.fail(str(end_exc) or type(end_exc).__name__)
+                        span.exception(end_exc)
+                    else:
+                        _log.exception("Failed to finish streamed response")
+                    w.abort()
             elif not w.completed:
                 if _server_closed(w):
                     # The server closed the connection (bad framing, a limit)

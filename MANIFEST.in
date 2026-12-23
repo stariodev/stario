@@ -6,5 +6,6 @@ recursive-include scripts *.sh *.ps1 *.py
 # The training workload of a STARIO_PGO=1 build.
 include benchmarks/server/inproc.py benchmarks/server/inproc_paths.py
 include benchmarks/html/micro.py
+include benchmarks/client/inproc.py benchmarks/client/server_app.py benchmarks/client/bench.py
 global-exclude *.so *.py[cod]
 prune tests

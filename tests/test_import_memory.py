@@ -40,7 +40,7 @@ import sys
 import pytest
 
 MB = 1024 * 1024
-FREE_THREADED = not getattr(sys, "_is_gil_enabled", lambda: True)()
+FREE_THREADED = not sys._is_gil_enabled()
 
 _CHILD = r"""
 import gc, json, os, subprocess, sys
@@ -93,6 +93,7 @@ CLIENT = "from stario import Client, Transport"
 # The server's modules, none of which the client may load.
 SERVER_MODULES = (
     "importlib.metadata",
+    "stario._json_schema",
     "stario.cookies",
     "stario.datastar",
     "stario.filesystem",
@@ -107,6 +108,7 @@ SERVER_MODULES = (
     "stario.markup",
     "stario.telemetry",
     "stario_cython.markup",
+    "stario_cython.protocol",
 )
 CLIENT_MODULES = ("stario.http.client", "stario_cython.client")
 
@@ -229,7 +231,7 @@ NEVER = ("importlib.metadata", "sysconfig")
 def test_import_stario_loads_nothing_else() -> None:
     loaded = _modules_after("import stario")
     assert sorted(m for m in loaded if m.startswith("stario")) == ["stario"]
-    for module in ("asyncio", "pathlib", *NEVER):
+    for module in ("asyncio", "pathlib", "typing", *NEVER):
         assert module not in loaded, module
     rss, traced, _ = _measure("import stario", "import stario")
     # Before stage 5: 7.3 MB RSS over asyncio, any Stario import.
@@ -241,8 +243,8 @@ def test_a_server_does_not_load_the_client() -> None:
         SERVER.replace("asyncio.run", "import asyncio\nasyncio.run")
     )
     assert not [m for m in loaded if m.startswith(CLIENT_MODULES)]
-    # The server keeps `sysconfig` (its thread check reads the build flag).
     assert "importlib.metadata" not in loaded
+    assert "sysconfig" not in loaded
     rss, traced, new = _measure("server", SERVER)
     assert not [m for m in new if m.startswith(CLIENT_MODULES)], new
     # Before stage 5: 7.4 MB RSS and 5.7 MB traced (3.14t: 9.7 and 7.3).
@@ -252,7 +254,13 @@ def test_a_server_does_not_load_the_client() -> None:
 def test_the_client_does_not_load_the_server() -> None:
     loaded = _modules_after(CLIENT)
     assert not [m for m in loaded if m.startswith(SERVER_MODULES)]
-    for module in ("pathlib", "hashlib", *NEVER):
+    # Python 3.15's own stdlib imports pathlib when loading asyncio/ssl.
+    forbidden = (
+        ("hashlib", *NEVER)
+        if sys.version_info >= (3, 15)
+        else ("pathlib", "hashlib", *NEVER)
+    )
+    for module in forbidden:
         assert module not in loaded, module
     rss, traced, new = _measure("client", CLIENT)
     assert not [m for m in new if m.startswith(SERVER_MODULES)], new

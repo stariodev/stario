@@ -40,14 +40,14 @@ from stario.http.client._dial import H1_ONLY, PRIOR, Destination, dial
 from stario.http.client._errors import ClientError, ProtocolError
 from stario_cython.client import (
     FIRED_CONNECT,
+    FIRED_IDLE,
     FIRED_UNREAD,
     ClientProtocol,
     Deadline,
     H2Connection,
     H2Stream,
 )
-from stario_cython.exchange import freeze_code
-from stario_cython.protocol import Connections, loop_connections
+from stario_cython.exchange import Connections, freeze_code, loop_connections
 
 type Key = tuple[str, str, int]
 type Connection = ClientProtocol | H2Connection
@@ -98,7 +98,7 @@ def timeout_error(deadline: Deadline, *, ended: bool = False) -> TimeoutError:
         return TimeoutError(
             "No connection within connect_timeout (DNS, TCP and TLS together)."
         )
-    if deadline.fired == 2:  # FIRED_IDLE
+    if deadline.fired == FIRED_IDLE:
         return TimeoutError(
             f"No bytes moved for {deadline.idle}s (stall_timeout); the exchange was ended."
         )
@@ -212,8 +212,7 @@ class LoopState:
                 self.kinds[key] = fixed
             kind = self.kinds.get(key)
             if kind != "h1":
-                pending: asyncio.Future[None] | None = None
-                own = False  # `pending` is this request's own waiter
+                wait_settings = False
                 for conn in self.h2.get(key, ()):
                     if conn.can_take and (conn.settings_received or not conn.active):
                         return conn, conn.streams_opened > 0
@@ -225,18 +224,19 @@ class LoopState:
                     ):
                         conn.no_reuse()
                         raise _no_streams()
-                    if conn.usable and not conn.settings_received and pending is None:
+                    if conn.usable and not conn.settings_received:
                         # Until its first SETTINGS the server's stream limit is
                         # unknown: one stream goes at once, the rest wait for
                         # the real limit rather than open another connection.
-                        pending, own = self._key_waiter(key), True
-                if pending is None:
-                    pending = self.dialing.get(key)
+                        wait_settings = True
+                pending = (
+                    self._key_waiter(key) if wait_settings else self.dialing.get(key)
+                )
                 if pending is not None:
                     try:
                         await waiting(deadline, shield(pending), idle=False)
                     except BaseException:
-                        if own:
+                        if wait_settings:
                             self._waiter_left(key, pending)
                         raise
                     continue
@@ -265,15 +265,17 @@ class LoopState:
                     if dialed is not None:
                         if self.dialing.get(key) is dialed:
                             del self.dialing[key]
-                        dialed.set_result(None)
+                        if not dialed.done():
+                            dialed.set_result(None)
                 if isinstance(conn, H2Connection):
+                    if conn.closed:
+                        raise _lost_at_once(conn)
                     self.kinds[key] = "h2"
                     if conn.can_take:
                         return conn, False
-                    if conn.closed:
-                        raise _lost_at_once(conn)
                     continue  # the server's first SETTINGS allow no stream yet
-                self.kinds[key] = "h1"
+                if not conn.closed:
+                    self.kinds[key] = "h1"
                 return conn, False
             await self._wait_for_slot(key, deadline)
 
@@ -307,6 +309,12 @@ class LoopState:
             )
         finally:
             deadline.connect_at = 0.0
+        if self.closed:
+            if isinstance(conn, H2Connection):
+                conn.abort()
+            else:
+                conn.close()
+            raise ClientError("Transport is closed")
         conn.pool_key = key
         self.connections.watch(conn, loop)
         self.live.add(conn)
@@ -317,16 +325,12 @@ class LoopState:
             if conn.closed:
                 conn.on_lost = None
                 self._lost_h2(conn)
-            elif self.closed:
-                conn.abort()
             return conn
         conn.idle_close_after = self.idle_connection_timeout or 0.0
         conn.on_lost = self._lost
         if conn.closed:  # lost between the handshake and here
             conn.on_lost = None
             self._lost(conn)
-        elif self.closed:
-            conn.close()
         return conn
 
     async def _wait_for_slot(self, key: Key, deadline: Deadline) -> None:
@@ -389,17 +393,18 @@ class LoopState:
             protocol.close()
             return
         protocol.deadline = None
-        stack = self.idle.setdefault(key, [])
+        stack = self.idle.get(key)
         if (
             self.idle_limit is not None
-            and len(stack) >= self.idle_limit
+            and (len(stack) if stack is not None else 0) >= self.idle_limit
             and not self.waiters.get(key)  # a waiting request takes it at once
         ):
             # Over max_idle_connections_per_host: this one is not kept.
-            if not stack:
-                del self.idle[key]
             protocol.close()
             return
+        if stack is None:
+            stack = []
+            self.idle[key] = stack
         protocol.pooled = True
         stack.append(protocol)
         self._wake_one(key)
@@ -462,6 +467,8 @@ class LoopState:
         self.idle.clear()
         self.h2.clear()
         self.open.clear()
+        self.destinations.clear()
+        self.kinds.clear()
         for future in self.dialing.values():
             if not future.done() and loop_alive:
                 future.set_result(None)

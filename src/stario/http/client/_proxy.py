@@ -19,12 +19,15 @@ go to the proxy only, as `Proxy-Authorization`.
 from __future__ import annotations
 
 import base64
-import ipaddress
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 from urllib.parse import quote, unquote, urlsplit
 
-type _Network = ipaddress.IPv4Network | ipaddress.IPv6Network
-type _Address = ipaddress.IPv4Address | ipaddress.IPv6Address
+if TYPE_CHECKING:
+    import ipaddress
+
+    type _Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+    type _Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
 class Proxy:
@@ -65,9 +68,15 @@ class Proxy:
                 "and no TLS to the proxy."
             )
         try:
-            port = parts.port or 80
+            port = parts.port
         except ValueError:
             raise ValueError(f"The proxy {shown!r} has an invalid port.") from None
+        if port == 0:
+            raise ValueError(
+                f"The proxy {shown!r} names port 0; no proxy listens there."
+            )
+        if port is None:
+            port = 80
         if not parts.hostname:
             raise ValueError(f"The proxy {shown!r} has no host.")
         self.host = parts.hostname
@@ -130,6 +139,8 @@ class _Bypass:
             if entry == "*":
                 self.all = True
                 continue
+            import ipaddress
+
             try:
                 self.networks.append((ipaddress.ip_network(entry, strict=False), 0))
                 continue
@@ -180,6 +191,8 @@ def _split_port(entry: str) -> tuple[str, int]:
 
 
 def _address(host: str) -> _Address | None:
+    import ipaddress
+
     try:
         return ipaddress.ip_address(host.strip("[]"))
     except ValueError:

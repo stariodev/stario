@@ -100,6 +100,7 @@ cdef object _pack(object handler, object route, object match):
 cdef CNode _compile_node(object node):
     cdef CNode out = CNode.__new__(CNode)
     cdef CEdge edge
+    cdef EdgeIndex* idx = NULL
     cdef list edges = []
     cdef object key
     cdef object child
@@ -121,15 +122,13 @@ cdef CNode _compile_node(object node):
     out.one_method = None
     out.one_hit = None
     out.one_edge = None
+    out.edge_index = NULL
     out.nf_hit = None
     out.mna_hit = None
     out.method_set = None
     out.not_found = node.not_found_handler
     out.not_found_custom = node.not_found_custom
     out.method_na = node.method_not_allowed_handler
-    for i in range(256):
-        out.edge_start[i] = -1
-        out.edge_count[i] = 0
     for key, child in node.exact.items():
         edge = CEdge.__new__(CEdge)
         key_b = key.encode("utf-8") if not isinstance(key, bytes) else key
@@ -146,27 +145,34 @@ cdef CNode _compile_node(object node):
     out.n_edges = <Py_ssize_t>len(edges)
     if out.n_edges == 1:
         out.one_edge = <CEdge>edges[0]
-
-    # Sorted edges indexed by first byte: edge_start/count give a run to scan.
-    last_first = -1
-    run_start = 0
-    for i in range(out.n_edges):
-        edge = <CEdge>edges[i]
-        if edge.key_n == 0:
-            first = 0
-        else:
-            first = <int><unsigned char>edge.key_p[0]
-        if last_first < 0:
-            last_first = first
-            run_start = <int>i
-            out.edge_start[first] = <int>i
-        elif first != last_first:
-            out.edge_count[last_first] = <int>i - run_start
-            last_first = first
-            run_start = <int>i
-            out.edge_start[first] = <int>i
-    if last_first >= 0:
-        out.edge_count[last_first] = <int>out.n_edges - run_start
+    elif out.n_edges > 4:
+        idx = <EdgeIndex*>malloc(sizeof(EdgeIndex))
+        if idx == NULL:
+            raise MemoryError()
+        for i in range(256):
+            idx.start[i] = -1
+            idx.count[i] = 0
+        # Sorted edges indexed by first byte: start/count give a run to scan.
+        last_first = -1
+        run_start = 0
+        for i in range(out.n_edges):
+            edge = <CEdge>edges[i]
+            if edge.key_n == 0:
+                first = 0
+            else:
+                first = <int><unsigned char>edge.key_p[0]
+            if last_first < 0:
+                last_first = first
+                run_start = <int>i
+                idx.start[first] = <int>i
+            elif first != last_first:
+                idx.count[last_first] = <int>i - run_start
+                last_first = first
+                run_start = <int>i
+                idx.start[first] = <int>i
+        if last_first >= 0:
+            idx.count[last_first] = <int>out.n_edges - run_start
+        out.edge_index = idx
 
     if node.wildcard is not None:
         out.wildcard_name = node.wildcard_name
@@ -187,12 +193,9 @@ cdef CNode _compile_node(object node):
             match = _ROUTER_MATCH_CLS(endpoint.route.pattern)
             hit = _pack(endpoint.handler, endpoint.route, match)
             out.endpoints[method] = hit
-            if out.one_method is None:
+            if len(endpoints) == 1:
                 out.one_method = method
                 out.one_hit = hit
-            else:
-                out.one_method = None
-                out.one_hit = None
         out.method_set = frozenset(endpoints)
         out.mna_hit = _pack(
             (out.method_na or _ROUTER_DEFAULT_MNA)(out.method_set),
@@ -211,27 +214,38 @@ cdef inline CNode _match_edge(CEdge edge, const char* seg, Py_ssize_t seglen):
 
 
 cdef CNode _match_exact(CNode node, const char* seg, Py_ssize_t seglen):
+    cdef PyObject* raw_edge
     cdef CEdge edge
+    cdef EdgeIndex* idx = node.edge_index
+    cdef Py_ssize_t n_edges = node.n_edges
     cdef int first
     cdef int start
     cdef int count
     cdef int j
-    cdef CNode child
-    if node.n_edges == 1:
+    if n_edges == 0:
+        return None
+    if n_edges == 1:
         return _match_edge(node.one_edge, seg, seglen)
+    if idx == NULL:
+        for j in range(<int>n_edges):
+            raw_edge = PyList_GET_ITEM(node.edges, j)
+            edge = <CEdge>raw_edge
+            if edge.key_n == seglen and (seglen == 0 or memcmp(edge.key_p, seg, <size_t>seglen) == 0):
+                return edge.child
+        return None
     if seglen == 0:
         first = 0
     else:
         first = <int><unsigned char>seg[0]
-    start = node.edge_start[first]
+    start = idx.start[first]
     if start < 0:
         return None
-    count = node.edge_count[first]
+    count = idx.count[first]
     for j in range(count):
-        edge = <CEdge>node.edges[start + j]
-        child = _match_edge(edge, seg, seglen)
-        if child is not None:
-            return child
+        raw_edge = PyList_GET_ITEM(node.edges, start + j)
+        edge = <CEdge>raw_edge
+        if edge.key_n == seglen and (seglen == 0 or memcmp(edge.key_p, seg, <size_t>seglen) == 0):
+            return edge.child
     return None
 
 
@@ -285,7 +299,7 @@ cdef inline object _finish(
 ):
     cdef object endpoints
     cdef object hit = None
-    cdef object packed
+    cdef tuple packed
     cdef object factory
     cdef PyObject* found
     endpoints = node.endpoints
@@ -548,7 +562,13 @@ cdef class CEdge:
 
 @cython.final
 cdef class CNode:
-    pass
+    def __cinit__(self):
+        self.edge_index = NULL
+
+    def __dealloc__(self):
+        if self.edge_index != NULL:
+            free(self.edge_index)
+            self.edge_index = NULL
 
 
 @cython.final

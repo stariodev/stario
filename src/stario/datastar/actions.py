@@ -19,17 +19,21 @@ from a cache.
 `include=` / `exclude=` take a list of signal paths (each matches itself and
 its children) or a `str` regex. An `exclude=` never lets a local `_` signal
 leave the browser. Retry times are durations with a unit: `"2s"`.
-Datastar Pro actions (`clipboard`, `intl`, `fit`) say so in their docstring.
+Datastar Pro actions (`clipboard`, `intl`, `fit`) live in `stario.datastar.pro`.
 """
 
 import math
 from collections.abc import Mapping
-from typing import Any, Literal, TypedDict, Unpack, cast
-from urllib.parse import urlencode
+from typing import Literal, TypedDict, Unpack, cast
 
-from stario._deprecate import warn_deprecated
 from stario.exceptions import StarioError
-from stario_cython.markup import FRAGMENT_CACHE_MAX, fragment_cache, remember_str
+from stario_cython.markup import (
+    FRAGMENT_CACHE_MAX as FRAGMENT_CACHE_MAX,
+)
+from stario_cython.markup import (
+    fragment_cache,
+    remember_str,
+)
 
 from .format import (
     Duration,
@@ -37,21 +41,17 @@ from .format import (
     SignalValue,
     duration_ms,
     filter_js,
-    has_str,
     js_object,
     literal,
     string_literal,
 )
 
-# Action strings by (method, url, queries, options); see remember_str.
+# Action strings by (method, url, options); see remember_str.
 _FETCH = fragment_cache()
 
 ContentType = Literal["json", "form"]
 RequestCancellation = Literal["auto", "cleanup", "disabled"]
 Retry = Literal["auto", "error", "always", "never"]
-IntlType = Literal[
-    "datetime", "number", "pluralRules", "relativeTime", "list", "displayNames"
-]
 
 
 class FetchOptions(TypedDict, total=False):
@@ -74,10 +74,6 @@ class FetchOptions(TypedDict, total=False):
     retry_max_wait: Duration | None
     retry_max_count: int | None
     request_cancellation: RequestCancellation | str | None
-    retry_interval_ms: int | None
-    """Deprecated: write `retry_interval="1s"`. Removed in 6.0."""
-    retry_max_wait_ms: int | None
-    """Deprecated: write `retry_max_wait="30s"`. Removed in 6.0."""
 
 
 def _js_number(option: str, value: object, *, integer: bool = False) -> str:
@@ -97,29 +93,6 @@ def _js_number(option: str, value: object, *, integer: bool = False) -> str:
         + f", not {value_type.__name__}",
         context={"option": option, "value": repr(value)[:100]},
     )
-
-
-def _quote_strings(value: Any) -> Any:
-    """`value` with every str, at any depth, as a JS string literal."""
-    if isinstance(value, str):
-        return string_literal(value)
-    if isinstance(value, dict):
-        return {k: _quote_strings(v) for k, v in cast(dict[Any, Any], value).items()}
-    if isinstance(value, (list, tuple)):
-        return [_quote_strings(v) for v in cast(list[Any], value)]
-    return value
-
-
-def _warns(options: FetchOptions) -> bool:
-    """True when building these options gives a DeprecationWarning."""
-    if "retry_interval_ms" in options or "retry_max_wait_ms" in options:
-        return True
-    payload = options.get("payload")
-    if payload is None:
-        return False
-    if options.get("include") is not None or options.get("exclude") is not None:
-        return True
-    return type(payload) is not str and has_str(payload)
 
 
 def _frozen(value: object) -> object:
@@ -146,27 +119,6 @@ def _frozen(value: object) -> object:
     if kind is str or kind is int or kind is float or kind is bool or value is None:
         return value
     raise TypeError(kind.__name__)
-
-
-def _retry_ms(
-    options: FetchOptions,
-    name: Literal["retry_interval", "retry_max_wait"],
-    old_name: Literal["retry_interval_ms", "retry_max_wait_ms"],
-) -> int | None:
-    """`retry_interval` / `retry_max_wait` in milliseconds, from either spelling."""
-    value = options.get(name)
-    old = options.get(old_name)
-    if old is not None:
-        if value is not None:
-            raise StarioError(
-                f"Pass {name}= or {old_name}=, not both",
-                help_text=f"Write {name}='2s' and drop {old_name}.",
-            )
-        warn_deprecated(f"{old_name}={old!r}", f"write {name}='{old}ms'")
-        return int(_js_number(old_name, old, integer=True))
-    if value is None:
-        return None
-    return duration_ms(value, name)
 
 
 class DatastarActions:
@@ -205,26 +157,19 @@ class DatastarActions:
         self,
         method: str,
         url: str,
-        queries: Mapping[str, Any] | None = None,
         **options: Unpack[FetchOptions],
     ) -> str:
         """Build a Datastar backend fetch action (see `get` for the options)."""
-        if len(_FETCH) >= FRAGMENT_CACHE_MAX:
-            # Full: it takes no new keys, so skip the lookup (see attributes.py).
-            return self._build(method, url, queries, options)
-        if not options and queries is None:
+        if not options:
             cache_key: tuple[object, ...] = (method, url)
             hit = _FETCH.get(cache_key)
             if hit is not None:
                 return hit
-        elif queries is not None or _warns(options):
-            # A deprecated form: build it each time, so each call warns.
-            return self._build(method, url, queries, options)
         else:
             # Each option carries its type (see _frozen). A value that cannot
             # be a key (a set, a generator) builds without the cache.
             try:
-                parts: list[object] = [method, url, _frozen(queries)]
+                parts: list[object] = [method, url]
                 for name, value in options.items():
                     parts += (name, type(value), _frozen(value))
                 cache_key = tuple(parts)
@@ -234,7 +179,7 @@ class DatastarActions:
                 cache_key = ()
             if hit is not None:
                 return hit
-        text = self._build(method, url, queries, options)
+        text = self._build(method, url, options)
         if not cache_key:
             return text
         return remember_str(_FETCH, cache_key, text)
@@ -243,18 +188,11 @@ class DatastarActions:
         self,
         method: str,
         url: str,
-        queries: Mapping[str, Any] | None,
         options: FetchOptions,
     ) -> str:
-        if not options and queries is None:
+        if not options:
             # The common bare `@get('/x')`: no option to parse.
             return f"@{method}({string_literal(url)})"
-        if queries is not None:
-            warn_deprecated(
-                "at.get(url, queries)",
-                "build the URL with ROUTE.href(query={...}); a $signal in "
-                "queries was sent as literal text",
-            )
         content_type = options.get("content_type")
         include = options.get("include")
         exclude = options.get("exclude")
@@ -263,16 +201,17 @@ class DatastarActions:
         open_when_hidden = options.get("open_when_hidden")
         payload = options.get("payload")
         retry = options.get("retry")
-        # Look the retry options up only when given: most calls have none.
+        retry_interval = options.get("retry_interval")
         retry_interval_ms = (
-            _retry_ms(options, "retry_interval", "retry_interval_ms")
-            if "retry_interval" in options or "retry_interval_ms" in options
+            duration_ms(retry_interval, "retry_interval")
+            if retry_interval is not None
             else None
         )
         retry_scaler = options.get("retry_scaler")
+        retry_max_wait = options.get("retry_max_wait")
         retry_max_wait_ms = (
-            _retry_ms(options, "retry_max_wait", "retry_max_wait_ms")
-            if "retry_max_wait" in options or "retry_max_wait_ms" in options
+            duration_ms(retry_max_wait, "retry_max_wait")
+            if retry_max_wait is not None
             else None
         )
         retry_max_count = options.get("retry_max_count")
@@ -310,30 +249,19 @@ class DatastarActions:
 
         if payload is not None:
             if include is not None or exclude is not None:
-                # Datastar sends the payload instead of the signals, so the
-                # filter does nothing. 5.8 accepted it; 6.0 raises.
-                warn_deprecated(
-                    "include= or exclude= with payload=",
-                    "the payload replaces the signals in the request body, so "
-                    "the filter does nothing; drop one",
+                raise StarioError(
+                    "Cannot pass include= or exclude= with payload=",
+                    help_text=(
+                        "The payload replaces the signals in the request body, so "
+                        "signal filters do nothing; drop one."
+                    ),
                 )
             if type(payload) is str:
                 # One JavaScript expression, like any str argument in at.*.
                 parts.append(f"payload: {payload}")
-            elif isinstance(payload, Mapping) and not has_str(payload):
-                # Numbers, booleans and None mean the same as data or as code.
-                parts.append(f"payload: {literal(cast(SignalValue, payload))}")
             elif isinstance(payload, Mapping):
-                # 5.8: a str value is a JavaScript expression. It stays one in
-                # 5.x and warns; payload=literal({...}) is data in 5.x and 6.0.
-                warn_deprecated(
-                    "a str value in a payload= dict",
-                    "it is a JavaScript expression in 5.x and becomes text in "
-                    "6.0. To send data write payload=literal({'title': title}); "
-                    "to read the browser write one expression: "
-                    'payload="{id: $id, title: el.value}"',
-                )
-                parts.append(f"payload: {js_object(dict(payload))}")
+                # A mapping is data (sent as JSON values, strings quoted).
+                parts.append(f"payload: {literal(cast(SignalValue, payload))}")
             else:
                 raise StarioError(
                     f"payload must be a dict or a str, not {type(payload).__name__}",
@@ -367,153 +295,73 @@ class DatastarActions:
                 f"requestCancellation: {string_literal(str(request_cancellation))}"
             )
 
-        full_url = url
-        if queries:
-            query_string = urlencode(queries, doseq=True)
-            if query_string:
-                separator = (
-                    "" if url.endswith(("?", "&")) else "&" if "?" in url else "?"
-                )
-                full_url = url + separator + query_string
         if parts:
-            return f"@{method}({string_literal(full_url)}, {{{', '.join(parts)}}})"
-        return f"@{method}({string_literal(full_url)})"
+            return f"@{method}({string_literal(url)}, {{{', '.join(parts)}}})"
+        return f"@{method}({string_literal(url)})"
 
     def get(
         self,
         url: str,
-        queries: Mapping[str, Any] | None = None,
         **options: Unpack[FetchOptions],
     ) -> str:
         """Build `@get(...)`. Datastar sends the signals in the `datastar` query parameter.
 
-        Data and code: `headers=` values are data. `payload=` is one
-        JavaScript expression: `payload=literal({"title": title})` sends the
-        text, `payload="{id: $id, title: el.value}"` reads the browser. A
+        Data and code: `headers=` values are data. A `payload=` mapping is data
+        (sent as JSON values, strings quoted); a `payload=` `str` is one
+        JavaScript expression (`payload="{id: $id, title: el.value}"`). A
         payload replaces the signals, so it does not go with `include=` /
-        `exclude=`. A `payload=` dict with a `str` value is the 5.8 form (the
-        `str` is an expression); it warns, and in 6.0 it becomes text.
-
+        `exclude=`.
 
         ```python
         SEARCH = Route("GET /items")
         h.Button(data.on("click", at.get(SEARCH.href())), "Search")
         h.Div(data.init(at.get(LIVE.href(), retry="always", retry_interval="2s")))
         ```
-
-        `queries=` is deprecated: build the URL with `ROUTE.href(query={...})`.
-        A signal travels in the signals, not in the URL.
         """
-        return self._fetch("get", url, queries, **options)
+        return self._fetch("get", url, **options)
 
     def post(
         self,
         url: str,
-        queries: Mapping[str, Any] | None = None,
         **options: Unpack[FetchOptions],
     ) -> str:
         """Build `@post(...)` with the same option surface as `get`."""
-        return self._fetch("post", url, queries, **options)
+        return self._fetch("post", url, **options)
 
     def put(
         self,
         url: str,
-        queries: Mapping[str, Any] | None = None,
         **options: Unpack[FetchOptions],
     ) -> str:
         """Build `@put(...)` with the same option surface as `get`."""
-        return self._fetch("put", url, queries, **options)
+        return self._fetch("put", url, **options)
 
     def patch(
         self,
         url: str,
-        queries: Mapping[str, Any] | None = None,
         **options: Unpack[FetchOptions],
     ) -> str:
         """Build `@patch(...)` with the same option surface as `get`."""
-        return self._fetch("patch", url, queries, **options)
+        return self._fetch("patch", url, **options)
 
     def delete(
         self,
         url: str,
-        queries: Mapping[str, Any] | None = None,
         **options: Unpack[FetchOptions],
     ) -> str:
         """Build `@delete(...)` with the same option surface as `get`."""
-        return self._fetch("delete", url, queries, **options)
+        return self._fetch("delete", url, **options)
 
     def query(
         self,
         url: str,
-        queries: Mapping[str, Any] | None = None,
         **options: Unpack[FetchOptions],
     ) -> str:
         """Build `@query(...)` with the same option surface as `get`.
 
         Sends a `QUERY` request with signals in the body, like `post`.
         """
-        return self._fetch("query", url, queries, **options)
-
-    # --- Datastar Pro actions: the free bundle ignores them -----------------
-
-    def clipboard(self, text: str, is_base64: bool = False) -> str:
-        """Build `@clipboard(...)`. **Datastar Pro.**"""
-        if is_base64:
-            return f"@clipboard({string_literal(text)}, true)"
-        return f"@clipboard({string_literal(text)})"
-
-    def intl(
-        self,
-        type: IntlType | str,
-        value: str,
-        options: dict[str, Any] | None = None,
-        locale: str | list[str] | None = None,
-    ) -> str:
-        """Build `@intl(...)`. **Datastar Pro.**
-
-        `value` is a JavaScript expression. String values inside `options` are
-        emitted as JavaScript string literals; numbers and booleans pass through.
-        """
-        intl_type = type
-        action = f"@intl({string_literal(str(intl_type))}, {value}"
-        if options is not None:
-            action += f", {js_object(_quote_strings(options))}"
-        elif locale is not None:
-            action += ", undefined"
-        if locale is not None:
-            if isinstance(locale, str):
-                action += f", {string_literal(locale)}"
-            else:
-                action += (
-                    ", [" + ", ".join(string_literal(item) for item in locale) + "]"
-                )
-        return action + ")"
-
-    def fit(
-        self,
-        v: str,
-        old_min: float,
-        old_max: float,
-        new_min: float,
-        new_max: float,
-        should_clamp: bool = False,
-        should_round: bool = False,
-    ) -> str:
-        """Build `@fit(...)` to remap a numeric expression. **Datastar Pro.**"""
-        bounds = ", ".join(
-            _js_number(name, value)
-            for name, value in (
-                ("old_min", old_min),
-                ("old_max", old_max),
-                ("new_min", new_min),
-                ("new_max", new_max),
-            )
-        )
-        return (
-            f"@fit({v}, {bounds}, "
-            f"{'true' if should_clamp else 'false'}, "
-            f"{'true' if should_round else 'false'})"
-        )
+        return self._fetch("query", url, **options)
 
 
 at = DatastarActions()

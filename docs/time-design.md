@@ -2,7 +2,7 @@
 
 How the server reads the clock, and how tests avoid waiting for it. The
 mechanics are in `CYTHON.md` (Timeouts) and the docstrings of
-`stario_cython.protocol.Connections` and `stario.testing.vtime`; this note
+`stario_cython.exchange.Connections` and `stario.testing.vtime`; this note
 keeps the reasons.
 
 ## One clock per event loop

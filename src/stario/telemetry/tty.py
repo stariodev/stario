@@ -54,7 +54,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
-from pathlib import Path
 from types import TracebackType
 from typing import Any, TextIO, cast
 from unicodedata import combining, east_asian_width
@@ -105,7 +104,7 @@ def enable_windows_console_vt() -> None:
             enable_vt = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
             if kernel32.SetConsoleMode(handle, mode.value | enable_vt):
                 _WIN32_VT_ENABLED = True
-    except (OSError, AttributeError):
+    except OSError, AttributeError:
         pass
 
 
@@ -233,8 +232,8 @@ def _isatty(stream: object) -> bool:
 @functools.cache
 def _home_dir() -> str | None:
     try:
-        home = str(Path.home())
-    except (RuntimeError, KeyError, OSError):
+        home = os.path.expanduser("~")
+    except RuntimeError, KeyError, OSError:
         return None
     return home if len(home) > 1 else None
 
@@ -251,7 +250,7 @@ def _ansi_sequence_end(text: str, index: int) -> int | None:
 def _cell_width(ch: str) -> int:
     if ch.isascii():
         return 1
-    if combining(ch):
+    if combining(ch) or unicodedata.category(ch) in ("Cf", "Mn", "Me"):
         return 0
     return 2 if east_asian_width(ch) in {"F", "W"} else 1
 
@@ -333,9 +332,13 @@ def _wrap(text: str, width: int, rest: int | None = None) -> list[str]:
     for para in text.split("\n"):
         s = para
         budget = first
-        while _visible_width(s) > budget:
-            head, s = _cut(s, budget)
+        rem_w = _visible_width(s)
+        while rem_w > budget:
+            head, tail = _cut(s, budget)
             out.append(head)
+            consumed = len(s) - len(tail)
+            rem_w -= _visible_width(s[:consumed])
+            s = tail
             budget = later
         out.append(s)
         first = later
@@ -427,8 +430,9 @@ def _sanitize(text: object, *, multiline: bool, newline: str = "↵") -> str:
             out.append("\n" if multiline else newline)
         elif unicodedata.category(ch) == "Cc":
             out.append(f"\\x{ord(ch):02x}")
-        elif ch in _BIDI_CONTROLS:
-            # A request path with U+202E would reverse the rest of the line.
+        elif ch in _BIDI_CONTROLS or ch in ("\u2028", "\u2029"):
+            # A request path with U+202E would reverse the rest of the line;
+            # U+2028/U+2029 act as line breaks in splitlines/terminals.
             out.append(f"\\u{ord(ch):04x}")
         else:
             out.append(ch)
@@ -468,7 +472,7 @@ def _status_code(span: RecordingSpan) -> int | None:
             continue
         try:
             return int(span.attributes[key])
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             continue
     return None
 
@@ -500,7 +504,7 @@ class _LiveRegion:
             text += "\n"
         self._text = text
         self._width = width
-        self._line_widths = [_visible_width(line) for line in text.splitlines()]
+        self._line_widths = [_visible_width(line) for line in text[:-1].split("\n")]
 
     def clear(self) -> None:
         self._text = None
@@ -687,8 +691,9 @@ class TTYRenderer:
         if meta_w and _visible_width(line) + meta_w <= width - dur_w:
             line += meta
         if dur_w:
-            right = self._styled(dur_s.rjust(_DUR_W), "bold" if hot else "")
-            line += " " * max(2, width - _visible_width(line) - _DUR_W) + right
+            dur_col = max(_DUR_W, len(dur_s))
+            right = self._styled(dur_s.rjust(dur_col), "bold" if hot else "")
+            line += " " * max(2, width - _visible_width(line) - dur_col) + right
         return self._clip(line, width)
 
     # --------------------------------------------------------------
@@ -818,7 +823,9 @@ class TTYRenderer:
         labels = {label: self._flat(label) for label in groups}
         label_w = min(_LABEL_MAX, max(_visible_width(t) for t in labels.values()))
         widest = max(
-            _visible_width(k) + 1 + _visible_width(self._quote(v))
+            _visible_width(k)
+            + 1
+            + _visible_width(self._quote(v.replace("\n", self._g.newline)))
             for pairs in groups.values()
             for k, v in pairs
         )
@@ -1362,6 +1369,7 @@ class TTYTracer:
         "_retargeted",
         "_roots",
         "_running",
+        "_stop_event",
         "_thread",
         "_write_enc",
         "_write_lock",
@@ -1387,12 +1395,13 @@ class TTYTracer:
         self._children: dict[UUID, list[RecordingSpan]] = {}
         self._open_span_ids: set[UUID] = set()
         self._pending: deque[tuple[RecordingSpan, dict[UUID, list[RecordingSpan]]]] = (
-            deque()
+            deque(maxlen=1024)
         )
         self._deferred: list[str] = []
         self._region = _LiveRegion()
         self._paused = False
         self._running = False
+        self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._out_proxy: _Passthrough | None = None
         self._err_proxy: _Passthrough | None = None
@@ -1404,7 +1413,7 @@ class TTYTracer:
             resolved = codecs.lookup(
                 getattr(self._out, "encoding", None) or "utf-8"
             ).name
-        except (LookupError, TypeError):
+        except LookupError, TypeError:
             resolved = "utf-8"
         self._write_enc = None if resolved.startswith("utf") else resolved
         self._ascii = self._write_enc is not None if ascii is None else bool(ascii)
@@ -1492,6 +1501,7 @@ class TTYTracer:
             if self._running:
                 return
             self._running = True
+            self._stop_event.clear()
         if self._live_enabled and self._out is sys.stdout:
             self._install_passthrough()
         with self._lock:
@@ -1501,6 +1511,7 @@ class TTYTracer:
     def _stop(self) -> None:
         with self._lock:
             self._running = False
+            self._stop_event.set()
         thread = self._thread
         if thread is not None:
             thread.join(timeout=_STOP_WAIT_S)
@@ -1565,42 +1576,40 @@ class TTYTracer:
 
             if (
                 remaining := _REFRESH_INTERVAL_S - (time.perf_counter() - started_at)
-            ) > 0:
-                time.sleep(remaining)
+            ) > 0 and self._stop_event.wait(remaining):
+                return
 
     def _render(self) -> None:
         if self._paused:
             return
-        with self._lock:
-            blocks, live_text, width = self._render_plan_locked()
-        self._write_frame(blocks, live_text, width)
-
-    def _render_plan_locked(self) -> tuple[list[str], str | None, int]:
         width, rows = _terminal_size()
         now = _clock_ns()
+        pending_items: list[tuple[RecordingSpan, dict[UUID, list[RecordingSpan]]]] = []
+        live_text: str | None = None
+        with self._lock:
+            while self._pending:
+                pending_items.append(self._pending.popleft())
+            if self._live_enabled:
+                open_roots = sorted(
+                    (s for s in self._roots.values() if s.started and s.in_progress),
+                    key=lambda s: s.start_ns or 0,
+                )
+                if open_roots:
+                    try:
+                        live_text = self._renderer(
+                            width, self._children, now
+                        ).live_text(open_roots, max_rows=max(1, rows // 2))
+                    except Exception as exc:
+                        live_text = _clip_visible(
+                            f"live view failed: {type(exc).__name__}", width
+                        )
         blocks: list[str] = []
-        while self._pending:
-            root, kids = self._pending.popleft()
+        for root, kids in pending_items:
             try:
                 blocks.append(self._renderer(width, kids, now).history_block(root))
             except Exception as exc:
                 blocks.append(self._fallback_block(root, width, exc))
-        live_text: str | None = None
-        if self._live_enabled:
-            open_roots = sorted(
-                (s for s in self._roots.values() if s.started and s.in_progress),
-                key=lambda s: s.start_ns or 0,
-            )
-            if open_roots:
-                try:
-                    live_text = self._renderer(width, self._children, now).live_text(
-                        open_roots, max_rows=max(1, rows // 2)
-                    )
-                except Exception as exc:
-                    live_text = _clip_visible(
-                        f"live view failed: {type(exc).__name__}", width
-                    )
-        return blocks, live_text, width
+        self._write_frame(blocks, live_text, width)
 
     def _fallback_block(self, span: RecordingSpan, width: int, exc: Exception) -> str:
         """One-line substitute for a root whose render raised — never drop a trace."""
@@ -1632,6 +1641,8 @@ class TTYTracer:
             if self._paused:
                 if not force:
                     self._deferred.extend(blocks)
+                    if len(self._deferred) > 1024:
+                        del self._deferred[:-1024]
                     return
                 self._paused = False
             if self._deferred:

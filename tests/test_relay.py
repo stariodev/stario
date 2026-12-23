@@ -503,14 +503,14 @@ class TestRelayRaceConditions:
         started = time.perf_counter()
         for index, sub in enumerate(subs):
             if index % 10:
-                relay.drop_subscription(sub)
+                relay._drop_subscription(sub)
         elapsed = time.perf_counter() - started
 
         assert elapsed < 0.5
-        assert list(relay.subs["bulk.*"]) == kept
+        assert list(relay._subs["bulk.*"]) == kept
         for sub in kept:
-            relay.drop_subscription(sub)
-        assert "bulk.*" not in relay.subs
+            relay._drop_subscription(sub)
+        assert "bulk.*" not in relay._subs
 
 
 class TestRelaySubscriptionOrdering:

@@ -4,6 +4,173 @@ All notable changes to Stario are documented in this file.
 
 The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+## 6.0.0 - 2026-12-23
+
+Stario 6.0 removes all deprecated 5.x compatibility shims, hardens Cython and
+Python runtime invariants, cuts import memory and native binary linking, and
+speeds up server, SSE, and HTTP client hot paths.
+
+### Breaking changes
+
+- **Python 3.14+ baseline (`>=3.14`)**: dropped Python 3.12 and 3.13 support,
+  removed pre-3.14 C/Python compatibility shims, and expanded CI and wheel
+  matrices to Python 3.14, 3.14t, 3.15, and 3.15t.
+- **Removed `SqliteTracer`** (`stario.telemetry.sqlite`, `STARIO_TRACER=sqlite`).
+  Use `JsonTracer` (`STARIO_TRACER=json`, `STARIO_TRACERS_JSON=<path>`).
+- **Removed legacy `stario.json` codec API**: `JsonCodec`, `StdlibJsonCodec`,
+  `JsonDefault`, single-argument `set_codec(codec)`, and the `default=` keyword
+  on `dumps`/`dumps_bytes`. Use `set_codec(encode, decode)`.
+- **Removed deprecated Datastar 5.8 shims**: `data.signal()`, `expression=`,
+  `target=`, positional `queries=` on `at.*`, `retry_interval_ms` /
+  `retry_max_wait_ms`, numeric/tuple durations, `stario.debug`, and
+  `stario.datastar._legacy`. `payload=` dicts always encode values as data
+  literals; passing `include=`/`exclude=` with `payload=` raises `StarioError`.
+- **Plain `str` HTML is rejected**: `w.html(str)` and `SSE.patch_elements(str)`
+  raise `StarioError` instead of warning. Pass an element, `SafeString`, or
+  `bytes`.
+- **Removed `TestStreamResponse.iter_events(rules=...)`**: `TestStreamResponse.iter_events()`
+  now always parses server-sent events using WHATWG rules (matching
+  `Response.iter_events()` and `TestResponse.iter_events()`), with no `rules=`
+  argument or 5.9 fallback.
+- **Removed 5.9 `stario.testing` shim modules** (`cookies`, `encode`, `request`,
+  `types`, `wire`, `_events59`), `stario_cython.xxh64` (use
+  `stario_cython.codecs.xxh64`), and 5.x `TestClient` compatibility hooks in
+  production `Client`/`Response`/`AppTransport`. `TestClient` now matches
+  `Client` on decoded headers (`response.decoded_from` carries the codec while
+  `Content-Encoding`/`Content-Length` are removed), redirect hop slurping,
+  close grace, and `timeout=None` meaning no timeout.
+- **Explicit middleware grouping (`app.use(*mw)` + `with app.group(*mw):`)**:
+  `app.use()` is now global-only (no path prefix parameter) and returns `self`;
+  use `with app.group(*mw):` to apply middleware to explicit route blocks.
+  `app.not_found()` and `app.method_not_allowed()` inherit middleware from
+  active `with app.group(*mw):` blocks (in addition to global `app.use()`).
+  Added `app.routes() -> tuple[RouteEntry, ...]` and read-only
+  `app.middleware -> tuple[Middleware, ...]` for introspection.
+- **Typed per-request state (`StateKey[T]`)**: removed untyped
+  `c.state: dict[str, Any]` in favor of identity-keyed `c.get(key, default)`,
+  `c.set(key, value)`, `c.require(key)`, and `c.delete(key)`. `StateKey`
+  instances are immutable and `RequestHandle` rejects non-`StateKey` keys at
+  runtime.
+- **Strict RFC 8259 JSON & `read_json(c.req, Schema)`**: default `loads()`
+  rejects `NaN`, `Infinity`, and `-Infinity` with `ValueError`. Added
+  `read_json(req, schema=None, *, max_size=None)` raising `RequestBodyError`
+  (415/413/408/400), and added `Literal[...]` + finite `float` validation to
+  both `read_json` and `read_signals`, including `NotRequired`/`Required` under
+  PEP 563 (`from __future__ import annotations`) and PEP 695 `type` aliases.
+- **Direct peer IP (`c.req.peer: str`)**: added normalized peer IP string on
+  `Request` (`""` on Unix sockets and in-memory transports; IPv4-mapped IPv6
+  addresses such as `::ffff:127.0.0.1` unwrapped to IPv4; never rewritten
+  from `X-Forwarded-*`). Added `peer: str = ""` to `AppTransport` and
+  `TestClient` (validated up front and normalized through the production
+  protocol path) for testing peer-IP logic.
+- **Fail-fast cookies and threaded server config**: `set_cookie()` and
+  `SignedCookie` raise `StarioError` when `samesite="none"` without explicit
+  `secure=True` and reject `bool` for `max_age`; `Server` raises `StarioError`
+  when `threads > 1` lacks `SO_REUSEPORT` instead of silently falling back to 1.
+- **Collapsed duplicate API paths & tightened public facades**: removed
+  `RedirectException` (use `w.redirect()`), changed `w.redirect(url, status=303)`
+  default from `307` to `303`, removed `stario.markup.data` and
+  `stario.markup.aria` (pass flat dicts like `{"aria-expanded": "false"}` or use
+  `stario.markup.attributes.prefixed` / `stario.datastar.data`), removed legacy
+  alias `stario.markup.types.HtmlElementTuple`, dropped `string_literal` from
+  `stario.datastar.__all__` (`literal()` is the public name), removed
+  `TimeValue`, `render_nodes_to_string`, `server_config_from_env`,
+  `request_policy_from_env`, `compression_config_from_env`, and
+  `json_tracer_from_env` (use `ServerConfig.from_env()`,
+  `RequestPolicy.from_env()`, `CompressionConfig.from_env()`, and
+  `JsonTracer.from_env()`), moved Datastar Pro-only helpers into
+  `stario.datastar.pro`, trimmed internal helpers (`AppRun`, `run_app`,
+  `default_not_found`, `method_not_allowed_handler`, `normalized_location`,
+  `ParsedCookies`) from `stario.http.__all__` (still available in their
+  submodules), removed `_env` from `stario`'s root lazy surface, and prefixed
+  internal `Relay` / `RelaySubscription` attributes and methods with `_` with
+  `__all__ = ["Relay", "RelaySubscription"]`.
+
+### Security
+
+- **Datastar attribute & modifier validation**: `signal_attr_key()` now runs
+  `validate_attribute_key()` and rejects `"__"`; Datastar modifier helpers
+  reject `"__"` in modifier values.
+- **Native buffer overflow & parser hardening**: added `PY_SSIZE_T_MAX`
+  overflow guards in `Headers._add_ba`, `markup.Buf._grow`,
+  `RequestExchange._buf_add`, `_reserve_request_arena`,
+  `_reserve_request_headers`, `_ba_append_raw`, and `EventReader._keep`;
+  guarded `stario_brotli_decoder_push_bounded` and
+  `stario_zstd_decoder_push_bounded` against zero-progress stalls; skipped
+  copying HTTP/1.1 trailer bytes in `client.pyx`; fixed H2 send-stall detection
+  to require meaningful forward byte progress (`_h2_sent_total`, closing 1-byte
+  `WINDOW_UPDATE` trickles and `<= 64 KiB` Slowloris stalls); aborted rejected TLS connections at `max_connections`; guarded
+  `stario_cython.codecs` entry points with `not None` checks and made `xxh64`
+  thread-safe; hardened HTTP/2 send-stall, GOAWAY, and recursion handling;
+  cleared response headers in `invoke.py` before error-recovery fallback
+  responses.
+- **Origin, cookie, config, and shutdown hardening**: `same_origin()` rejects
+  `Origin` values containing `/`, `@`, `?`, `#`, or whitespace and matches
+  default ports against the scheme of `Origin`; `Accept-Encoding` rejects
+  `q=nan`/`q=inf` as `0.0`; `styles()` rejects empty CSS property names;
+  `@baked` preserves dynamic leading newlines inside `<textarea>`, `<pre>`,
+  and `<listing>`; `JsonTracer` rejects non-finite `flush_interval`, handles
+  lone surrogates per-line without dropping the batch, and falls back cleanly
+  on ASCII/encoding errors; UUIDv7 generation remains monotonic under
+  wall-clock regression; `ServerConfig` / `RequestPolicy` / `Client` /
+  `Transport` / `TestClient` / `check_pages` reject `bool`, non-finite, and
+  out-of-range timeouts and limits; TLS listeners set `ssl_shutdown_timeout`;
+  `cancel_pending()` bounds shutdown wait; `_serve_reuseport` drains the leader
+  listener on startup errors and shares one monotonic join deadline across
+  worker threads; `filesystem._stream` checks `writer.disconnected` and aborts
+  if a file shrinks mid-stream; `Relay.receive()` re-queues messages on
+  cancel/deliver races and `invalidate_inbox()` clears buffered items
+  thread-safely; `LoopState._open()` aborts connections opened concurrently
+  with `close()` and `LoopState.acquire()` fixes waiter and `kinds` leaks;
+  `Client` stops calling `freeze_owned` on user middleware closures at runtime,
+  preserves multi-value headers across `_merge_headers` / `derive()` /
+  `build_request()` and RFC 6265 §5.4 cookie order across paths in `_hop()`,
+  preserves client default `Cookie` headers on same-origin redirects, checks
+  already-expired deadlines before acquiring pooled connections, allows early
+  `SETTINGS` frames on cleartext HTTP/2 (`cleartext_http2=True`), normalizes
+  URL scheme case for HTTP/2 and HTTP proxies, skips decoding multi-line
+  `Content-Encoding` headers, rejects explicit proxy port `:0`, holds
+  `Response._reading` across `sleep(0)` during decompression, and formats
+  exchange `TimeoutError` messages inside `Client.stream()`; `AppTransport` /
+  `AppBody` tracks `body.task` after deferred streamed uploads and syncs queued
+  handler done-callbacks before returning; `TestClient` uses a bounded
+  post-cancel cleanup grace on `shutdown_timeout=0`, fixes `__aenter__` /
+  `__aexit__` leak and cancel safety, handles `Max-Age <= 0` / past `Expires`
+  cookie deletion and 307/308 streamed-body redirects; `check_pages()` inspects
+  5xx spans after exiting `client.stream()`; `TestTracer.find_span(...,
+  root_id=...)` matches finished child spans while their root span is still
+  open; `Attrs` enforces immutability via `__cinit__` and free-threaded safe
+  `_bind()`/`_styles_checked()` flags.
+
+### Performance & footprint
+
+- **Per-extension native linking & single codec compilation**: `exchange.so`
+  and `markup.so` link zero external native libraries; `protocol.so` and
+  `client.so` link only `libnghttp2`; `codecs.so` owns `compression_buf.c` and
+  exposes a C API capsule (`_C_API`).
+- **Thread-exit cleanup for TLS pools**: native codec TLS pools and scratch
+  buffers (`StarioCodecTLS`) and per-thread `RequestExchange` pools now release
+  memory on thread exit; decoder scratch buffers trim after oversized spikes.
+- **Faster, leaner imports**: `import stario` drops from +0.75 MB RSS /
+  +0.47 MB traced (5.0 ms) to +0.03 MB RSS / +0.01 MB traced (1.2 ms); server
+  startup drops from +3.13 MB to +2.68 MB traced; `Client` no longer loads
+  `stario_cython.protocol`.
+- **Hot-path speedups**: SSE `patch_elements`/`patch_signals` 15–34% faster
+  (with `is_sse` fast path and single-allocation joins); traced JSON 32%
+  faster; HTML page responses 15–23% faster (SWAR-looped `_write_escaped`,
+  `noexcept` markup helpers, unchecked `Attrs` construction); HTTP/2 server
+  responses 9–20% faster (`nghttp2_session_get_stream_user_data`, pure-C hex
+  chunk framing, bound `transport.write`); HTTP/1.1 & HTTP/2 client exchanges
+  14–31% faster (TLS `ZSTD_DCtx` reuse, direct `_next_piece()` reads, lazy
+  `_is_ip()`, `memoryview` multipart slicing); `same_origin` skips `c.req`
+  materialization on safe methods; Datastar fragment caches still hit existing
+  entries when full; `Headers.copy()`/`merge()` in C; lock-free
+  `Relay.publish()` bucket snapshots and direct waiter handoff; `_Pipe`/`_End`
+  break protocol cycles on close; `@baked` recursion depth guard; no `exec()`
+  in `Route.href()`.
+
 ## 5.11.3 - 2026-12-19
 
 A pass over the security advisories of 2026 in the libraries Stario bundles

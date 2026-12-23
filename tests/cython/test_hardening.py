@@ -2112,8 +2112,15 @@ async def test_retained_handle_does_not_pin_protocol() -> None:
     app.add(Route("GET /"), handler)
     loop = asyncio.get_running_loop()
     port = free_port()
+    created_ids: set[int] = set()
+
+    def _make() -> HttpProtocol:
+        proto = make_protocol(loop, app)
+        created_ids.add(id(proto))
+        return proto
+
     server = await loop.create_server(
-        lambda: make_protocol(loop, app),
+        _make,
         "127.0.0.1",
         port,
     )
@@ -2128,7 +2135,11 @@ async def test_retained_handle_does_not_pin_protocol() -> None:
         gc.collect()
         await asyncio.sleep(0.1)
         gc.collect()
-        live = [obj for obj in gc.get_objects() if isinstance(obj, HttpProtocol)]
+        live = [
+            obj
+            for obj in gc.get_objects()
+            if isinstance(obj, HttpProtocol) and id(obj) in created_ids
+        ]
         assert live == []
         assert len(retained) == 20
         assert all(h.disconnected for h in retained)

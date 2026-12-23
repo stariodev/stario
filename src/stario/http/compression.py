@@ -1,8 +1,9 @@
 """HTTP content-coding negotiation and one-shot encoding for precompressed files."""
 
-import zlib
-from collections.abc import Iterable
+import math
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
+from types import MappingProxyType
 
 from stario._env import env_int, env_optional_int, env_optional_str
 from stario.exceptions import StarioError
@@ -80,6 +81,8 @@ def _parse_accept_encoding_uncached(accept_encoding: bytes) -> dict[bytes, float
                     q = float(value)
                 except ValueError:
                     q = 0.0
+                if not math.isfinite(q):
+                    q = 0.0
                 break
 
         parsed[token] = max(0.0, min(1.0, q))
@@ -87,11 +90,11 @@ def _parse_accept_encoding_uncached(accept_encoding: bytes) -> dict[bytes, float
 
 
 @lru_cache(maxsize=64)
-def _parse_accept_encoding_cached(accept_encoding: bytes) -> dict[bytes, float]:
-    return _parse_accept_encoding_uncached(accept_encoding)
+def _parse_accept_encoding_cached(accept_encoding: bytes) -> Mapping[bytes, float]:
+    return MappingProxyType(_parse_accept_encoding_uncached(accept_encoding))
 
 
-def parse_accept_encoding(accept_encoding: str | bytes) -> dict[bytes, float]:
+def parse_accept_encoding(accept_encoding: str | bytes) -> Mapping[bytes, float]:
     """Parse `Accept-Encoding` into lowercased token bytes -> q-value."""
     if isinstance(accept_encoding, str):
         accept_encoding = accept_encoding.encode("latin-1")
@@ -110,17 +113,21 @@ def negotiate_content_encoding(
     `preference` lists the encodings this path serves, best first; it breaks
     ties between encodings the client weights equally.
     """
-    if accept_encoding is None:
+    if not accept_encoding:
         return None
 
     accepted = parse_accept_encoding(accept_encoding)
     wildcard_q = accepted.get(b"*", 0.0)
-    available_set = set(available)
+    available_items = (
+        available
+        if isinstance(available, (set, frozenset, dict, tuple, list))
+        else tuple(available)
+    )
     best_q = 0.0
     best_encoding: bytes | None = None
 
     for encoding in preference:
-        if encoding not in available_set:
+        if encoding not in available_items:
             continue
         q = accepted.get(encoding, wildcard_q)
         if q > best_q:
@@ -143,21 +150,23 @@ _NONCOMPRESSIBLE_CONTENT_TYPE_PREFIXES = (
     b"video/",
 )
 
-_NONCOMPRESSIBLE_CONTENT_TYPES = (
-    b"application/gzip",
-    b"application/x-gzip",
-    b"application/zip",
-    b"application/x-zip-compressed",
-    b"application/x-7z-compressed",
-    b"application/vnd.rar",
-    b"application/x-rar-compressed",
-    b"application/x-bzip",
-    b"application/x-bzip2",
-    b"application/x-xz",
-    b"application/zstd",
-    b"application/x-zstd",
-    b"font/woff",
-    b"font/woff2",
+_NONCOMPRESSIBLE_CONTENT_TYPES = frozenset(
+    (
+        b"application/gzip",
+        b"application/x-gzip",
+        b"application/zip",
+        b"application/x-zip-compressed",
+        b"application/x-7z-compressed",
+        b"application/vnd.rar",
+        b"application/x-rar-compressed",
+        b"application/x-bzip",
+        b"application/x-bzip2",
+        b"application/x-xz",
+        b"application/zstd",
+        b"application/x-zstd",
+        b"font/woff",
+        b"font/woff2",
+    )
 )
 
 
@@ -167,6 +176,8 @@ def content_type_is_compressible(content_type: bytes) -> bool:
     if not media_type:
         return False
 
+    if media_type.startswith(b"text/") or media_type == b"application/json":
+        return True
     if media_type in _NONCOMPRESSIBLE_CONTENT_TYPES:
         return False
     if media_type == b"image/svg+xml":
@@ -201,7 +212,6 @@ class CompressionConfig:
     """
 
     __slots__ = (
-        "_enabled_encodings",
         "brotli_level",
         "brotli_window_log",
         "gzip_level",
@@ -291,7 +301,6 @@ class CompressionConfig:
         self.gzip_window_bits = gzip_window_bits
         self.stream_window_log = stream_window_log
         self.preference = _normalize_preference(preference)
-        self._enabled_encodings = self.enabled_encodings()
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CompressionConfig):
@@ -317,6 +326,48 @@ class CompressionConfig:
         }
         return tuple(name for name in self.preference if enabled[name])
 
+    @classmethod
+    def from_env(cls) -> CompressionConfig:
+        """Read `STARIO_COMPRESS_*` codec levels, thresholds, and preference."""
+        try:
+            raw_preference = env_optional_str("STARIO_COMPRESS_PREFERENCE")
+            preference = (
+                None
+                if raw_preference is None
+                else [
+                    name.strip() for name in raw_preference.split(",") if name.strip()
+                ]
+            )
+            raw_stream_window = env_optional_str("STARIO_COMPRESS_STREAM_WINDOW_LOG")
+            stream_window_log: int | None
+            if raw_stream_window is None:
+                stream_window_log = DEFAULT_STREAM_WINDOW_LOG
+            elif raw_stream_window.strip().lower() == "none":
+                stream_window_log = None
+            else:
+                try:
+                    stream_window_log = int(raw_stream_window)
+                except ValueError as exc:
+                    raise ValueError(
+                        "STARIO_COMPRESS_STREAM_WINDOW_LOG must be an integer "
+                        f"or 'none' (got {raw_stream_window!r})."
+                    ) from exc
+            return cls(
+                min_size=env_int("STARIO_COMPRESS_MIN_SIZE", DEFAULT_MIN_SIZE),
+                zstd_level=env_int("STARIO_COMPRESS_ZSTD_LEVEL", DEFAULT_ZSTD_LEVEL),
+                zstd_window_log=env_optional_int("STARIO_COMPRESS_ZSTD_WINDOW_LOG"),
+                brotli_level=env_int(
+                    "STARIO_COMPRESS_BROTLI_LEVEL", DEFAULT_BROTLI_LEVEL
+                ),
+                brotli_window_log=env_optional_int("STARIO_COMPRESS_BROTLI_WINDOW_LOG"),
+                gzip_level=env_int("STARIO_COMPRESS_GZIP_LEVEL", DEFAULT_GZIP_LEVEL),
+                gzip_window_bits=env_optional_int("STARIO_COMPRESS_GZIP_WINDOW_BITS"),
+                stream_window_log=stream_window_log,
+                preference=preference,
+            )
+        except ValueError as exc:
+            raise StarioError(str(exc)) from exc
+
 
 def compress_bytes(config: CompressionConfig, encoding: bytes, data: bytes) -> bytes:
     """Encode `data` as one frame with the level and window `config` sets for `encoding`.
@@ -329,6 +380,8 @@ def compress_bytes(config: CompressionConfig, encoding: bytes, data: bytes) -> b
     if encoding == b"zstd" and config.zstd_level >= 0:
         return zstd_compress(data, config.zstd_level, config.zstd_window_log or 0)
     if encoding == b"gzip" and config.gzip_level >= 0:
+        import zlib
+
         window = config.gzip_window_bits
         compressor = zlib.compressobj(
             config.gzip_level,
@@ -340,41 +393,3 @@ def compress_bytes(config: CompressionConfig, encoding: bytes, data: bytes) -> b
         f"Unsupported or disabled content encoding: {encoding!r}",
         help_text="Pick an encoding enabled by CompressionConfig levels.",
     )
-
-
-def compression_config_from_env() -> CompressionConfig:
-    """Read `STARIO_COMPRESS_*` codec levels, thresholds, and preference."""
-    try:
-        raw_preference = env_optional_str("STARIO_COMPRESS_PREFERENCE")
-        preference = (
-            None
-            if raw_preference is None
-            else [name.strip() for name in raw_preference.split(",") if name.strip()]
-        )
-        raw_stream_window = env_optional_str("STARIO_COMPRESS_STREAM_WINDOW_LOG")
-        stream_window_log: int | None
-        if raw_stream_window is None:
-            stream_window_log = DEFAULT_STREAM_WINDOW_LOG
-        elif raw_stream_window.strip().lower() == "none":
-            stream_window_log = None
-        else:
-            try:
-                stream_window_log = int(raw_stream_window)
-            except ValueError as exc:
-                raise ValueError(
-                    "STARIO_COMPRESS_STREAM_WINDOW_LOG must be an integer "
-                    f"or 'none' (got {raw_stream_window!r})."
-                ) from exc
-        return CompressionConfig(
-            min_size=env_int("STARIO_COMPRESS_MIN_SIZE", DEFAULT_MIN_SIZE),
-            zstd_level=env_int("STARIO_COMPRESS_ZSTD_LEVEL", DEFAULT_ZSTD_LEVEL),
-            zstd_window_log=env_optional_int("STARIO_COMPRESS_ZSTD_WINDOW_LOG"),
-            brotli_level=env_int("STARIO_COMPRESS_BROTLI_LEVEL", DEFAULT_BROTLI_LEVEL),
-            brotli_window_log=env_optional_int("STARIO_COMPRESS_BROTLI_WINDOW_LOG"),
-            gzip_level=env_int("STARIO_COMPRESS_GZIP_LEVEL", DEFAULT_GZIP_LEVEL),
-            gzip_window_bits=env_optional_int("STARIO_COMPRESS_GZIP_WINDOW_BITS"),
-            stream_window_log=stream_window_log,
-            preference=preference,
-        )
-    except ValueError as exc:
-        raise StarioError(str(exc)) from exc

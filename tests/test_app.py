@@ -187,7 +187,7 @@ class TestAppErrorSurface:
             raise AppError("nope")
 
         def setup(app: App) -> None:
-            app.use("/", catch_errors(AppError, respond=respond))
+            app.use(catch_errors(AppError, respond=respond))
             app.add(Route("GET /x"), handler)
 
         _context, writer = run_with_app(setup, "/x")

@@ -5,8 +5,10 @@ read the query string; other methods read the body by its `Content-Type`
 (`application/x-www-form-urlencoded` or `multipart/form-data`).
 """
 
+from __future__ import annotations
+
 import re
-from functools import lru_cache, partial
+from functools import partial
 from tempfile import SpooledTemporaryFile
 
 from stario.exceptions import RequestBodyError
@@ -110,23 +112,14 @@ async def read_form(
 
 def _content_type(raw: str) -> tuple[str, str, str]:
     """Media type, lowercased charset, and boundary of a `Content-Type` value."""
-    if len(raw) <= 256:
-        return _content_type_cached(raw)
-    return _parse_content_type(raw)
-
-
-def _parse_content_type(raw: str) -> tuple[str, str, str]:
+    if raw == _URLENCODED:
+        return _URLENCODED, "utf-8", ""
     media_type, params = parse_options(raw)
     return (
         media_type,
         params.get("charset", "utf-8").lower(),
         params.get("boundary", ""),
     )
-
-
-# One app sees few distinct Content-Type values; a browser's multipart
-# boundary changes per submission, so this only spares the parse on repeats.
-_content_type_cached = lru_cache(maxsize=64)(_parse_content_type)
 
 
 def _too_many_pairs(body: bytes, limit: int) -> bool:
@@ -177,6 +170,7 @@ async def _read_multipart(
     file_parts = 0
     empty_parts = 0
     part: PartStart | None = None
+    part_filename = ""
     text = bytearray()
     spool: SpooledTemporaryFile[bytes] | None = None
     pending = bytearray()  # bytes past spool_size not yet written to disk
@@ -200,18 +194,21 @@ async def _read_multipart(
                     part = event
                     size = 0
                     if event.filename is None:
-                        if len(fields) >= max_fields:
+                        part_filename = ""
+                        if len(fields) + empty_parts >= max_fields:
                             raise RequestBodyError(413, "Too many form fields")
                         text.clear()
-                    elif not _filename(event.filename):
-                        # A file input left empty (`filename=""`): no spool
-                        # unless bytes arrive, and bounded like a field, so
-                        # a form with many optional file inputs still posts.
-                        empty_parts += 1
-                        if len(fields) + empty_parts > max_fields:
-                            raise RequestBodyError(413, "Too many form fields")
                     else:
-                        spool = open_spool()
+                        part_filename = _filename(event.filename)
+                        if not part_filename:
+                            # A file input left empty (`filename=""`): no spool
+                            # unless bytes arrive, and bounded like a field, so
+                            # a form with many optional file inputs still posts.
+                            empty_parts += 1
+                            if len(fields) + empty_parts > max_fields:
+                                raise RequestBodyError(413, "Too many form fields")
+                        else:
+                            spool = open_spool()
                 elif isinstance(event, PartEnd):
                     assert part is not None
                     if part.filename is None:
@@ -222,7 +219,7 @@ async def _read_multipart(
                             pending.clear()
                         spool.seek(0)
                         upload = UploadFile(
-                            _filename(part.filename), part.content_type, spool, size
+                            part_filename, part.content_type, spool, size
                         )
                         files.append((part.name, upload))
                         spool = None
@@ -237,6 +234,7 @@ async def _read_multipart(
                     else:
                         if spool is None:
                             # Bytes under an empty filename: a file after all.
+                            empty_parts -= 1
                             spool = open_spool()
                         if max_file_size is not None and size > max_file_size:
                             raise RequestBodyError(413, "File too large")

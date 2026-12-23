@@ -231,6 +231,8 @@ def _dot_segment(segment: str) -> bool:
     Tomcat and others read as `..`), encoded twice, or with a blank or NUL
     around it (`..%00`, `..%20`).
     """
+    if "." not in segment and "%" not in segment:
+        return False
     # Decoded twice (`%252e`: a proxy in front may decode once already),
     # and without the blanks and NULs some servers strip.
     decoded = unquote(unquote(segment)).replace("\\", "/")

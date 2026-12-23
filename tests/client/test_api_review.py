@@ -13,7 +13,6 @@ import inspect
 import shutil
 import subprocess
 import sys
-import warnings
 from pathlib import Path
 from typing import Any
 
@@ -184,7 +183,8 @@ async def test_testclient_keeps_content_encoding_on_an_empty_body() -> None:
     app.add(Route("GET /"), empty)
     async with TestClient(app) as client:
         r = await client.get("/")
-    assert r.headers.get("content-encoding") == "gzip"
+    assert r.decoded_from == "gzip"
+    assert r.headers.get("content-encoding") is None
 
 
 # -- 5. and 6. the public names -----------------------------------------------------------
@@ -214,32 +214,6 @@ def test_the_private_foreign_loop_error_is_still_a_client_error() -> None:
 
     assert issubclass(_ForeignLoopError, ClientError)
     assert isinstance(foreign_loop_error(), ClientError)
-
-
-def test_the_request_module_message_gives_the_loop_in_words() -> None:
-    sys.modules.pop("stario.testing.request", None)
-    import importlib
-
-    with pytest.warns(DeprecationWarning, match="deprecated") as caught:
-        importlib.import_module("stario.testing.request")
-    assert "request.headers.set(name, value)" in str(caught[0].message)
-    assert "merge_headers" not in str(caught[0].message)
-
-
-@pytest.mark.parametrize("module", ["cookies", "encode"])
-def test_the_set_cookie_advice_names_morsels_from_lines(module: str) -> None:
-    import importlib
-
-    sys.modules.pop(f"stario.testing.{module}", None)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        mod = importlib.import_module(f"stario.testing.{module}")
-    with pytest.warns(DeprecationWarning, match="deprecated") as caught:
-        mod.parse_set_cookie_headers(["a=1"])
-    text = str(caught[-1].message)
-    assert "response.cookies" in text
-    assert "stario.cookies.morsels_from_lines" in text
-    assert "m.value for name, m in" in text
 
 
 def test_stario_cookies_does_not_expose_cookie_pair() -> None:

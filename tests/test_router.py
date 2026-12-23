@@ -5,8 +5,9 @@ import asyncio
 import pytest
 
 from stario.exceptions import StarioError
-from stario.http import Router, default_not_found, method_not_allowed_handler
+from stario.http import Router
 from stario.http.context import EMPTY_MATCH, Context, Match
+from stario.http.dispatch import default_not_found, method_not_allowed_handler
 from stario.http.route import EMPTY_ROUTE, Route
 from stario.http.writer import Writer
 from tests.helpers import DummyWriter, noop_handler, run_handler, track
@@ -311,19 +312,19 @@ class TestRouterUse:
     def test_use_applies_middleware_to_later_routes(self):
         calls: list[str] = []
         router = Router()
-        router.use("/", track(calls, "scope"))
+        router.use(track(calls, "global"))
         router.add(Route("GET", "/users"), noop_handler)
 
         handler, _, _ = router.find_handler("", "/users", "GET")
         run_handler(handler, "/users")
 
-        assert calls == ["scope"]
+        assert calls == ["global"]
 
     def test_use_after_routes_applies_to_them(self):
         calls: list[str] = []
         router = Router()
         router.add(Route("GET", "/users"), noop_handler)
-        router.use("/users", track(calls, "late"))
+        router.use(track(calls, "late"))
 
         handler, _, _ = router.find_handler("", "/users", "GET")
         run_handler(handler, "/users")
@@ -333,45 +334,46 @@ class TestRouterUse:
     def test_use_middleware_runs_in_registration_order(self):
         calls: list[str] = []
         router = Router()
-        router.use("/", track(calls, "mw1"), track(calls, "mw2"))
+        router.use(track(calls, "mw1"), track(calls, "mw2"))
         router.add(Route("GET", "/"), noop_handler)
         handler, _, _ = router.find_handler("", "/", "GET")
         run_handler(handler, "/")
         assert calls == ["mw1", "mw2"]
 
-    def test_nested_use_scopes_run_general_to_specific(self):
+    def test_nested_groups_run_outer_to_inner(self):
         calls: list[str] = []
         router = Router()
-        router.use("/", track(calls, "root"))
-        router.use("/users", track(calls, "users"))
-        router.add(Route("GET", "/users/panel"), noop_handler)
+        router.use(track(calls, "global"))
+        with router.group(track(calls, "outer")), router.group(track(calls, "inner")):
+            router.add(Route("GET", "/users/panel"), noop_handler)
         handler, _, _ = router.find_handler("", "/users/panel", "GET")
         run_handler(handler, "/users/panel")
-        assert calls == ["root", "users"]
+        assert calls == ["global", "outer", "inner"]
 
-    def test_route_middleware_runs_after_scope_middleware(self):
+    def test_route_middleware_runs_after_global_and_group_middleware(self):
         calls: list[str] = []
         router = Router()
-        router.use("/", track(calls, "scope"))
-        router.add(
-            Route("GET", "/"),
-            noop_handler,
-            middleware=[track(calls, "route")],
-        )
+        router.use(track(calls, "global"))
+        with router.group(track(calls, "group")):
+            router.add(
+                Route("GET", "/"),
+                noop_handler,
+                middleware=[track(calls, "route")],
+            )
         handler, _, _ = router.find_handler("", "/", "GET")
         run_handler(handler, "/")
-        assert calls == ["scope", "route"]
+        assert calls == ["global", "group", "route"]
 
-    def test_host_route_inherits_hostless_path_middleware(self):
+    def test_host_route_inherits_global_middleware(self):
         calls: list[str] = []
         router = Router()
-        router.use("/", track(calls, "root"))
-        router.use("/users", track(calls, "users"))
-        router.add(Route("GET //api.example.com/users"), noop_handler)
+        router.use(track(calls, "global"))
+        with router.group(track(calls, "users")):
+            router.add(Route("GET //api.example.com/users"), noop_handler)
 
         handler, _, _ = router.find_handler("api.example.com", "/users", "GET")
         run_handler(handler, "/users", host="api.example.com")
-        assert calls == ["root", "users"]
+        assert calls == ["global", "users"]
 
     def test_custom_not_found_on_host_branch_wins_over_hostless_miss(self):
         calls: list[str] = []

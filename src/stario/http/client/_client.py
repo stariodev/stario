@@ -12,6 +12,7 @@ from asyncio import get_running_loop
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import timedelta
+from math import isfinite
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urljoin, urlsplit
@@ -34,7 +35,6 @@ from stario.http.client._encode import (
 )
 from stario.http.client._errors import ClientError, ProtocolError
 from stario.http.client._models import Request, Response, origin_of
-from stario.http.client._transport import ClientMiddleware, Send, Transport, _keep
 from stario.http.client._url import (
     absolute_url,
     build_url,
@@ -44,6 +44,7 @@ from stario.http.client._url import (
 )
 from stario.http.headers import Headers
 from stario.http.sharing import bootstrap_loops
+from stario_cython.client import split_plain
 from stario_cython.exchange import (
     FREE_THREADED,
     Shared,
@@ -52,6 +53,14 @@ from stario_cython.exchange import (
     freeze_owned,
     new_shared,
 )
+
+if TYPE_CHECKING:
+    from stario.http.client._transport import ClientMiddleware, Send
+
+
+def _keep[T](value: T) -> T:
+    return value
+
 
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_REDIRECTS = 10
@@ -89,15 +98,62 @@ if TYPE_CHECKING:
         stall_timeout: float | None
         span: Any
 
+    class DeriveKeywords(TypedDict, total=False):
+        """The policy keywords `Client.derive` accepts."""
+
+        base_url: str
+        headers: HeaderMap | None
+        params: QueryParamInput | None
+        timeout: float | None
+        stall_timeout: float | None
+        follow_redirects: RedirectRule
+        max_redirects: int
+        cookies: bool | CookieStore | None
+        max_response_bytes: int | None
+        middleware: Sequence[ClientMiddleware]
+        transport: Send | None
+        shared: bool | None
+
 
 HOP_BODY_BYTES = 2048  # Go's maxBodySlurpSize
 _CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
 USER_AGENT = freeze(f"stario/{__version__}")
 
 
+def _check_timeout(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number greater than 0, or None.")
+    if not (isfinite(value) and value > 0):
+        raise ValueError(f"{name} must be a finite number greater than 0, or None.")
+    return value
+
+
+def _check_non_negative_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int 0 or more.")
+    if value < 0:
+        raise ValueError(f"{name} must be 0 or more.")
+    return value
+
+
+def _check_optional_non_negative_int(name: str, value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int 0 or more, or None.")
+    if value < 0:
+        raise ValueError(f"{name} must be 0 or more, or None.")
+    return value
+
+
 def _merge_headers(target: Headers, incoming: HeaderMap | None) -> None:
     """Merge fields into `target`; later values replace earlier ones for the same name."""
     if incoming is None:
+        return
+    if isinstance(incoming, Headers):
+        target.merge(incoming)
         return
     for name, value in incoming.items():
         target.set(name, value)
@@ -196,21 +252,42 @@ class Client(metaclass=Shared):
         self.params: tuple[tuple[str, str], ...] | None = (
             keep(tuple(expand_pairs(params))) if params is not None else None
         )
+        timeout = _check_timeout("timeout", timeout)
+        stall_timeout = _check_timeout("stall_timeout", stall_timeout)
+        max_redirects = _check_non_negative_int("max_redirects", max_redirects)
+        max_response_bytes = _check_optional_non_negative_int(
+            "max_response_bytes", max_response_bytes
+        )
         self.timeout = keep(timeout)
         self.stall_timeout = keep(stall_timeout)
         self.follow_redirects = follow_redirects
         self.max_redirects = keep(max_redirects)
-        self.cookies: CookieStore | None = (
-            (new_shared(CookieJar) if self._shared else CookieJar())
-            if cookies is True
-            else (None if cookies is None or cookies is False else cookies)
-        )
+        if cookies is True:
+            cookie_store: CookieStore | None = (
+                new_shared(CookieJar) if self._shared else CookieJar()
+            )
+        elif cookies is None or cookies is False:
+            cookie_store = None
+        else:
+            if not (
+                callable(getattr(cookies, "cookies_for", None))
+                and callable(getattr(cookies, "store", None))
+            ):
+                raise TypeError(
+                    "cookies= must be None, bool, CookieJar, or an object with "
+                    "cookies_for() and store() methods."
+                )
+            cookie_store = cookies
+        self.cookies: CookieStore | None = cookie_store
         self.max_response_bytes = keep(max_response_bytes)
         self.middleware: tuple[ClientMiddleware, ...] = keep(tuple(middleware))
         self._owns_transport = transport is None
-        self.transport: Send = (
-            transport if transport is not None else Transport(shared=self._shared)
-        )
+        if transport is not None:
+            self.transport: Send = transport
+        else:
+            from stario.http.client._transport import Transport
+
+            self.transport = Transport(shared=self._shared)
         # The in-memory pair never leaves the process: a secure channel. Its
         # module is not imported here (it loads the server), and a transport
         # cannot be an `AppTransport` while that module was never loaded.
@@ -240,16 +317,19 @@ class Client(metaclass=Shared):
             raise AttributeError(_fixed(name))
         object.__delattr__(self, name)
 
-    def derive(self, **changes: Any) -> Client:
+    def derive(self, **changes: Unpack[DeriveKeywords]) -> Client:
         """A client with other policy on the same transport (one set of connections).
 
         `shared` is decided again for the new client (by default: only in
         the bootstrap of a server with several worker loops), so a client
         derived per request is never made immortal.
         """
+        copied_headers = Headers()
+        for k, v in self._headers:
+            copied_headers.unsafe_add(k, v)
         settings: dict[str, Any] = {
             "base_url": self.base_url,
-            "headers": Headers({k: v for k, v in self._headers}),
+            "headers": copied_headers,
             "params": self.params,
             "timeout": self.timeout,
             "stall_timeout": self.stall_timeout,
@@ -281,14 +361,16 @@ class Client(metaclass=Shared):
     async def aclose(self) -> None:
         """Refuse new requests; close the transport if this client made it."""
         self._closed = True
-        if self._owns_transport and isinstance(self.transport, Transport):
-            await self.transport.aclose()
+        if self._owns_transport:
+            aclose = getattr(self.transport, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
     def __repr__(self) -> str:
         where = self.base_url or "(no base_url)"
-        transport = self.transport
-        if isinstance(transport, Transport):
-            loops, n_open, n_idle = transport.stats()
+        stats = getattr(self.transport, "stats", None)
+        if stats is not None:
+            loops, n_open, n_idle = stats()
             return f"<Client {where} loops={loops} connections={n_open} idle={n_idle}>"
         return f"<Client {where}>"
 
@@ -335,10 +417,14 @@ class Client(metaclass=Shared):
             self._url(url, (self.params, params)),
             headers=request_headers,
             content=body if body != b"" else None,
-            timeout=self.timeout if timeout is UNSET else timeout,
-            stall_timeout=self.stall_timeout
-            if stall_timeout is UNSET
-            else stall_timeout,
+            timeout=(
+                self.timeout if timeout is UNSET else _check_timeout("timeout", timeout)
+            ),
+            stall_timeout=(
+                self.stall_timeout
+                if stall_timeout is UNSET
+                else _check_timeout("stall_timeout", stall_timeout)
+            ),
             span=span,
         )
 
@@ -367,10 +453,6 @@ class Client(metaclass=Shared):
     def _secure(self, url: str) -> bool:
         return self._memory or url.startswith("https:")
 
-    # A caller's own `cookie` header is sent, with the jar's and the call's
-    # cookies after it (as Go does). TestClient keeps 5.x: it is replaced.
-    _keep_caller_cookie = True
-
     async def _hop(
         self, request: Request, cookies: dict[str, str], caller_cookie: str | None
     ) -> Response:
@@ -379,22 +461,45 @@ class Client(metaclass=Shared):
             if caller_cookie:
                 request.headers.set("cookie", caller_cookie)
             return await self.send(request)
-        parts = urlsplit(request.url)
-        host = parts.hostname or ""
+        plain = split_plain(request.url)
+        if plain is not None:
+            host = plain[1]
+            raw_target = plain[4]
+            q = raw_target.find(b"?")
+            path = (raw_target[:q] if q >= 0 else raw_target).decode("ascii") or "/"
+        else:
+            parts = urlsplit(request.url)
+            host = parts.hostname or ""
+            path = parts.path or "/"
         secure = self._secure(request.url)
-        merged: dict[str, str] = {}
+        pairs: list[tuple[str, str]] = []
         if self.cookies is not None:
-            merged.update(self.cookies.cookies_for(host, parts.path or "/", secure))
-        merged.update(cookies)
-        value = serialize_cookie_header(merged) if merged else ""
-        if caller_cookie and (self._keep_caller_cookie or not value):
+            jar_pairs = self.cookies.cookies_for(host, path, secure)
+            if cookies:
+                replaced: set[str] = set()
+                for name, val in jar_pairs:
+                    if name in cookies:
+                        if name not in replaced:
+                            pairs.append((name, cookies[name]))
+                            replaced.add(name)
+                    else:
+                        pairs.append((name, val))
+                for name, val in cookies.items():
+                    if name not in replaced:
+                        pairs.append((name, val))
+            else:
+                pairs.extend(jar_pairs)
+        elif cookies:
+            pairs.extend(cookies.items())
+        value = serialize_cookie_header(pairs) if pairs else ""
+        if caller_cookie:
             value = f"{caller_cookie}; {value}" if value else caller_cookie
         if value:
             request.headers.set("cookie", value)
         response = await self.send(request)
         if self.cookies is not None:
             self.cookies.store(
-                host, parts.path or "/", secure, response.headers.getlist("set-cookie")
+                host, path, secure, response.headers.getlist("set-cookie")
             )
         return response
 
@@ -414,7 +519,7 @@ class Client(metaclass=Shared):
         return origin_of(url) != origin_of(target)
 
     def _next_request(
-        self, request: Request, response: Response, call_headers: Headers
+        self, request: Request, response: Response, call_headers: Headers | None
     ) -> Request | None:
         """The request a redirect asks for, or None when the rules say stop.
 
@@ -449,8 +554,8 @@ class Client(metaclass=Shared):
                 content = None
         if content is not None and not isinstance(content, bytes):
             return None  # a streamed body cannot be sent again
-        headers = Headers()
         if self._leaves_origin(request.url, target):
+            headers = Headers()
             first = request.first_url or request.url
             if origin_of(target) == origin_of(first):
                 # Back at the origin the call started at: the client's
@@ -458,15 +563,12 @@ class Client(metaclass=Shared):
                 # first request (and as `bearer` adds its token again).
                 for name, value in self._headers:
                     headers.unsafe_add(name, value)
-                for name, _ in call_headers.unsafe_items():
-                    # The call's value replaces a default.
-                    headers.remove(name.decode("latin-1"))
-                for name, value in call_headers.unsafe_items():
-                    headers.unsafe_add(name, value)
+                if call_headers is not None:
+                    headers.merge(call_headers)
                 headers.remove("cookie")  # the call's cookies stayed behind
             else:
-                for name, value in call_headers.unsafe_items():
-                    headers.unsafe_add(name, value)
+                if call_headers is not None:
+                    headers.merge(call_headers)
                 for name in _CREDENTIAL_HEADERS:
                     headers.remove(name)
             content_type = request.headers.get("content-type")
@@ -474,8 +576,7 @@ class Client(metaclass=Shared):
                 headers.setdefault("content-type", content_type)
             headers.setdefault("user-agent", USER_AGENT)
         else:
-            for name, value in request.headers.unsafe_items():
-                headers.unsafe_add(name, value)
+            headers = request.headers.copy()
             headers.remove("cookie")  # set again for the new URL
         if content is None:
             headers.remove("content-type")
@@ -499,7 +600,7 @@ class Client(metaclass=Shared):
         request: Request,
         follow: RedirectRule,
         cookies: CookieMap | None,
-        call_headers: Headers,
+        call_headers: Headers | None,
         *,
         whole: bool,
     ) -> Response:
@@ -510,7 +611,11 @@ class Client(metaclass=Shared):
         # Cookies given for this call: sent with every hop on the same host,
         # updated by the responses' Set-Cookie, never stored.
         call_cookies = dict(cookies) if cookies else {}
-        caller_cookie = call_headers.get("cookie")
+        caller_cookie = (
+            ("; ".join(request.headers.getlist("cookie")) or None)
+            if "cookie" in request.headers
+            else None
+        )
         history: list[Response] = []
         response: Response | None = None
         try:
@@ -535,10 +640,7 @@ class Client(metaclass=Shared):
                     response.elapsed = timedelta(seconds=loop.time() - started)
                     return response
                 # The hop is read before the limit is checked, as Go does.
-                if self._slurp_hops:
-                    await self._slurp(response)
-                else:
-                    await self._read_whole(response)
+                await self._slurp(response)
                 response.elapsed = timedelta(seconds=loop.time() - started)
                 self._hop_read(response)
                 if len(history) >= self.max_redirects:
@@ -560,18 +662,11 @@ class Client(metaclass=Shared):
                 await response._abort()
             if exc.args:
                 raise
-            status = response.status_code if response is not None else "no headers"
-            raise TimeoutError(
-                f"No complete response within {request.timeout}s ({status} so far)."
-            ) from None
+            raise self._timeout_error(request, response) from None
         except BaseException:
             if response is not None:
                 await response._abort()
             raise
-
-    # A redirect hop's body is read up to 2 KiB, as Go does (client.go,
-    # maxBodySlurpSize). TestClient reads hops whole, as 5.9 did.
-    _slurp_hops = True
 
     async def _slurp(self, response: Response) -> None:
         """Read a hop's body if it ends within 2 KiB; else close the hop.
@@ -580,20 +675,19 @@ class Client(metaclass=Shared):
         content in `history` is then empty. A read that fails (`ProtocolError`)
         is ignored the same way.
         """
-        pieces: Any = response.iter_bytes()  # an async generator
+        if response._content is not None:
+            await response._finish()
+            return
         parts: list[bytes] = []
         size = 0
         try:
-            try:
-                async for piece in pieces:
-                    size += len(piece)
-                    if size > HOP_BODY_BYTES:
-                        response._content = b""
-                        await response.aclose()
-                        return
-                    parts.append(piece)
-            finally:
-                await pieces.aclose()
+            while (piece := await response._next_piece()) is not None:
+                size += len(piece)
+                if size > HOP_BODY_BYTES:
+                    response._content = b""
+                    await response.aclose()
+                    return
+                parts.append(piece)
         except ProtocolError:
             # As in Go, a hop body that is corrupt, cut short or not closed
             # with close_notify does not fail the call; only its connection
@@ -601,8 +695,16 @@ class Client(metaclass=Shared):
             response._content = b""
             await response._abort()
             return
-        response._content = b"".join(parts)
+        response._content = parts[0] if len(parts) == 1 else b"".join(parts)
         await response._finish()
+
+    def _timeout_error(
+        self, request: Request, response: Response | None
+    ) -> TimeoutError:
+        status = response.status_code if response is not None else "no headers"
+        return TimeoutError(
+            f"No complete response within {request.timeout}s ({status} so far)."
+        )
 
     def _hop_read(self, response: Response) -> None:
         """Hook: a redirect hop was read (`TestClient` records it)."""
@@ -779,9 +881,14 @@ class Client(metaclass=Shared):
             yield response
         except BaseException as exc:
             await response._abort()
+            formatted: TimeoutError | None = None
+            if isinstance(exc, TimeoutError) and not exc.args:
+                formatted = self._timeout_error(request, response)
             if step is not None:
-                step.exception(exc)
+                step.exception(formatted if formatted is not None else exc)
                 step.end()
+            if formatted is not None:
+                raise formatted from None
             raise
         await response.aclose()
         if step is not None:
@@ -836,11 +943,11 @@ def _small_value(value: Any) -> bool:
 def _freeze_layer(send: Any, inner: Any) -> None:
     """A middleware layer of a shared client: every loop calls it.
 
-    The function and its closure cells become immortal. What a cell holds
-    only when it is the layer below (`inner`) or a small immutable value:
-    a middleware may keep state in a `nonlocal` and rebind it later (a cache
-    it resets), and that state must stay free to go. Only objects this
-    thread made every reference to change (the owned rule).
+    `freeze_owned` immortalizes the newly built wrapper function and its
+    closure cells when this thread owns them with no shared or weakref flags.
+    What a cell holds is frozen only when it is the layer below (`inner`) or a
+    small immutable value: a middleware may keep state in a `nonlocal` and
+    rebind it later, and that state must stay free to go.
     """
     freeze_owned(send)
     for cell in getattr(send, "__closure__", None) or ():
@@ -939,8 +1046,10 @@ class _StreamBlock:
         return await self._block.__aexit__(exc_type, exc, tb)
 
 
-def _headers_of(headers: HeaderMap | None) -> Headers:
-    """The headers the caller passed on one call, as `Headers`."""
+def _headers_of(headers: HeaderMap | None) -> Headers | None:
+    """The headers the caller passed on one call, as `Headers` (or None)."""
+    if headers is None:
+        return None
     out = Headers()
     _merge_headers(out, headers)
     return out

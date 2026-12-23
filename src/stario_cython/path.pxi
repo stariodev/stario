@@ -222,7 +222,7 @@ cdef object decode_path_full(const char* p, Py_ssize_t n):
     if n > 512:
         buf = <char*>malloc(<size_t>n)
         if buf == NULL:
-            return None
+            raise MemoryError()
     try:
         w = _pct_decode_into(p, n, buf)
         if w < 0:
@@ -336,7 +336,6 @@ cdef object _ascii_lower_latin1(const char* s, Py_ssize_t n):
     cdef bint heap = False
     cdef Py_ssize_t i
     cdef unsigned char c
-    cdef object out
     if n <= 0:
         return ""
     if n <= 512:
@@ -344,32 +343,69 @@ cdef object _ascii_lower_latin1(const char* s, Py_ssize_t n):
     else:
         buf = <char*>malloc(<size_t>n)
         if buf == NULL:
-            return ""
+            raise MemoryError()
         heap = True
-    for i in range(n):
-        c = <unsigned char>s[i]
-        if 65 <= c <= 90:
-            c += 32
-        buf[i] = <char>c
-    out = PyUnicode_DecodeLatin1(buf, n, NULL)
-    if heap:
-        free(buf)
-    return out
+    try:
+        for i in range(n):
+            c = <unsigned char>s[i]
+            if 65 <= c <= 90:
+                c += 32
+            buf[i] = <char>c
+        return PyUnicode_DecodeLatin1(buf, n, NULL)
+    finally:
+        if heap:
+            free(buf)
 
 
-cdef object _host_without_port_raw(const char* s, Py_ssize_t n):
+cdef object _ascii_lower_utf8(const char* s, Py_ssize_t n):
+    """Lowercased ASCII copy of UTF-8 ``s`` as a Unicode string."""
+    cdef char stack[512]
+    cdef char* buf
+    cdef bint heap = False
+    cdef Py_ssize_t i
+    cdef unsigned char c
+    if n <= 0:
+        return ""
+    if n <= 512:
+        buf = stack
+    else:
+        buf = <char*>malloc(<size_t>n)
+        if buf == NULL:
+            raise MemoryError()
+        heap = True
+    try:
+        for i in range(n):
+            c = <unsigned char>s[i]
+            if 65 <= c <= 90:
+                c += 32
+            buf[i] = <char>c
+        return PyUnicode_DecodeUTF8(buf, n, NULL)
+    finally:
+        if heap:
+            free(buf)
+
+
+cdef void _host_without_port_span(
+    const char* s,
+    Py_ssize_t n,
+    Py_ssize_t* out_start,
+    Py_ssize_t* out_len,
+) noexcept:
     cdef Py_ssize_t start = 0
     cdef Py_ssize_t end = n
     cdef Py_ssize_t i
     cdef Py_ssize_t bracket_end
     cdef Py_ssize_t colon
     cdef Py_ssize_t rest
+    cdef Py_ssize_t m
     while start < end and _is_host_ws(s[start]):
         start += 1
     while end > start and _is_host_ws(s[end - 1]):
         end -= 1
     if start >= end:
-        return ""
+        out_start[0] = 0
+        out_len[0] = 0
+        return
 
     # IPv6 literal: the port only follows a closing "]".
     if s[start] == 91:
@@ -378,27 +414,31 @@ cdef object _host_without_port_raw(const char* s, Py_ssize_t n):
             if s[i] == 93:
                 bracket_end = i
                 break
-        if bracket_end < 0:
-            return _ascii_lower_latin1(s + start, end - start)
-        rest = bracket_end + 1
-        if rest < end and (
-            s[rest] != 58 or not _span_digits(s + rest + 1, end - rest - 1)
+        if bracket_end >= 0:
+            rest = bracket_end + 1
+            if rest == end or (
+                s[rest] == 58 and _span_digits(s + rest + 1, end - rest - 1)
+            ):
+                end = bracket_end + 1
+    else:
+        # host:port — strip the port only when everything after ':' is digits.
+        colon = -1
+        for i in range(end - 1, start - 1, -1):
+            if s[i] == 58:
+                colon = i
+                break
+        if (
+            colon > start
+            and _span_digits(s + colon + 1, end - colon - 1)
         ):
-            return _ascii_lower_latin1(s + start, end - start)
-        return _ascii_lower_latin1(s + start, bracket_end - start + 1)
+            end = colon
 
-    # host:port — strip the port only when everything after ':' is digits.
-    colon = -1
-    for i in range(end - 1, start - 1, -1):
-        if s[i] == 58:
-            colon = i
-            break
-    if (
-        colon > start
-        and _span_digits(s + colon + 1, end - colon - 1)
-    ):
-        return _ascii_lower_latin1(s + start, colon - start)
-    return _ascii_lower_latin1(s + start, end - start)
+    m = end - start
+    # ``example.com.`` (fully qualified) is the same host as ``example.com``.
+    if m > 1 and s[start + m - 1] == 46 and s[start + m - 2] != 46:
+        m -= 1
+    out_start[0] = start
+    out_len[0] = m
 
 
 cdef object _host_without_port_n(const char* s, Py_ssize_t n):
@@ -406,16 +446,16 @@ cdef object _host_without_port_n(const char* s, Py_ssize_t n):
 
     One trailing dot is dropped: ``example.com.`` names ``example.com``.
     """
-    cdef object host = _host_without_port_raw(s, n)
-    cdef Py_ssize_t m = len(host)
-    # ``example.com.`` (fully qualified) is the same host as ``example.com``.
-    if m > 1 and host[m - 1] == "." and host[m - 2] != ".":
-        return host[: m - 1]
-    return host
+    cdef Py_ssize_t start = 0
+    cdef Py_ssize_t m = 0
+    _host_without_port_span(s, n, &start, &m)
+    return _ascii_lower_latin1(s + start, m)
 
 
 cdef bytes _quote_path(object path):
     """Wire form of a decoded path (for ``Request(path=...)`` built by hand)."""
+    from urllib.parse import quote as _url_quote
+
     return _url_quote(path or "/", safe="/!$&'()*+,;=:@~").encode("ascii")
 
 
@@ -437,14 +477,17 @@ def canonical_request_path(raw):
     return 200, None
 
 
-def host_without_port(str host):
+def host_without_port(str host not None):
     """Lowercased Host value without a numeric port; IPv6 literals keep brackets.
 
     One trailing dot is dropped: ``example.com.`` names ``example.com``.
     """
     cdef Py_ssize_t n = 0
+    cdef Py_ssize_t start = 0
+    cdef Py_ssize_t m = 0
     cdef const char* p = PyUnicode_AsUTF8AndSize(host, &n)
-    return _host_without_port_n(p, n)
+    _host_without_port_span(p, n, &start, &m)
+    return _ascii_lower_utf8(p + start, m)
 
 
 def decode_request_path(raw):

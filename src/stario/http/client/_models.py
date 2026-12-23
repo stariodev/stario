@@ -10,7 +10,6 @@ from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Buffer
 from datetime import timedelta
 from functools import lru_cache
-from http import HTTPStatus
 from typing import Any, Protocol, Self
 from urllib.parse import urlsplit
 
@@ -24,6 +23,7 @@ from stario_cython.client import (
     DEFAULT_MAX_EVENT_BYTES,
     EventReader,
     EventTooLarge,
+    split_plain,
 )
 from stario_cython.codecs import BrotliDecoder, ZstdDecoder
 from stario_cython.exchange import freeze, freeze_code
@@ -111,6 +111,11 @@ class Request:
 
     @property
     def path(self) -> str:
+        plain = split_plain(self.url)
+        if plain is not None:
+            raw = plain[4]
+            q = raw.find(b"?")
+            return (raw[:q] if q >= 0 else raw).decode("ascii") or "/"
         return urlsplit(self.url).path or "/"
 
     @property
@@ -155,6 +160,9 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 def origin_of(url: str) -> tuple[str, str, int | None]:
     """The origin of a URL: scheme, host (lowercase) and port."""
+    plain = split_plain(url)
+    if plain is not None:
+        return (plain[0], plain[1], plain[2])
     parts = urlsplit(url)
     return (
         parts.scheme,
@@ -363,14 +371,11 @@ def _deflate_wbits(head: bytes) -> int:
 
 def encoding_of(headers: Headers) -> str | None:
     """The known `Content-Encoding` (gzip, deflate, br, zstd); None for identity or unknown ones."""
-    encoding = (headers.get("content-encoding") or "").strip().lower()
+    values = headers.getlist("content-encoding")
+    if len(values) != 1:
+        return None
+    encoding = values[0].strip().lower()
     return encoding if encoding in ("gzip", "deflate", "br", "zstd") else None
-
-
-def decoder_for(headers: Headers) -> _Decoder | None:
-    """A decoder for a known `Content-Encoding`; None for identity or unknown ones."""
-    encoding = encoding_of(headers)
-    return _Decoder(encoding) if encoding is not None else None
 
 
 class Response:
@@ -425,7 +430,6 @@ class Response:
         http_version: str = "HTTP/1.1",
         body: Body | None = None,
         content: bytes | None = None,
-        keep_encoding: bool = False,
     ) -> None:
         self.status_code = status_code
         self.headers = headers
@@ -439,7 +443,6 @@ class Response:
         # have a body (not HEAD, 204 or 304): the body is decoded, so the two
         # headers that described the encoded body go (as in Go). The decoder
         # itself is built at the first body byte, so an empty body never fails.
-        # `keep_encoding`: TestClient keeps the 5.9 headers.
         if (
             body is not None
             and request.method != "HEAD"
@@ -448,9 +451,8 @@ class Response:
             encoding = encoding_of(headers)
             if encoding is not None:
                 self.decoded_from = encoding
-                if not keep_encoding:
-                    headers.remove("content-encoding")
-                    headers.remove("content-length")
+                headers.remove("content-encoding")
+                headers.remove("content-length")
 
     def _start_body(
         self,
@@ -477,9 +479,9 @@ class Response:
         # Read but not yet handed out: a reader that stops and starts again
         # loses nothing (input the decoder holds, a partial event or line).
         self._events: EventReader | None = None
-        self._lines: list[str] = []  # the pieces of the line not yet ended
+        self._lines: list[str] | None = None  # the pieces of the line not yet ended
         self._line_length = 0  # their characters
-        self._line_queue: deque[str] = deque()  # whole lines not yet handed out
+        self._line_queue: deque[str] | None = None  # whole lines not yet handed out
         self._lines_decoder: codecs.IncrementalDecoder | None = None
 
     # -- the body -------------------------------------------------------------
@@ -501,9 +503,11 @@ class Response:
         return self._content
 
     async def _read(self, limit: int | None) -> bytes:
+        if self._content is not None:
+            return self._content
         parts: list[bytes] = []
         size = 0
-        async for piece in self.iter_bytes():
+        while (piece := await self._next_piece()) is not None:
             size += len(piece)
             if limit is not None and size > limit:
                 raise ResponseTooLarge(
@@ -513,7 +517,9 @@ class Response:
                     help_text="Raise max_response_bytes, or read it with client.stream().",
                 )
             parts.append(piece)
-        return b"".join(parts)
+        if not parts:
+            return b""
+        return parts[0] if len(parts) == 1 else b"".join(parts)
 
     async def iter_bytes(self) -> AsyncIterator[bytes]:
         """Yield the body as it arrives, decoded.
@@ -531,55 +537,61 @@ class Response:
     async def _next_piece(self) -> bytes | None:
         """The next decoded piece of the body, or None at its end."""
         self._check_loop()  # before the decoder or `_reading` is touched
-        while True:
-            decoder = self._decoder
-            if decoder is not None and decoder.has_work:
-                # Decoding without waiting for input: let the loop run, and
-                # hold the deadline, at least once per YIELD_EVERY bytes.
-                self._unyielded += DECODE_PIECE
-                if self._unyielded >= YIELD_EVERY:
-                    self._unyielded = 0
-                    await sleep(0)
-                    if self._deadline is not None and (
-                        get_running_loop().time() >= self._deadline
-                    ):
-                        raise TimeoutError
-                if piece := decoder.step():
-                    return piece
-                continue
-            self._unyielded = 0
-            if self._ended:
-                return None
-            if self._closed or self._body is None:
-                raise ClientError("The response was closed before its body was read.")
-            if self._reading:
-                raise ClientError(
-                    "Another reader is already waiting on this response body.",
-                    help_text="Read a response from one task at a time.",
-                )
-            self._reading = True
-            try:
+        if self._reading:
+            raise ClientError(
+                "Another reader is already waiting on this response body.",
+                help_text="Read a response from one task at a time.",
+            )
+        self._reading = True
+        try:
+            while True:
+                decoder = self._decoder
+                if decoder is not None and decoder.has_work:
+                    # Decoding without waiting for input: let the loop run, and
+                    # hold the deadline, at least once per YIELD_EVERY bytes.
+                    self._unyielded += DECODE_PIECE
+                    if self._unyielded >= YIELD_EVERY:
+                        self._unyielded = 0
+                        await sleep(0)
+                        if self._deadline is not None and (
+                            get_running_loop().time() >= self._deadline
+                        ):
+                            raise TimeoutError
+                        if self._closed:
+                            raise ClientError(
+                                "The response was closed before its body was read."
+                            )
+                    if piece := decoder.step():
+                        return piece
+                    continue
+                self._unyielded = 0
+                if self._ended:
+                    return None
+                if self._closed or self._body is None:
+                    raise ClientError(
+                        "The response was closed before its body was read."
+                    )
                 raw = await self._body.next_chunk(self._deadline, self._idle)
-            finally:
-                self._reading = False
-            if raw is None:
-                self._ended = True
-                if decoder is not None:
-                    self._decoder = None
-                    decoder.end()
-                continue
-            if not raw:
-                continue
-            if not self._decided:
-                # Decided at the first body byte: an empty body is never decoded.
-                encoding = self.decoded_from
-                self._decoder = decoder = (
-                    _Decoder(encoding) if encoding is not None else None
-                )
-                self._decided = True
-            if decoder is None:
-                return raw
-            decoder.push(raw)
+                if raw is None:
+                    self._ended = True
+                    if decoder is not None:
+                        self._decoder = None
+                        decoder.end()
+                    continue
+                if not raw:
+                    continue
+                if not self._decided:
+                    # Decided at the first body byte: an empty body is never decoded.
+                    encoding = self.decoded_from
+                    self._decoder = decoder = (
+                        _Decoder(encoding) if encoding is not None else None
+                    )
+                    self._decided = True
+                if decoder is None:
+                    return raw
+                decoder.push(raw)
+        finally:
+            self._reading = False
 
     async def iter_lines(
         self, *, max_line_length: int = MAX_LINE_LENGTH
@@ -602,6 +614,10 @@ class Response:
                 yield line.removesuffix("\r")
             return
         queue = self._line_queue
+        if queue is None:
+            queue = self._line_queue = deque()
+        if self._lines is None:
+            self._lines = []
         while True:
             self._check_loop()  # before the buffered lines are touched
             if self._lines_decoder is None:
@@ -771,6 +787,8 @@ class Response:
 
     @property
     def reason_phrase(self) -> str:
+        from http import HTTPStatus
+
         try:
             return HTTPStatus(self.status_code).phrase
         except ValueError:

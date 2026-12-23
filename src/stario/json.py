@@ -12,118 +12,27 @@ functions must be safe to call from any thread.
 import json as json_module
 import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Protocol, cast, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    cast,
+    overload,
+)
 
-from stario._deprecate import warn_deprecated
+from stario.exceptions import RequestBodyError
 
 if TYPE_CHECKING:
-    from typing_extensions import deprecated
-else:
-    # The decorator only informs type checkers. Runtime warnings are explicit
-    # warn_deprecated calls, so warnings.deprecated would warn a second time.
-    def deprecated(message: str, /) -> Callable[[Any], Any]:
-        def decorator(obj: Any) -> Any:
-            return obj
+    from stario.http.request import Request
 
-        return decorator
-
-
-type JsonDefault = Callable[[object], object]
 type JsonScalar = str | int | float | bool | None
-type JsonValue = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
+type JsonValue = JsonScalar | list[JsonValue] | dict[str, JsonValue]
 type JsonEncode = Callable[[Any], str | bytes]
 type JsonDecode = Callable[[str | bytes | bytearray], Any]
 
-
-@deprecated(
-    "JsonCodec is deprecated: pass two functions to set_codec instead, "
-    "set_codec(encode, decode). Removed in 6.0."
-)
-class JsonCodec(Protocol):
-    """Serialize JSON as text or UTF-8 bytes and parse bytes or text.
-
-    Deprecated. `set_codec` takes two functions now; see `JsonEncode` and
-    `JsonDecode`. The methods below are the contract a codec object had:
-
-    `dumps(value).encode("utf-8")` and `dumps_bytes(value)` must be identical.
-    Both forms must contain one compact RFC 8259 JSON value without a byte-order
-    mark or formatting line breaks.
-
-    Stario forwards `default`, but each backend decides which native types it
-    handles before calling that function. Dump methods must raise `TypeError` or
-    `ValueError` when serialization fails. `loads` must raise `ValueError` when
-    the input is not valid JSON.
-    """
-
-    def dumps(
-        self,
-        value: object,
-        /,
-        *,
-        default: JsonDefault | None = None,
-    ) -> str: ...
-
-    def dumps_bytes(
-        self,
-        value: object,
-        /,
-        *,
-        default: JsonDefault | None = None,
-    ) -> bytes: ...
-
-    def loads(self, data: str | bytes | bytearray, /) -> object: ...
-
-
-@deprecated(
-    "StdlibJsonCodec is deprecated: stario.json uses the standard library by "
-    "default, so no set_codec call is needed. Removed in 6.0."
-)
-class StdlibJsonCodec:
-    """Compact UTF-8 JSON implemented with the Python standard library."""
-
-    __slots__ = ()
-
-    def __init__(self) -> None:
-        warn_deprecated(
-            "StdlibJsonCodec is deprecated: stario.json uses the standard "
-            "library by default. Removed in 6.0."
-        )
-
-    def dumps(
-        self,
-        value: object,
-        /,
-        *,
-        default: JsonDefault | None = None,
-    ) -> str:
-        return json_module.dumps(
-            value,
-            allow_nan=False,
-            default=default,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-
-    def dumps_bytes(
-        self,
-        value: object,
-        /,
-        *,
-        default: JsonDefault | None = None,
-    ) -> bytes:
-        return self.dumps(value, default=default).encode("utf-8")
-
-    def loads(self, data: str | bytes | bytearray, /) -> object:
-        return json_module.loads(data)
-
-
-_STDLIB_ENCODER = json_module.JSONEncoder(
-    allow_nan=False, ensure_ascii=False, separators=(",", ":")
-)
 # The GIL is off (a free-threaded build that kept it off), read without
 # `sysconfig`, which costs a process 0.3 MB. A build that turns the GIL back
 # on never turns it off again, so the shared encoder stays safe there.
-if not getattr(sys, "_is_gil_enabled", lambda: True)():
+if not sys._is_gil_enabled():
     # Free-threaded: one shared encoder would have its refcount written by
     # every thread on every call. An encoder per call scales.
     def _stdlib_encode(value: Any, /) -> str:
@@ -134,118 +43,53 @@ if not getattr(sys, "_is_gil_enabled", lambda: True)():
 else:
     # One shared encoder: `json.dumps` with these options builds a
     # JSONEncoder on every call, and `encode()` keeps no state between calls.
+    _STDLIB_ENCODER = json_module.JSONEncoder(
+        allow_nan=False, ensure_ascii=False, separators=(",", ":")
+    )
     _stdlib_encode = _STDLIB_ENCODER.encode
 
 
-def _stdlib_default_encode(value: Any, default: JsonDefault, /) -> str:
-    return json_module.dumps(
-        value,
-        allow_nan=False,
-        default=default,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+def _reject_constant(constant: str, /) -> Any:
+    raise ValueError(f"Invalid JSON constant: {constant}")
 
 
-_encode: JsonEncode = _stdlib_encode
-_decode: JsonDecode = json_module.loads
-_legacy: JsonCodec | None = None
+def _stdlib_decode(data: str | bytes | bytearray, /) -> Any:
+    return json_module.loads(data, parse_constant=_reject_constant)
 
 
-@overload
-def set_codec(encode: JsonEncode, decode: JsonDecode, /) -> None: ...
+_STDLIB_CODEC: tuple[JsonEncode, JsonDecode] = (_stdlib_encode, _stdlib_decode)
+_codec: tuple[JsonEncode, JsonDecode] = _STDLIB_CODEC
 
 
-@overload
-@deprecated("Pass two functions instead: set_codec(orjson.dumps, orjson.loads)")
-def set_codec(codec: JsonCodec, /) -> None: ...
+def _is_stdlib_codec() -> bool:
+    """True while `stario.json` encodes with its standard-library default."""
+    return _codec[0] is _stdlib_encode
 
 
-def set_codec(encode: object, decode: object = None, /) -> None:
+def set_codec(encode: JsonEncode, decode: JsonDecode, /) -> None:
     """Replace the codec used by later JSON operations.
 
     Pass the library's own functions: `set_codec(orjson.dumps, orjson.loads)`.
     The encode callable may return text or bytes; Stario converts once where it
-    needs the other form. The assignment is not synchronized with active work:
-    values already serialized and operations already using the previous codec
-    do not change.
-
-    Passing a codec object with `dumps_bytes` and `loads` is deprecated and
-    will be removed in 6.0.
+    needs the other form. The assignment is atomic as a pair; values already
+    serialized and operations already using the previous codec do not change.
     """
-    global _encode, _decode, _legacy
-    if decode is not None:
-        if not callable(encode) or not callable(decode):
-            raise TypeError("set_codec(encode, decode) takes two callables")
-        _encode = cast(JsonEncode, encode)
-        _decode = cast(JsonDecode, decode)
-        _legacy = None
-        return
-    if hasattr(encode, "dumps_bytes") and hasattr(encode, "loads"):
-        warn_deprecated(
-            "Passing a codec object to set_codec is deprecated: pass two "
-            "functions instead, for example "
-            "set_codec(orjson.dumps, orjson.loads). Removed in 6.0."
-        )
-        codec = cast(JsonCodec, encode)
-        _encode = codec.dumps_bytes
-        _decode = codec.loads
-        _legacy = codec
-        return
-    raise TypeError(
-        "set_codec(encode, decode) takes two callables; "
-        "a codec object argument is deprecated"
-    )
+    global _codec
+    if not callable(encode) or not callable(decode):
+        raise TypeError("set_codec(encode, decode) takes two callables")
+    _codec = (encode, decode)
 
 
-@overload
-def dumps(value: object, /) -> str: ...
-
-
-@overload
-@deprecated(
-    "default= is deprecated; serialize custom types before encoding. Removed in 6.0."
-)
-def dumps(value: object, /, *, default: JsonDefault) -> str: ...
-
-
-def dumps(value: object, /, *, default: JsonDefault | None = None) -> str:
+def dumps(value: object, /) -> str:
     """Serialize a value as compact JSON text."""
-    if default is None:
-        out = _encode(value)
-        return out if type(out) is str else cast(bytes, out).decode()
-    warn_deprecated(
-        "default= on stario.json.dumps is deprecated and only applies to the "
-        "standard library encoder. Removed in 6.0."
-    )
-    if _legacy is not None:
-        return _legacy.dumps(value, default=default)
-    return _stdlib_default_encode(value, default)
+    out = _codec[0](value)
+    return out if isinstance(out, str) else out.decode()
 
 
-@overload
-def dumps_bytes(value: object, /) -> bytes: ...
-
-
-@overload
-@deprecated(
-    "default= is deprecated; serialize custom types before encoding. Removed in 6.0."
-)
-def dumps_bytes(value: object, /, *, default: JsonDefault) -> bytes: ...
-
-
-def dumps_bytes(value: object, /, *, default: JsonDefault | None = None) -> bytes:
+def dumps_bytes(value: object, /) -> bytes:
     """Serialize a value as compact UTF-8 JSON bytes."""
-    if default is None:
-        out = _encode(value)
-        return out if type(out) is bytes else cast(str, out).encode()
-    warn_deprecated(
-        "default= on stario.json.dumps_bytes is deprecated and only applies "
-        "to the standard library encoder. Removed in 6.0."
-    )
-    if _legacy is not None:
-        return _legacy.dumps_bytes(value, default=default)
-    return _stdlib_default_encode(value, default).encode()
+    out = _codec[0](value)
+    return out if isinstance(out, bytes) else out.encode()
 
 
 def dumps_script(value: object, /) -> str:
@@ -284,21 +128,98 @@ def dumps_script(value: object, /) -> str:
 
 
 def loads(data: str | bytes | bytearray, /) -> object:
-    """Parse JSON text, bytes, or a byte array into Python values."""
-    return _decode(data)
+    """Parse JSON text, bytes, or a byte array into Python values.
+
+    Follows RFC 8259 by default: `NaN`, `Infinity`, and `-Infinity` raise
+    `ValueError`.
+    """
+    return _codec[1](data)
+
+
+def _check_json_content_type(req: Request) -> None:
+    raw = req.headers.unsafe_get(b"content-type")
+    if not raw or not raw.strip():
+        return
+    media = raw.split(b";", 1)[0].strip().lower()
+    if media == b"application/json":
+        return
+    if media.endswith(b"+json") and len(media.split()) == 1:
+        type_part, sep, sub_part = media.partition(b"/")
+        if sep and type_part and b"/" not in sub_part and len(sub_part) > 5:
+            return
+    raise RequestBodyError(415, "Unsupported Media Type: expected application/json")
+
+
+@overload
+async def read_json(req: Request, *, max_size: int | None = None) -> JsonValue: ...
+
+
+@overload
+async def read_json[T](
+    req: Request, schema: type[T], *, max_size: int | None = None
+) -> T: ...
+
+
+async def read_json(
+    req: Request, schema: type[Any] | None = None, *, max_size: int | None = None
+) -> Any:
+    """Read and parse a JSON request body, optionally checking a `TypedDict` schema.
+
+    When `schema` is given, Stario validates the top level of the JSON object:
+    - every required key must be present (honoring `total=False`, `Required`,
+      and `NotRequired`);
+    - values of `str`, `int`, `float`, `bool`, `None`, `Literal[...]`, and
+      unions of those must match their declared JSON type (`int` passes for
+      `float`; non-finite floats are rejected; `bool` does not pass for `int`);
+    - lists, nested objects, unsupported types, and extra keys not named by
+      `schema` pass through unchecked.
+
+    Raises `RequestBodyError`:
+    - `415` when `Content-Type` is present and not JSON (`application/json` or
+      `*/*+json`);
+    - `413` when the body exceeds `max_size` (or `RequestPolicy.max_body_bytes`);
+    - `408` when the upload stalls;
+    - `400` when the body is empty, invalid JSON, too deeply nested, or does not
+      match `schema`.
+    """
+    check_schema = None
+    if schema is not None:
+        from stario._json_schema import (
+            check_typeddict_schema,
+            ensure_typeddict_schema,
+        )
+
+        ensure_typeddict_schema(schema, caller="read_json")
+        check_schema = check_typeddict_schema
+    _check_json_content_type(req)
+    raw = await req.body(max_size=max_size)
+    if not raw:
+        raise RequestBodyError(400, "Empty JSON request body")
+    try:
+        value = loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise RequestBodyError(400, "Invalid JSON request body") from exc
+    if schema is not None and check_schema is not None:
+        if not isinstance(value, dict):
+            raise RequestBodyError(400, "Expected JSON object")
+        check_schema(
+            cast(dict[str, Any], value),
+            schema,
+            missing_label="JSON fields",
+            invalid_label="JSON field",
+        )
+    return value
 
 
 __all__ = [
-    "JsonCodec",
     "JsonDecode",
-    "JsonDefault",
     "JsonEncode",
     "JsonScalar",
     "JsonValue",
-    "StdlibJsonCodec",
     "dumps",
     "dumps_bytes",
     "dumps_script",
     "loads",
+    "read_json",
     "set_codec",
 ]

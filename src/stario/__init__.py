@@ -7,12 +7,13 @@ The root carries the names a handler file needs:
 from stario import App, Context, Route, Span, Writer, h
 ```
 
-- **Per-handler:** `App`, `Context`, `Writer`, `Route`, `h`, `classes`
+- **Per-handler:** `App`, `Context`, `Writer`, `Route`, `Match`, `StateKey`, `read_json`, `h`, `classes`
+- **Routing / inspection:** `RouteEntry`, `Handler`, `Middleware`
 - **Markup:** `HtmlElement` (annotations), `SafeString`, `baked`, `render`
-- **Control flow:** `RedirectException`, `catch_errors` middleware (`stario.http.middleware`)
+- **Error mapping:** `catch_errors` middleware (`stario.http.middleware`)
 - **Bootstrap / filesystem:** `Assets`, `Files`, `Span`
 - **Process:** `serve` — async HTTP server; wrap with `asyncio.run` or `uvloop.run`; `ServerConfig`
-- **Middleware / realtime:** `Handler`, `Middleware`, `Relay`
+- **Realtime:** `Relay`
 - **Types:** `JsonValue`
 - **Outside calls:** `Client`, `Transport`
 
@@ -25,39 +26,13 @@ Other feature areas stay in their modules: `stario.datastar` (`at`, `data`,
 `Attrs`), `stario.cookies`, `stario.forms`, and `stario.http` (`Router`,
 `Headers`, `run_app`).
 
-Register endpoints on `App` with `app.add(Route("GET /"), home)`. Scope middleware
-with `app.use("/api", mw)` on a path prefix.
+Register endpoints on `App` with `app.add(Route("GET /"), home)`. Attach global
+middleware with `app.use(mw)` and group routes explicitly with
+`with app.group(mw):`.
 """
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from stario.exceptions import RedirectException
-    from stario.filesystem import Assets, Files
-    from stario.http.app import App
-    from stario.http.client import Client, Transport
-    from stario.http.config import ServerConfig
-    from stario.http.context import Context, Handler, Match, Middleware
-    from stario.http.route import Route
-    from stario.http.server import serve
-    from stario.http.writer import Writer
-    from stario.json import JsonValue
-    from stario.markup import HtmlElement, SafeString, baked, classes, render
-    from stario.markup import html as h
-    from stario.relay import Relay
-    from stario.telemetry import Span
-
-    from . import (  # noqa: F401  (submodules, as attributes)
-        _env,
-        exceptions,
-        filesystem,
-        http,
-        json,
-        markup,
-        relay,
-        telemetry,
-    )
-
+# Type-checker declarations live in `__init__.pyi` so `import stario` does not
+# import `typing` (~0.46 MB traced on Python 3.14).
 
 # -- the version --------------------------------------------------------------
 # Read from the installed metadata when stario is imported, as before, but
@@ -122,7 +97,6 @@ del _installed_version
 # imports nothing from the package; the first name loads through
 # `stario._lazy.load`.
 _LAZY = {
-    "RedirectException": ("stario.exceptions", "RedirectException"),
     "Assets": ("stario.filesystem", "Assets"),
     "Files": ("stario.filesystem", "Files"),
     "App": ("stario.http.app", "App"),
@@ -133,10 +107,13 @@ _LAZY = {
     "Handler": ("stario.http.context", "Handler"),
     "Match": ("stario.http.context", "Match"),
     "Middleware": ("stario.http.context", "Middleware"),
+    "StateKey": ("stario.http.context", "StateKey"),
+    "RouteEntry": ("stario.http.dispatch", "RouteEntry"),
     "Route": ("stario.http.route", "Route"),
     "serve": ("stario.http.server", "serve"),
     "Writer": ("stario.http.writer", "Writer"),
     "JsonValue": ("stario.json", "JsonValue"),
+    "read_json": ("stario.json", "read_json"),
     "HtmlElement": ("stario.markup", "HtmlElement"),
     "SafeString": ("stario.markup", "SafeString"),
     "baked": ("stario.markup", "baked"),
@@ -149,7 +126,6 @@ _LAZY = {
 # The submodules that `import stario` loaded before every name became lazy,
 # so `import stario; stario.http.Router` keeps working.
 for _sub in (
-    "_env",
     "exceptions",
     "filesystem",
     "http",
@@ -162,19 +138,17 @@ for _sub in (
 del _sub
 
 
-if not TYPE_CHECKING:  # type checkers read the names above, not this
+def __getattr__(name: str):
+    try:
+        module, attribute = _LAZY[name]
+    except KeyError:
+        raise AttributeError(f"module 'stario' has no attribute {name!r}") from None
+    # Imported here, at the first name, not when stario loads.
+    from stario._lazy import load
 
-    def __getattr__(name: str):
-        try:
-            module, attribute = _LAZY[name]
-        except KeyError:
-            raise AttributeError(f"module 'stario' has no attribute {name!r}") from None
-        # Imported here, at the first name, not when stario loads.
-        from stario._lazy import load
-
-        value = load("stario", name, module, attribute)
-        globals()[name] = value
-        return value
+    value = load("stario", name, module, attribute)
+    globals()[name] = value
+    return value
 
 
 def __dir__() -> list[str]:
@@ -192,18 +166,20 @@ __all__ = [
     "JsonValue",
     "Match",
     "Middleware",
-    "RedirectException",
     "Relay",
     "Route",
+    "RouteEntry",
     "SafeString",
     "ServerConfig",
     "Span",
+    "StateKey",
     "Transport",
     "Writer",
     "__version__",
     "baked",
     "classes",
     "h",
+    "read_json",
     "render",
     "serve",
 ]

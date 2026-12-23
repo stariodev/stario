@@ -1,4 +1,4 @@
-# cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, freethreading_compatible=True
+# cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, auto_pickle=False, freethreading_compatible=True
 """Pooled request/response state, plus the ``c`` / ``w`` given to one handler.
 
 Socket and parsing live in ``protocol``. ``Request`` is built only if the
@@ -16,11 +16,8 @@ metaclass): the server already loads this module, the client too.
 cimport cython
 
 import asyncio
-import http
-import os.path as _os_path
+import logging as _logging
 import threading as _threading
-import warnings as _warnings
-from urllib.parse import quote as _url_quote
 
 from libc.stddef cimport size_t
 from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
@@ -37,10 +34,12 @@ from cpython.bytes cimport (
     PyBytes_FromStringAndSize,
     PyBytes_GET_SIZE,
 )
-from cpython.list cimport PyList_GET_SIZE
+from cpython.list cimport PyList_GET_ITEM, PyList_GET_SIZE
 from cpython.buffer cimport PyBUF_SIMPLE, PyBuffer_Release, PyObject_GetBuffer
 from cpython.exc cimport PyErr_Clear
 from cpython.mem cimport PyMem_Free, PyMem_Malloc, PyMem_Realloc
+from cpython.pycapsule cimport PyCapsule_Import
+from cpython.ref cimport PyObject, Py_DECREF
 from cpython.unicode cimport (
     PyUnicode_AsUTF8AndSize,
     PyUnicode_AsUTF8String,
@@ -56,33 +55,35 @@ from stario.exceptions import (
     StarioError,
     StarioRuntime,
 )
-from stario.http.compression import (
-    DEFAULT_BROTLI_LEVEL,
-    DEFAULT_GZIP_LEVEL,
-    DEFAULT_MIN_SIZE,
-    DEFAULT_ZSTD_LEVEL,
-    content_type_is_compressible,
-)
-import stario.exceptions as _stario_exceptions
 
 from stario_cython.compression_buf cimport (
+    STARIO_CODECS_CAPSULE_NAME,
     StarioBrotli,
+    StarioCodecsAPI,
     StarioGzip,
     StarioZstd,
-    stario_brotli_block_borrowed,
-    stario_brotli_acquire,
-    stario_brotli_compress_borrowed,
-    stario_brotli_finish_borrowed,
-    stario_brotli_release,
-    stario_gzip_block_borrowed,
-    stario_gzip_acquire,
-    stario_gzip_finish_borrowed,
-    stario_gzip_release,
-    stario_zstd_block_borrowed,
-    stario_zstd_acquire,
-    stario_zstd_finish_borrowed,
-    stario_zstd_release,
 )
+
+cdef extern from "stario_immortal.h":
+    int STARIO_FREE_THREADED
+    int stario_is_immortal(PyObject* op)
+    int stario_immortalize(PyObject* op)
+    int stario_immortalize_owned(PyObject* op)
+    object stario_shared_str(object s)
+
+cdef extern from "Python.h":
+    Py_ssize_t PY_SSIZE_T_MAX
+
+cdef enum:
+    DEFAULT_MIN_SIZE = 512
+    DEFAULT_ZSTD_LEVEL = 3
+    DEFAULT_BROTLI_LEVEL = 4
+    DEFAULT_GZIP_LEVEL = 1
+
+cdef const StarioCodecsAPI* _codecs_api = NULL
+cdef object _codecs_mod = None
+cdef object _log = _logging.getLogger(__name__)
+
 include "headers.pxi"
 include "path.pxi"
 include "query.pxi"
@@ -92,17 +93,18 @@ include "router.pxi"
 # Names from the server's Python modules, bound by `bind_server_names()` when
 # an `AppState` (an `App`) or a `RequestExchange` is made: at startup, on the
 # thread that builds the app, before any worker loop runs. The client imports
-# this module for `Headers` and `Ticked`, and so does not load the server's
-# handler, telemetry and redirect code. `router.pxi` binds its names the
-# same way.
+# this module for `Headers`, `Ticked`, and `Connections`, and so does not load
+# the server's handler, telemetry, redirect, or codecs modules.
 cdef object _asyncio_sleep = asyncio.sleep
 cdef object EMPTY_MATCH = None
+cdef object _STATE_KEY_CLS = None
 cdef object _Alive = None
 cdef object on_handler_done = None
 cdef object normalized_location = None
 cdef object _json_dumps_bytes = None
 cdef object _finish_request_span = None
 cdef object _NoOpTracer = None
+cdef list _STATUS_LINES = None
 # Set (release store) after every name above is written; read with an
 # acquire load, so a thread that sees it set also sees the names. Binding
 # runs once, under the lock, whichever threads make their first App at once.
@@ -111,20 +113,38 @@ cdef object _server_names_lock = _threading.Lock()
 
 
 cdef int bind_server_names() except -1:
-    global EMPTY_MATCH, _Alive, on_handler_done, normalized_location
+    global EMPTY_MATCH, _STATE_KEY_CLS, _Alive, on_handler_done, normalized_location
     global _json_dumps_bytes, _finish_request_span, _NoOpTracer
+    global _codecs_api, _codecs_mod, _STATUS_LINES
+    cdef const StarioCodecsAPI* api
     if stario_flag_get(&_server_names_bound):
         return 0
     with _server_names_lock:
         if stario_flag_get(&_server_names_bound):
             return 0
-        from stario.http.context import EMPTY_MATCH as empty_match, _Alive as alive
+        from stario.http.context import (
+            EMPTY_MATCH as empty_match,
+            StateKey as state_key_cls,
+            _Alive as alive,
+        )
         from stario.http.invoke import finish_request_span, on_handler_done as done
         from stario.http.redirect import normalized_location as location
         from stario.json import dumps_bytes
         from stario.telemetry.noop import NoOpTracer
+        import stario_cython.codecs as codecs_mod
 
+        api = <const StarioCodecsAPI*>PyCapsule_Import(STARIO_CODECS_CAPSULE_NAME, 0)
+        if api == NULL:
+            return -1
+        if api.struct_size != sizeof(StarioCodecsAPI):
+            raise RuntimeError(
+                "stario_cython.codecs C API mismatch; rebuild Cython extensions"
+            )
+        _codecs_mod = codecs_mod
+        _codecs_api = api
+        _STATUS_LINES = _build_status_lines()
         EMPTY_MATCH = empty_match
+        _STATE_KEY_CLS = state_key_cls
         _Alive = alive
         on_handler_done = done
         normalized_location = location
@@ -145,24 +165,8 @@ cdef object server_noop_tracer():
 
 # Lazily bound on first w.html() call — stario.markup is heavier than the
 # imports above, and text/json/redirect/empty do not need it.
-_markup_render = None
-
-
-# Warnings point at the first frame outside the stario package.
-_STARIO_DIR = _os_path.dirname(_os_path.abspath(_stario_exceptions.__file__))
-
-
-def _warn_html_str(where):
-    """5.8 sent a plain `str` given to `w.html` or `patch_elements` as HTML.
-    It still does, and warns: a `str` is text everywhere else in Stario."""
-    _warnings.warn(
-        f"{where}(str) is deprecated: a str is text everywhere else in "
-        "Stario (h.Div(s) escapes it). Send h.* markup, or wrap finished HTML "
-        f"(a template engine's output) in SafeString: {where}(SafeString(html)). "
-        "Removed in 6.0.",
-        DeprecationWarning,
-        skip_file_prefixes=(_STARIO_DIR,),
-    )
+cdef int _markup_render_bound = 0
+cdef object _markup_render = None
 
 
 cdef class HttpConnection:
@@ -170,7 +174,12 @@ cdef class HttpConnection:
 
     def __cinit__(self):
         self.timeout_cleanup = 0
+        self.loop = None
+        self._live_index = -1
         self.shutdown_flag = &_NEVER_SHUTTING_DOWN
+
+    cdef void _check_timeouts(self, double now):
+        raise NotImplementedError("_check_timeouts")
 
     cdef void release_exchange(self, RequestExchange exchange):
         raise NotImplementedError("release_exchange")
@@ -317,6 +326,17 @@ cdef bytes CRLF2 = b"\r\n\r\n"
 cdef bytes CRLF = b"\r\n"
 cdef bytes CHUNK_END = b"0\r\n\r\n"
 cdef tuple _DEC_SMALL = tuple(str(i).encode("ascii") for i in range(1024))
+stario_immortalize_owned(<PyObject*>CT_PREFIX)
+stario_immortalize_owned(<PyObject*>CE_PREFIX)
+stario_immortalize_owned(<PyObject*>VARY_PREFIX)
+stario_immortalize_owned(<PyObject*>CL_HEADER)
+stario_immortalize_owned(<PyObject*>CL_PREFIX)
+stario_immortalize_owned(<PyObject*>CRLF2)
+stario_immortalize_owned(<PyObject*>CRLF)
+stario_immortalize_owned(<PyObject*>CHUNK_END)
+for _dec_item in _DEC_SMALL:
+    stario_immortalize_owned(<PyObject*>_dec_item)
+stario_immortalize(<PyObject*>_DEC_SMALL)
 
 cdef object STARTED_ERROR = (
     "Response already started (headers sent). "
@@ -326,11 +346,51 @@ cdef object STARTED_ERROR = (
 cdef extern from *:
     """
     #include <Python.h>
+    #include <stdio.h>
+    #include <time.h>
     #if defined(_MSC_VER)
     #define STARIO_TLS __declspec(thread)
     #else
     #define STARIO_TLS _Thread_local
     #endif
+
+    /* Wall-clock second for the Date header. */
+    static long long stario_wall_second(void) {
+    #if defined(_WIN32)
+        return (long long)time(NULL);
+    #else
+        struct timespec ts;
+    #if defined(CLOCK_REALTIME_COARSE)
+        clock_gettime(CLOCK_REALTIME_COARSE, &ts);
+    #else
+        clock_gettime(CLOCK_REALTIME, &ts);
+    #endif
+        return (long long)ts.tv_sec;
+    #endif
+    }
+
+    /* ``date: Tue, 18 Aug 2026 00:00:00 GMT\\r\\n`` (RFC 9110 IMF-fixdate). */
+    static int stario_date_line(long long second, char* out, size_t cap) {
+        static const char days[] = "SunMonTueWedThuFriSat";
+        static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+        struct tm parts;
+        time_t t = (time_t)second;
+    #if defined(_WIN32)
+        if (gmtime_s(&parts, &t) != 0) {
+            return -1;
+        }
+    #else
+        if (gmtime_r(&t, &parts) == NULL) {
+            return -1;
+        }
+    #endif
+        return snprintf(
+            out, cap, "date: %.3s, %02d %.3s %04d %02d:%02d:%02d GMT\\r\\n",
+            days + parts.tm_wday * 3, parts.tm_mday, months + parts.tm_mon * 3,
+            parts.tm_year + 1900, parts.tm_hour, parts.tm_min, parts.tm_sec
+        );
+    }
+
     /* Recycle uniqueness and the test counter are per OS thread. */
     static STARIO_TLS Py_ssize_t stario_retained_detaches = 0;
 
@@ -343,40 +403,76 @@ cdef extern from *:
     }
 
     static int stario_is_unique(PyObject* obj) {
-    #if PY_VERSION_HEX >= 0x030e00a0
         return PyUnstable_Object_IsUniquelyReferenced(obj);
-    #else
-        return Py_REFCNT(obj) == 1;
-    #endif
     }
 
-    /* Per-OS-thread exchange spare list. The pointer keeps its list alive
-       until process exit, like threading.local but without a getattr on
-       every acquire and release. */
-    static STARIO_TLS PyObject* stario_exchange_pool = NULL;
+    static PyThreadState* stario_tstate_get(void) {
+        return PyThreadState_GetUnchecked();
+    }
 
-    static PyObject* stario_pool_get(void) {
+    /* Borrowed TLS cache of the current thread's spare list; ownership lives
+       on `_PoolAnchor` inside `PyThreadState_GetDict()`, so CPython frees it
+       cleanly during `_PyThreadState_Clear()` on thread exit. */
+    static STARIO_TLS PyObject* stario_exchange_pool = NULL;
+    static STARIO_TLS PyThreadState* stario_exchange_tstate = NULL;
+
+    static PyObject* stario_pool_fast_get(void) {
         PyObject* pool = stario_exchange_pool;
-        if (pool == NULL) {
+        if (pool != NULL && stario_exchange_tstate == stario_tstate_get()) {
+            Py_INCREF(pool);
+            return pool;
+        }
+        Py_INCREF(Py_None);
+        return Py_None;
+    }
+
+    static void stario_pool_fast_set(PyObject* pool) {
+        stario_exchange_pool = pool;
+        stario_exchange_tstate = stario_tstate_get();
+    }
+
+    static void stario_pool_fast_clear(PyObject* pool) {
+        if (stario_exchange_pool == pool) {
+            stario_exchange_pool = NULL;
+            stario_exchange_tstate = NULL;
+        }
+    }
+
+    static PyObject* stario_tstate_dict(void) {
+        PyObject* d = PyThreadState_GetDict();
+        if (d == NULL) {
             Py_INCREF(Py_None);
             return Py_None;
         }
-        Py_INCREF(pool);
-        return pool;
-    }
-
-    static void stario_pool_set(PyObject* pool) {
-        if (stario_exchange_pool == NULL) {
-            Py_INCREF(pool);
-            stario_exchange_pool = pool;
-        }
+        Py_INCREF(d);
+        return d;
     }
     """
+    long long stario_wall_second() noexcept nogil
+    int stario_date_line(long long second, char* out, size_t cap) noexcept nogil
     void stario_note_retained() noexcept
     Py_ssize_t stario_retained_count() noexcept
     bint stario_is_unique(object obj) noexcept
-    object stario_pool_get()
-    void stario_pool_set(object pool) noexcept
+    object stario_pool_fast_get()
+    void stario_pool_fast_set(object pool) noexcept
+    void stario_pool_fast_clear(object pool) noexcept
+    object stario_tstate_dict()
+
+
+cdef object _POOL_DICT_KEY = stario_shared_str("stario_cython.exchange._pool")
+
+
+@cython.final
+@cython.no_gc
+cdef class _PoolAnchor:
+    cdef list pool
+
+    def __cinit__(self, list pool):
+        self.pool = pool
+
+    def __dealloc__(self):
+        if self.pool is not None:
+            stario_pool_fast_clear(self.pool)
 
 
 def _retained_detach_count():
@@ -385,11 +481,23 @@ def _retained_detach_count():
 
 cdef inline list _thread_pool():
     """Same-OS-thread spare list. Never share an exchange across threads."""
-    cdef object pool = stario_pool_get()
-    if pool is None:
-        pool = []
-        stario_pool_set(pool)
-    return <list>pool
+    cdef object pool = stario_pool_fast_get()
+    cdef object tdict
+    cdef _PoolAnchor anchor
+    if pool is not None:
+        return <list>pool
+    tdict = stario_tstate_dict()
+    if tdict is not None:
+        anchor = (<dict>tdict).get(_POOL_DICT_KEY)
+        if anchor is None:
+            pool = []
+            anchor = _PoolAnchor(<list>pool)
+            (<dict>tdict)[_POOL_DICT_KEY] = anchor
+        else:
+            pool = anchor.pool
+        stario_pool_fast_set(pool)
+        return <list>pool
+    return []
 
 
 cdef inline Py_ssize_t _real_len(object obj) except -1:
@@ -554,7 +662,7 @@ cdef int _parse_qvalue(
     return q
 
 
-cdef inline object _encoding_wire(int enc) noexcept:
+cdef inline object _encoding_wire(int enc):
     if enc == ENCODING_BR:
         return b"br"
     if enc == ENCODING_ZSTD:
@@ -602,22 +710,95 @@ cdef Py_ssize_t _parse_declared_length(object raw) except -1:
         ) from exc
 
 
+cdef bint _c_content_type_is_compressible(bytes content_type) noexcept:
+    """Fast zero-allocation C check matching `compression.content_type_is_compressible`."""
+    cdef const char* s
+    cdef Py_ssize_t n
+    cdef Py_ssize_t i = 0
+    cdef Py_ssize_t end
+    cdef char buf[64]
+    cdef uint8_t ch
+    if (
+        content_type is CT_TEXT_PLAIN_UTF8
+        or content_type is CT_HTML_UTF8
+        or content_type is CT_JSON_UTF8
+        or content_type is CT_JSON
+        or content_type is CT_TEXT_PLAIN
+        or content_type is CT_OCTET
+    ):
+        return True
+    s = PyBytes_AS_STRING(content_type)
+    n = PyBytes_GET_SIZE(content_type)
+    end = 0
+    while end < n and s[end] != ';':
+        end += 1
+    while i < end and (s[i] == ' ' or s[i] == '\t' or s[i] == '\r' or s[i] == '\n' or s[i] == '\v' or s[i] == '\f'):
+        i += 1
+    while end > i and (s[end - 1] == ' ' or s[end - 1] == '\t' or s[end - 1] == '\r' or s[end - 1] == '\n' or s[end - 1] == '\v' or s[end - 1] == '\f'):
+        end -= 1
+    n = end - i
+    if n == 0:
+        return False
+    if n > 64:
+        _lower_copy(buf, s + i, 6)
+        if memcmp(buf, "image/", 6) == 0 or memcmp(buf, "audio/", 6) == 0 or memcmp(buf, "video/", 6) == 0:
+            return False
+        return True
+    _lower_copy(buf, s + i, <size_t>n)
+    ch = <uint8_t>buf[0]
+    if ch == 't':
+        return True
+    if ch == 'i':
+        if n >= 6 and memcmp(buf, "image/", 6) == 0:
+            return n == 13 and memcmp(buf, "image/svg+xml", 13) == 0
+        return True
+    if ch == 'v':
+        return not (n >= 6 and memcmp(buf, "video/", 6) == 0)
+    if ch == 'f':
+        if (n == 9 and memcmp(buf, "font/woff", 9) == 0) or (n == 10 and memcmp(buf, "font/woff2", 10) == 0):
+            return False
+        return True
+    if ch == 'a':
+        if n >= 6 and memcmp(buf, "audio/", 6) == 0:
+            return False
+        if n >= 12 and memcmp(buf, "application/", 12) == 0:
+            if (
+                (n == 16 and memcmp(buf + 12, "gzip", 4) == 0)
+                or (n == 18 and memcmp(buf + 12, "x-gzip", 6) == 0)
+                or (n == 15 and memcmp(buf + 12, "zip", 3) == 0)
+                or (n == 28 and memcmp(buf + 12, "x-zip-compressed", 16) == 0)
+                or (n == 27 and memcmp(buf + 12, "x-7z-compressed", 15) == 0)
+                or (n == 19 and memcmp(buf + 12, "vnd.rar", 7) == 0)
+                or (n == 28 and memcmp(buf + 12, "x-rar-compressed", 16) == 0)
+                or (n == 18 and memcmp(buf + 12, "x-bzip", 6) == 0)
+                or (n == 19 and memcmp(buf + 12, "x-bzip2", 7) == 0)
+                or (n == 16 and memcmp(buf + 12, "x-xz", 4) == 0)
+                or (n == 16 and memcmp(buf + 12, "zstd", 4) == 0)
+                or (n == 18 and memcmp(buf + 12, "x-zstd", 6) == 0)
+            ):
+                return False
+        return True
+    return True
+
+
 cdef list _build_status_lines():
+    import http
+
     cdef list lines = [None] * 600
+    cdef dict phrases = {int(s): s.phrase.encode("ascii") for s in http.HTTPStatus}
     cdef int status
+    cdef object line
     for status in range(100, 600):
-        try:
-            phrase = http.HTTPStatus(status).phrase.encode("ascii")
-        except ValueError:
-            phrase = b""
-        lines[status] = b"HTTP/1.1 %d %s\r\n" % (status, phrase)
+        line = b"HTTP/1.1 %d %s\r\n" % (status, phrases.get(status, b""))
+        stario_immortalize(<PyObject*>line)
+        lines[status] = line
+    stario_immortalize(<PyObject*>lines)
     return lines
 
 
-cdef list _STATUS_LINES = _build_status_lines()
-
-
 cdef object _status_line(int status):
+    if _STATUS_LINES is None:
+        bind_server_names()
     if 100 <= status < 600:
         return _STATUS_LINES[status]
     return b"HTTP/1.1 %d \r\n" % status
@@ -648,11 +829,27 @@ cdef object _dec(size_t n):
     return PyBytes_FromStringAndSize(buf + 24 - k, k)
 
 
+cdef inline Py_ssize_t _format_hex(char* end, size_t n) noexcept:
+    cdef const char* digits = "0123456789abcdef"
+    cdef char* p = end
+    if n == 0:
+        p -= 1
+        p[0] = 48
+        return 1
+    while n:
+        p -= 1
+        p[0] = digits[n & 15]
+        n >>= 4
+    return end - p
+
+
 cdef object _chunk_header(Py_ssize_t n):
     """``<hex>\\r\\n`` for one chunked frame."""
     cdef char buf[26]
-    cdef int i = sprintf(buf, "%zx\r\n", <size_t>n)
-    return PyBytes_FromStringAndSize(buf, i)
+    cdef Py_ssize_t k = _format_hex(buf + 24, <size_t>n)
+    buf[24] = 13
+    buf[25] = 10
+    return PyBytes_FromStringAndSize(buf + 24 - k, k + 2)
 
 
 cdef inline object _freeze_parts(object body):
@@ -696,6 +893,7 @@ cdef void _raise_readonly_request_headers() except *:
 
 
 cdef object _BODY_GONE = object()
+stario_immortalize(<PyObject*>_BODY_GONE)
 cdef object BODY_GONE_ERROR = (
     "Request body is no longer available after its handler finished."
 )
@@ -727,6 +925,10 @@ cdef inline Py_ssize_t _limit_for(object max_size, Py_ssize_t default) except -1
     """Limit of one body read: `max_size`, else `default`; at most BODY_LIMIT_MAX."""
     if max_size is None:
         return default
+    if type(max_size) is not int and (
+        isinstance(max_size, bool) or not isinstance(max_size, int)
+    ):
+        raise TypeError("max_size must be an int or None")
     if max_size < 0:
         raise ValueError("max_size must be non-negative.")
     if max_size >= BODY_LIMIT_MAX:
@@ -752,6 +954,7 @@ cdef class Request:
         self.headers = None
         self.protocol_version = None
         self.keep_alive = True
+        self.peer = ""
         self._query_bytes = None
         self._raw_path = None
         self._view = None
@@ -776,6 +979,7 @@ cdef class Request:
         headers=None,
         body=None,
         raw_path=None,
+        peer="",
     ):
         self.method = method
         self.path = path
@@ -786,6 +990,7 @@ cdef class Request:
         )
         self.protocol_version = protocol_version
         self.keep_alive = keep_alive
+        self.peer = peer
         self._query_bytes = query_bytes
         self._raw_path = (
             _quote_path(path) if raw_path is None else bytes(raw_path)
@@ -998,6 +1203,7 @@ cdef class RequestExchange:
         self._h2_got_method = False
         self._h2_got_path = False
         self._h2_got_authority = False
+        self._h2_got_host = False
         self._h2_dispatched = False
         self._h2_headers_done = False
         self._h2_headers_sent = False
@@ -1068,6 +1274,7 @@ cdef class RequestExchange:
         self._declared_length = -1
         self._bytes_written = 0
         self._completed = False
+        self._is_sse = False
         self._close_delimited = False
         self._out_len = 0
         self.headers.c_clear()
@@ -1159,7 +1366,7 @@ cdef class RequestExchange:
     cdef inline int _ensure_brotli(self) except -1:
         if self._brotli != NULL:
             return 0
-        self._brotli = stario_brotli_acquire(
+        self._brotli = _codecs_api.brotli_acquire(
             self._s_brotli_level,
             self._s_brotli_window,
             self._s_brotli_lgblock,
@@ -1171,7 +1378,7 @@ cdef class RequestExchange:
     cdef inline int _ensure_zstd(self) except -1:
         if self._zstd != NULL:
             return 0
-        self._zstd = stario_zstd_acquire(
+        self._zstd = _codecs_api.zstd_acquire(
             self._zstd_level,
             self._s_zstd_window,
             self._s_zstd_hash,
@@ -1184,7 +1391,7 @@ cdef class RequestExchange:
     cdef inline int _ensure_gzip(self) except -1:
         if self._gzip != NULL:
             return 0
-        self._gzip = stario_gzip_acquire(
+        self._gzip = _codecs_api.gzip_acquire(
             self._gzip_level,
             self._s_gzip_window,
             self._s_gzip_mem,
@@ -1197,7 +1404,7 @@ cdef class RequestExchange:
         """One-shot profile: respond() output must not change with stream_window_log."""
         if self._zstd_1s != NULL:
             return 0
-        self._zstd_1s = stario_zstd_acquire(
+        self._zstd_1s = _codecs_api.zstd_acquire(
             self._zstd_level,
             self._zstd_window,
             0,
@@ -1210,7 +1417,7 @@ cdef class RequestExchange:
     cdef inline int _ensure_gzip_1s(self) except -1:
         if self._gzip_1s != NULL:
             return 0
-        self._gzip_1s = stario_gzip_acquire(
+        self._gzip_1s = _codecs_api.gzip_acquire(
             self._gzip_level,
             self._gzip_window,
             0,
@@ -1219,21 +1426,21 @@ cdef class RequestExchange:
             raise StarioError("gzip stream init failed")
         return 0
 
-    cdef void _free_compressors(self):
+    cdef void _free_compressors(self) noexcept:
         if self._brotli != NULL:
-            stario_brotli_release(self._brotli)
+            _codecs_api.brotli_release(self._brotli)
             self._brotli = NULL
         if self._zstd != NULL:
-            stario_zstd_release(self._zstd)
+            _codecs_api.zstd_release(self._zstd)
             self._zstd = NULL
         if self._gzip != NULL:
-            stario_gzip_release(self._gzip)
+            _codecs_api.gzip_release(self._gzip)
             self._gzip = NULL
         if self._zstd_1s != NULL:
-            stario_zstd_release(self._zstd_1s)
+            _codecs_api.zstd_release(self._zstd_1s)
             self._zstd_1s = NULL
         if self._gzip_1s != NULL:
-            stario_gzip_release(self._gzip_1s)
+            _codecs_api.gzip_release(self._gzip_1s)
             self._gzip_1s = NULL
 
     cdef int _buf_add(self, const char* src, Py_ssize_t n) except -1:
@@ -1243,13 +1450,20 @@ cdef class RequestExchange:
         cdef Py_ssize_t next_cap
         if n <= 0:
             return 0
+        if n > PY_SSIZE_T_MAX - self._out_len:
+            raise MemoryError()
         if self._out_buf is None:
             self._out_buf = bytearray(256)
         buf = self._out_buf
         need = self._out_len + n
         cap = PyByteArray_GET_SIZE(buf)
         if need > cap:
-            next_cap = cap * 2 if cap else 256
+            if cap == 0:
+                next_cap = 256
+            elif cap > PY_SSIZE_T_MAX // 2:
+                next_cap = need
+            else:
+                next_cap = cap * 2
             if next_cap < need:
                 next_cap = need
             if PyByteArray_Resize(buf, next_cap) < 0:
@@ -1259,9 +1473,15 @@ cdef class RequestExchange:
         return 0
 
     cdef int _buf_bytes(self, object data) except -1:
-        cdef Py_ssize_t n = _real_len(data)
+        cdef Py_ssize_t n
         cdef const char* p
         cdef Py_buffer view
+        if type(data) is bytes:
+            n = PyBytes_GET_SIZE(data)
+            if n == 0:
+                return 0
+            return self._buf_add(PyBytes_AS_STRING(data), n)
+        n = _real_len(data)
         if n == 0:
             return 0
         if isinstance(data, memoryview):
@@ -1275,12 +1495,12 @@ cdef class RequestExchange:
 
     cdef int _buf_uint(self, size_t n, int base) except -1:
         cdef char tmp[24]
-        cdef int i
+        cdef Py_ssize_t k
         if base == 16:
-            i = sprintf(tmp, "%zx", n)
-            return self._buf_add(tmp, i)
-        i = <int>_format_dec(tmp + 24, n)
-        return self._buf_add(tmp + 24 - i, i)
+            k = _format_hex(tmp + 24, n)
+            return self._buf_add(tmp + 24 - k, k)
+        k = _format_dec(tmp + 24, n)
+        return self._buf_add(tmp + 24 - k, k)
 
     cdef object _take_out(self):
         """The buffered output as one ``bytes``; the buffer is left empty."""
@@ -1299,18 +1519,26 @@ cdef class RequestExchange:
         if self._http2:
             self._connection.h2_write_data(self, payload, False)
             return
-        self._transport.write(payload)
+        self._t_write(payload)
 
     cdef int _reserve_request_arena(
         self,
         Py_ssize_t bytes_needed,
     ) noexcept:
-        cdef Py_ssize_t needed = self._req_arena_len + bytes_needed
+        cdef Py_ssize_t needed
         cdef Py_ssize_t cap
         cdef char* arena
+        if bytes_needed < 0 or bytes_needed > PY_SSIZE_T_MAX - self._req_arena_len:
+            return -1
+        needed = self._req_arena_len + bytes_needed
         if needed <= self._req_arena_cap:
             return 0
-        cap = 256 if self._req_arena_cap == 0 else self._req_arena_cap * 2
+        if self._req_arena_cap == 0:
+            cap = 256
+        elif self._req_arena_cap > PY_SSIZE_T_MAX // 2:
+            cap = needed
+        else:
+            cap = self._req_arena_cap * 2
         if cap < needed:
             cap = needed
         arena = <char*>realloc(self._req_arena, <size_t>cap)
@@ -1325,11 +1553,14 @@ cdef class RequestExchange:
         cdef RawHeader* headers
         if self._req_raw_count < self._req_raw_headers_cap:
             return 0
-        cap = (
-            16
-            if self._req_raw_headers_cap == 0
-            else self._req_raw_headers_cap * 2
-        )
+        if self._req_raw_headers_cap == 0:
+            cap = 16
+        else:
+            if self._req_raw_headers_cap > (
+                PY_SSIZE_T_MAX // <Py_ssize_t>(2 * sizeof(RawHeader))
+            ):
+                return -1
+            cap = self._req_raw_headers_cap * 2
         headers = <RawHeader*>realloc(
             self._req_raw_headers,
             <size_t>cap * sizeof(RawHeader),
@@ -1364,7 +1595,7 @@ cdef class RequestExchange:
             self._req_pending_value_length = 0
         if self._req_pending_value_offset >= 0:
             return -1
-        if self._req_pending_name_length + <Py_ssize_t>length >= REQUEST_NAME_MAX:
+        if length >= <size_t>(REQUEST_NAME_MAX - self._req_pending_name_length):
             return -1
         if self._reserve_request_arena(<Py_ssize_t>length) != 0:
             return -1
@@ -1402,6 +1633,11 @@ cdef class RequestExchange:
         if name_length == 0 or name_length >= <size_t>REQUEST_NAME_MAX:
             return -1
         if self._req_pending_header and self.finish_request_header() != 0:
+            return -1
+        if (
+            name_length > <size_t>PY_SSIZE_T_MAX
+            or value_length > <size_t>PY_SSIZE_T_MAX - name_length
+        ):
             return -1
         if self._reserve_request_arena(<Py_ssize_t>(name_length + value_length)) != 0:
             return -1
@@ -1628,13 +1864,14 @@ cdef class RequestExchange:
         object compression,
         int max_body_size,
         double body_timeout,
-    ) noexcept:
+    ):
         self.in_pool = False
         if self._connection is not connection:
             self._connection = connection
             self.app = app
             self._transport = transport
             self._t_is_closing = transport.is_closing if transport is not None else None
+            self._t_write = transport.write if transport is not None else None
             self._t_writelines = transport.writelines if transport is not None else None
             if self._compression is not compression:
                 self._compression = compression
@@ -1647,6 +1884,7 @@ cdef class RequestExchange:
         self._clear_request_headers()
         # No leftover from the last response or upload may survive.
         self._completed = False
+        self._is_sse = False
         self._status_code = -1
         self._close_delimited = False
         self._expect_continue = False
@@ -1667,6 +1905,7 @@ cdef class RequestExchange:
             self._h2_got_method = False
             self._h2_got_path = False
             self._h2_got_authority = False
+            self._h2_got_host = False
             self._h2_dispatched = False
             self._h2_headers_done = False
             self._h2_headers_sent = False
@@ -1691,6 +1930,7 @@ cdef class RequestExchange:
         self._h2_got_method = False
         self._h2_got_path = False
         self._h2_got_authority = False
+        self._h2_got_host = False
         self._h2_headers_too_large = False
         self._h2_head_bytes = 0
         self._h2_awaiting_headers = True
@@ -1907,6 +2147,11 @@ cdef class RequestExchange:
             request._q_len = self._query_len
         if self._target_host is not None:
             request._host = self._target_host
+        request.peer = (
+            self._connection._peer
+            if self._connection is not None and self._connection._peer is not None
+            else ""
+        )
         self._req = request
         return request
 
@@ -1924,6 +2169,7 @@ cdef class RequestExchange:
         handle.span = self.span
         handle.match = self.match
         handle._final_status = -1
+        handle._drain_streak = 0
         handle._req = None
         self._handle = handle
         return handle
@@ -1950,16 +2196,25 @@ cdef class RequestExchange:
                 # conn otherwise) so a retained ``c`` stops pinning the protocol.
                 handle._disc = self._stream_disc
                 if handle._disc is None:
-                    if self._head_request:
+                    if self._http2 or self._head_request:
                         # detach() resolves it right after this.
                         handle._disc = self._connection.ensure_stream_disconnect(self)
                     else:
                         handle._disc = self._connection.ensure_disconnect()
                 handle._conn = None
             else:
-                # Only this local refers to it. start_handle() rebinds every field.
+                # Only this local refers to it. Clear request-scoped refs so an
+                # idle keep-alive exchange does not pin span/match/req.
                 handle._ex = None
+                handle._conn = None
+                handle._disc = None
+                handle.app = None
+                handle.span = None
+                handle.match = None
                 handle._state = None
+                handle._req = None
+                handle._final_status = -1
+                handle._drain_streak = 0
                 self._spare_handle = handle
             handle = None
         request = self._req
@@ -1995,11 +2250,13 @@ cdef class RequestExchange:
         if task is not self._handler_task:
             # Done-callback from a request this exchange no longer serves.
             return
-        if handle is not None:
-            on_handler_done(handle, handle, task)
-            # Drop our reference before recycle counts who still holds ``c``.
-            handle = None
-        self.handler_finished()
+        try:
+            if handle is not None:
+                on_handler_done(handle, handle, task)
+                # Drop our reference before recycle counts who still holds ``c``.
+                handle = None
+        finally:
+            self.handler_finished()
 
     cdef void handler_finished(self):
         self.handler_done = True
@@ -2010,7 +2267,12 @@ cdef class RequestExchange:
         if self._body_active and not self._body_complete:
             self._discard_body = True
             # Drain at most SMALL_BODY more (Go's maxPostHandlerReadBytes).
-            self._discard_limit = self._total_read + self._wire_extra + SMALL_BODY
+            if self._wire_extra > PY_SSIZE_T_MAX - self._total_read:
+                self._discard_limit = PY_SSIZE_T_MAX
+            elif SMALL_BODY > PY_SSIZE_T_MAX - (self._total_read + self._wire_extra):
+                self._discard_limit = PY_SSIZE_T_MAX
+            else:
+                self._discard_limit = self._total_read + self._wire_extra + SMALL_BODY
             self._cached = None
             self._clear_body_storage()
             self._cancel_stall_timer()
@@ -2060,6 +2322,11 @@ cdef class RequestExchange:
                 self._stream_disc.set_result(None)
             self._stream_disc = None
         self._clear_request_binding()
+        self._handler_task = None
+        self.span = None
+        self.match = EMPTY_MATCH
+        if self.headers is not None:
+            self.headers.c_clear()
         self._cached = None
         self._wake()
         self._data_ready = None
@@ -2099,6 +2366,7 @@ cdef class RequestExchange:
         self._connection = None
         self._transport = None
         self._t_is_closing = None
+        self._t_write = None
         self._t_writelines = None
         if self._spare_handle is not None:
             self._spare_handle._conn = None
@@ -2189,7 +2457,7 @@ cdef class RequestExchange:
         if not streaming:
             if data is None or nbytes < self._compress_min_size:
                 return False
-        if content_type is not None and not content_type_is_compressible(content_type):
+        if content_type is not None and not _c_content_type_is_compressible(<bytes>content_type):
             return False
         return True
 
@@ -2200,11 +2468,17 @@ cdef class RequestExchange:
         const unsigned char** out,
         size_t* out_len,
     ) except -1:
-        cdef const char* ptr = data
-        cdef size_t n = <size_t>_real_len(data)
+        cdef const char* ptr
+        cdef size_t n
+        if type(data) is bytes:
+            ptr = PyBytes_AS_STRING(data)
+            n = <size_t>PyBytes_GET_SIZE(data)
+        else:
+            ptr = data
+            n = <size_t>_real_len(data)
         if encoding == b"br":
             # Whole body known: the one-shot API skips the stream encoder.
-            if stario_brotli_compress_borrowed(
+            if _codecs_api.brotli_compress_borrowed(
                 self._brotli_level,
                 self._brotli_window,
                 <const unsigned char*>ptr,
@@ -2216,13 +2490,13 @@ cdef class RequestExchange:
             return 0
         if encoding == b"zstd":
             self._ensure_zstd_1s()
-            if stario_zstd_finish_borrowed(
+            if _codecs_api.zstd_finish_borrowed(
                 self._zstd_1s, <const unsigned char*>ptr, n, out, out_len
             ) != 0:
                 raise StarioError("zstd compression failed")
             return 0
         self._ensure_gzip_1s()
-        if stario_gzip_finish_borrowed(
+        if _codecs_api.gzip_finish_borrowed(
             self._gzip_1s, <const unsigned char*>ptr, n, out, out_len
         ) != 0:
             raise StarioError("gzip compression failed")
@@ -2230,6 +2504,10 @@ cdef class RequestExchange:
 
     cdef int _block(self, object data, const unsigned char** out, size_t* out_len) except -1:
         cdef Py_buffer view
+        if type(data) is bytes:
+            return self._block_raw(
+                PyBytes_AS_STRING(data), <size_t>PyBytes_GET_SIZE(data), out, out_len
+            )
         if isinstance(data, memoryview):
             PyObject_GetBuffer(data, &view, PyBUF_SIMPLE)
             try:
@@ -2248,17 +2526,17 @@ cdef class RequestExchange:
         size_t* out_len,
     ) except -1:
         if self._brotli != NULL:
-            if stario_brotli_block_borrowed(
+            if _codecs_api.brotli_block_borrowed(
                 self._brotli, <const unsigned char*>ptr, n, out, out_len
             ) != 0:
                 raise StarioError("brotli stream failed")
         elif self._zstd != NULL:
-            if stario_zstd_block_borrowed(
+            if _codecs_api.zstd_block_borrowed(
                 self._zstd, <const unsigned char*>ptr, n, out, out_len
             ) != 0:
                 raise StarioError("zstd stream failed")
         elif self._gzip != NULL:
-            if stario_gzip_block_borrowed(
+            if _codecs_api.gzip_block_borrowed(
                 self._gzip, <const unsigned char*>ptr, n, out, out_len
             ) != 0:
                 raise StarioError("gzip stream failed")
@@ -2270,19 +2548,19 @@ cdef class RequestExchange:
 
     cdef int _finish(self, const unsigned char** out, size_t* out_len) except -1:
         if self._brotli != NULL:
-            if stario_brotli_finish_borrowed(
+            if _codecs_api.brotli_finish_borrowed(
                 self._brotli, NULL, 0, out, out_len
             ) != 0:
                 raise StarioError("brotli finish failed")
             return 1
         if self._zstd != NULL:
-            if stario_zstd_finish_borrowed(
+            if _codecs_api.zstd_finish_borrowed(
                 self._zstd, NULL, 0, out, out_len
             ) != 0:
                 raise StarioError("zstd finish failed")
             return 1
         if self._gzip != NULL:
-            if stario_gzip_finish_borrowed(
+            if _codecs_api.gzip_finish_borrowed(
                 self._gzip, NULL, 0, out, out_len
             ) != 0:
                 raise StarioError("gzip finish failed")
@@ -2819,7 +3097,7 @@ cdef class RequestExchange:
             )
         if self._head_request or n == 0:
             return self
-        if self._declared_length >= 0 and self._bytes_written + n > self._declared_length:
+        if self._declared_length >= 0 and n > self._declared_length - self._bytes_written:
             raise StarioRuntime(
                 "Response body exceeds Content-Length: writing "
                 f"{n} bytes after {self._bytes_written}, Content-Length is "
@@ -3113,9 +3391,12 @@ cdef class RequestExchange:
             self._body_cap = need
             return 0
 
-        cap = self._body_cap * 2
-        if cap < need:
+        if self._body_cap > PY_SSIZE_T_MAX // 2:
             cap = need
+        else:
+            cap = self._body_cap * 2
+            if cap < need:
+                cap = need
         if PyByteArray_Resize(self._body_buf, cap) < 0:
             self._clear_body_storage()
             PyErr_Clear()
@@ -3305,6 +3586,15 @@ cdef class RequestExchange:
         cdef Py_ssize_t used
         if not self._body_active:
             self.reset_body(False, -1)
+        if length > <size_t>(PY_SSIZE_T_MAX - self._total_read):
+            self._abort_reason = ABORT_TOO_LARGE
+            self._cancel_stall_timer()
+            self._clear_body_storage()
+            self._connection.set_body_paused(self, False)
+            self._wake()
+            if self._discard_body and not self._http2:
+                self._connection.close_lingering()
+            return 0
         new_total = self._total_read + <Py_ssize_t>length
         # The handler is done: drop the rest of the body. HTTP/2 DATA costs
         # nothing to drop (flow control bounds it). An HTTP/1 body drains
@@ -3312,7 +3602,10 @@ cdef class RequestExchange:
         # maxPostHandlerReadBytes), then the connection closes lingering.
         # A head that saw more than that unsent already said close.
         if self._discard_body:
-            if not self._http2 and new_total + self._wire_extra > self._discard_limit:
+            if not self._http2 and (
+                new_total > self._discard_limit
+                or self._wire_extra > self._discard_limit - new_total
+            ):
                 self._abort_reason = ABORT_TOO_LARGE
                 self._cancel_stall_timer()
                 self._clear_body_storage()
@@ -3331,6 +3624,8 @@ cdef class RequestExchange:
             self._wake()
             return 0
 
+        if length > <size_t>(PY_SSIZE_T_MAX - self._body_used):
+            return -1
         used = self._body_used + <Py_ssize_t>length
         if (
             self._body_reserve(used) != 0
@@ -3983,7 +4278,7 @@ cdef class RequestHeaders:
         cdef Py_ssize_t n
         try:
             _fold_header_name(name, buf, &n)
-        except ValueError:
+        except (TypeError, ValueError):
             return False
         return self.c_find_n(buf, n) >= 0
 
@@ -4033,6 +4328,26 @@ cdef inline void _raise_finished() except *:
     )
 
 
+cdef inline void _check_state_key(object key) except *:
+    if type(key) is _STATE_KEY_CLS:
+        return
+    if _STATE_KEY_CLS is None:
+        bind_server_names()
+        if type(key) is _STATE_KEY_CLS:
+            return
+    if isinstance(key, _STATE_KEY_CLS):
+        return
+    raise StarioError(
+        "Context state keys must be StateKey instances",
+        context={"key": repr(key)[:100], "key_type": type(key).__name__},
+        help_text=(
+            "Define keys at module scope with StateKey('name') and pass "
+            "them to c.get(), c.set(), c.require(), and c.delete()."
+        ),
+        example='USER: StateKey[User] = StateKey("user")',
+    )
+
+
 @cython.final
 @cython.freelist(64)
 cdef class RequestHandle:
@@ -4040,7 +4355,8 @@ cdef class RequestHandle:
 
     After the handler returns and the exchange is recycled, writes raise,
     ``end()`` / ``abort()`` are no-ops, and reads (``req``, ``match``,
-    ``state``, ``span``, ``status_code``) keep describing this request.
+    ``get()``, ``require()``, ``span``, ``status_code``) keep describing
+    this request.
     """
 
     def __cinit__(self):
@@ -4053,21 +4369,60 @@ cdef class RequestHandle:
         self._drain_streak = 0
 
     @property
+    def _http_method(self):
+        cdef RequestExchange ex = self._ex
+        if ex is not None:
+            return ex._method
+        if self._req is not None:
+            return self._req.method
+        return None
+
+    @property
+    def is_sse(self):
+        cdef RequestExchange ex = self._ex
+        return ex is not None and ex._is_sse
+
+    def mark_sse(self):
+        cdef RequestExchange ex = self._ex
+        if ex is None:
+            _raise_finished()
+        ex._is_sse = True
+
+    @property
     def req(self):
         cdef RequestExchange ex = self._ex
         if ex is None:
             return self._req
         return ex.ensure_request()
 
-    @property
-    def state(self):
+    def get(self, key, default=None):
+        _check_state_key(key)
         if self._state is None:
-            self._state = {}
-        return self._state
+            return default
+        return self._state.get(key, default)
 
-    @state.setter
-    def state(self, value):
-        self._state = value
+    def set(self, key, value):
+        _check_state_key(key)
+        if self._state is None:
+            self._state = {key: value}
+        else:
+            self._state[key] = value
+
+    def require(self, key):
+        cdef object state
+        _check_state_key(key)
+        state = self._state
+        if state is None or key not in state:
+            raise StarioRuntime(
+                f"Request context key {getattr(key, 'name', key)!r} is not set",
+                help_text="Set this StateKey in middleware before the handler runs.",
+            )
+        return state[key]
+
+    def delete(self, key):
+        _check_state_key(key)
+        if self._state is not None:
+            self._state.pop(key, None)
 
     @property
     def disconnect(self):
@@ -4196,32 +4551,37 @@ cdef class RequestHandle:
                 context={"value": value},
                 help_text="Pass dict, list, str, int, float, bool, or None values only.",
             ) from exc
-        self.respond(payload, b"application/json; charset=utf-8", status)
+        self.respond(payload, CT_JSON_UTF8, status)
 
     def html(self, content, status=200):
         """Send markup nodes, a `SafeString`, or `bytes` as `text/html`.
 
         Finished HTML (a template engine's output) goes in `SafeString(page)`.
-        A plain `str` is the 5.8 form: it is sent as HTML and warns, because a
-        `str` is text everywhere else in Stario.
+        Plain `str` raises `StarioError`.
         """
         global _markup_render
         if isinstance(content, bytes):
             body = content
         elif isinstance(content, str):
-            # A str is text everywhere else in Stario (h.Div(s) escapes it),
-            # so finished HTML says so with SafeString. 5.8 sent it; 6.0 raises.
-            _warn_html_str("w.html")
-            body = _utf8(content)
+            raise StarioError(
+                "w.html() does not accept a plain str",
+                help_text=(
+                    "Pass markup built with h.*, bytes, or wrap finished HTML "
+                    "in SafeString(...)."
+                ),
+            )
         else:
-            if _markup_render is None:
-                from stario.markup.render import render_bytes
+            if not stario_flag_get(&_markup_render_bound):
+                with _server_names_lock:
+                    if not stario_flag_get(&_markup_render_bound):
+                        from stario.markup.render import render_bytes
 
-                _markup_render = render_bytes
+                        _markup_render = render_bytes
+                        stario_flag_set(&_markup_render_bound, 1)
             body = _markup_render(content)
-        self.respond(body, b"text/html; charset=utf-8", status)
+        self.respond(body, CT_HTML_UTF8, status)
 
-    def redirect(self, url, status=307):
+    def redirect(self, url, status=303):
         """Send a redirect with an empty body and a `Location` header."""
         if not 300 <= status < 400:
             raise StarioError(
@@ -4233,11 +4593,11 @@ cdef class RequestHandle:
                 ),
             )
         self.headers.set("location", normalized_location(url))
-        self.respond(b"", b"text/plain; charset=utf-8", status)
+        self.respond(b"", CT_TEXT_PLAIN_UTF8, status)
 
     def empty(self, status=204):
         """Finish with no message body (default `204 No Content`)."""
-        self.respond(b"", b"text/plain; charset=utf-8", status)
+        self.respond(b"", CT_TEXT_PLAIN_UTF8, status)
 
     def write_headers(self, int status_code):
         cdef RequestExchange ex = self._ex
@@ -4346,16 +4706,254 @@ cdef RequestExchange acquire_exchange(
 # live here, not in stario_cython.client, so server code can use them
 # without loading the client.
 
+@cython.final
+cdef class Connections:
+    """One event loop's live connections, their timeout tick, and the clock.
+
+    The ``Server`` creates one per loop and hands it to every protocol on
+    that loop. The client's connections and request deadlines (``Ticked``
+    objects) share the same tick via ``watch()`` / ``unwatch()``.
+    """
+
+    def __cinit__(self):
+        self._live = []
+        self._ticked = []
+        self._timed = 0
+        self._tick_handle = None
+        self._loop = None
+        self._interval = 1.0
+        self._next_at = 0.0
+        self.now = 0.0
+        self._date_second = -1
+        self._date_line = b""
+        self._date_fixed = False
+        self.max_connections = 0
+        self.rejected = 0
+        self._task_loop = None
+        self._task_kw_eager = None
+        self._task_kw_lazy = None
+
+    def __init__(self, *, sweep_interval=1.0, max_connections=0, date=None):
+        interval = float(sweep_interval)
+        if interval < 0.001:
+            interval = 0.001
+        self._interval = interval
+        self.max_connections = max(int(max_connections), 0)
+        if date is not None:
+            self.pin_date(date)
+
+    def pin_date(self, bytes line not None):
+        """Serve ``line`` (``date: ...\\r\\n``) on every response; tests only."""
+        if not line.endswith(b"\r\n"):
+            raise ValueError("date line must end with CRLF")
+        self._date_line = line
+        self._date_fixed = True
+
+    cdef object c_date(self):
+        cdef long long second
+        if self._date_fixed:
+            return self._date_line
+        second = stario_wall_second()
+        if second != self._date_second:
+            self._refresh_date(second)
+        return self._date_line
+
+    cdef void _refresh_date(self, long long second):
+        cdef char buf[48]
+        cdef int n = stario_date_line(second, buf, sizeof(buf))
+        if n > 0 and n < <int>sizeof(buf):
+            self._date_line = PyBytes_FromStringAndSize(buf, n)
+            self._date_second = second
+
+    @property
+    def date_line(self):
+        """The current ``date: ...\\r\\n`` line."""
+        return self.c_date()
+
+    def add(self, proto):
+        if not isinstance(proto, HttpConnection):
+            raise TypeError("Connections holds HttpProtocol objects")
+        self._connection_opened(<HttpConnection>proto)
+
+    def discard(self, proto):
+        if isinstance(proto, HttpConnection):
+            self._connection_closed(<HttpConnection>proto)
+
+    def __len__(self):
+        return len(self._live)
+
+    def __iter__(self):
+        # A snapshot: a close inside the loop body unregisters from the list.
+        return iter(list(self._live))
+
+    def __contains__(self, proto):
+        cdef Py_ssize_t i
+        if not isinstance(proto, HttpConnection):
+            return False
+        i = (<HttpConnection>proto)._live_index
+        return i >= 0 and i < len(self._live) and self._live[i] is proto
+
+    def __bool__(self):
+        return len(self._live) > 0
+
+    @property
+    def sweep_interval(self):
+        return self._interval
+
+    @property
+    def sweeping(self):
+        """True while a tick is scheduled (a connection with timeouts exists)."""
+        return self._tick_handle is not None
+
+    def watch(self, Ticked entry not None, loop):
+        """Compare ``entry``'s deadlines on every tick until ``unwatch``."""
+        if entry._tick_index >= 0:
+            return
+        entry._tick_index = len(self._ticked)
+        self._ticked.append(entry)
+        if self._loop is None:
+            self._loop = loop
+        if self._tick_handle is None:
+            self._schedule()
+        entry.due(self._next_at)
+
+    def unwatch(self, Ticked entry not None):
+        cdef Py_ssize_t i = entry._tick_index
+        cdef Ticked last
+        if i < 0 or i >= len(self._ticked) or self._ticked[i] is not entry:
+            return
+        entry._tick_index = -1
+        entry.unwatched()
+        last = <Ticked>self._ticked[len(self._ticked) - 1]
+        if last is not entry:
+            self._ticked[i] = last
+            last._tick_index = i
+        self._ticked.pop()
+        if self._timed == 0 and not self._ticked and self._tick_handle is not None:
+            self._tick_handle.cancel()
+            self._tick_handle = None
+
+    @property
+    def watched(self):
+        """How many client entries (connections, request deadlines) the tick holds."""
+        return len(self._ticked)
+
+    def drain_clients(self):
+        """The server is draining: client connections close when idle, now or later."""
+        cdef Ticked entry
+        for entry in list(self._ticked):
+            try:
+                entry.drain()
+            except Exception:
+                _log.exception("Draining a client connection failed")
+
+    cpdef void sweep(self, double now):
+        """Compare every connection's stored deadlines to ``now``."""
+        cdef Py_ssize_t i = 0
+        cdef list live = self._live
+        cdef list ticked = self._ticked
+        cdef HttpConnection proto
+        cdef Ticked entry
+        cdef double next_tick = now + self._interval
+        self.now = now
+        while i < len(ticked):
+            entry = <Ticked>ticked[i]
+            try:
+                entry.tick(now)
+                if entry._tick_index >= 0:
+                    entry.due(next_tick)
+            except Exception:
+                _log.exception("Timeout sweep failed for a client entry")
+            if i < len(ticked) and ticked[i] is entry:
+                i += 1
+        i = 0
+        # A firing timeout may close the connection, which swaps the last
+        # entry into this slot: only advance when the slot is unchanged.
+        while i < len(live):
+            proto = <HttpConnection>live[i]
+            try:
+                proto._check_timeouts(now)
+            except Exception:
+                # One connection's failure must not leave the rest unchecked.
+                _log.exception("Timeout sweep failed for a connection")
+            if i < len(live) and live[i] is proto:
+                i += 1
+
+    def _tick(self):
+        self._tick_handle = None
+        try:
+            self.sweep(self._loop.time())
+        finally:
+            # A failing sweep must not stop every later timeout on this loop.
+            if (self._timed > 0 or self._ticked) and self._tick_handle is None:
+                self._schedule()
+
+    cdef void _schedule(self):
+        self._tick_handle = self._loop.call_later(self._interval, self._tick)
+        self._next_at = self._tick_handle.when()
+
+    cdef void _bind_task_kwargs(self, object loop):
+        """Build the task kwargs for ``loop`` once; later protocols reuse them."""
+        if self._task_loop is not loop:
+            self._task_loop = loop
+            self._task_kw_eager = {"loop": loop, "eager_start": True}
+            self._task_kw_lazy = {"loop": loop, "eager_start": False}
+
+    cdef void _connection_opened(self, HttpConnection proto):
+        if proto._live_index >= 0:
+            return
+        proto._live_index = len(self._live)
+        self._live.append(proto)
+        if proto.timeout_cleanup != CLEANUP_SWEEP:
+            return
+        self._timed += 1
+        if self._tick_handle is None:
+            self._loop = proto.loop
+            self._schedule()
+
+    cdef void _connection_closed(self, HttpConnection proto):
+        cdef Py_ssize_t i = proto._live_index
+        cdef HttpConnection last
+        if i < 0 or i >= len(self._live) or self._live[i] is not proto:
+            return
+        proto._live_index = -1
+        last = <HttpConnection>self._live[len(self._live) - 1]
+        if last is not proto:
+            self._live[i] = last
+            last._live_index = i
+        self._live.pop()
+        if proto.timeout_cleanup != CLEANUP_SWEEP:
+            return
+        self._timed -= 1
+        if self._timed == 0 and not self._ticked and self._tick_handle is not None:
+            self._tick_handle.cancel()
+            self._tick_handle = None
+
+
+_LOOP_ATTRIBUTE = "_stario_connections"
+
+
+def loop_connections(loop):
+    """The ``Connections`` of ``loop``: the server's, or one made on first use."""
+    try:
+        return getattr(loop, _LOOP_ATTRIBUTE)
+    except AttributeError:
+        pass
+    connections = Connections()
+    setattr(loop, _LOOP_ATTRIBUTE, connections)
+    return connections
+
+
+def bind_loop_connections(loop, Connections connections not None):
+    """Make ``connections`` the loop's clock for client deadlines, unless it has one."""
+    if getattr(loop, _LOOP_ATTRIBUTE, None) is None:
+        setattr(loop, _LOOP_ATTRIBUTE, connections)
+    return getattr(loop, _LOOP_ATTRIBUTE)
+
+
 from abc import ABCMeta
 
 from cpython.tuple cimport PyTuple_GET_ITEM, PyTuple_GET_SIZE
-
-cdef extern from "stario_immortal.h":
-    int STARIO_FREE_THREADED
-    int stario_is_immortal(PyObject* op)
-    int stario_immortalize(PyObject* op)
-    int stario_immortalize_owned(PyObject* op)
-    object stario_shared_str(object s)
 
 cdef extern from "Python.h":
     object PyFloat_FromDouble(double v)
@@ -4369,15 +4967,32 @@ FREE_THREADED = bool(STARIO_FREE_THREADED)
 
 cdef object _freeze(object obj):
     cdef object copy
+    cdef object item
+    cdef object frozen
+    cdef list items
+    cdef bint changed
     cdef int overflow = 0
     cdef long long n
     if stario_is_immortal(<PyObject*>obj):
         return obj
-    if stario_immortalize(<PyObject*>obj):  # a temporary nothing else holds
-        return obj
     kind = type(obj)
     if kind is str:
         return stario_shared_str(obj)
+    if kind is tuple or kind is frozenset:
+        changed = False
+        items = []
+        for item in obj:
+            frozen = _freeze(item)
+            if frozen is not item:
+                changed = True
+            items.append(frozen)
+        if not changed and stario_immortalize(<PyObject*>obj):
+            return obj
+        copy = tuple(items) if kind is tuple else frozenset(items)
+        stario_immortalize(<PyObject*>copy)
+        return copy
+    if stario_immortalize(<PyObject*>obj):  # a temporary nothing else holds
+        return obj
     if kind is bytes:
         copy = PyBytes_FromStringAndSize(PyBytes_AS_STRING(obj), PyBytes_GET_SIZE(obj))
     elif kind is float:
@@ -4387,10 +5002,6 @@ cdef object _freeze(object obj):
         if overflow:
             return obj
         copy = PyLong_FromLongLong(n)
-    elif kind is tuple:
-        copy = tuple([_freeze(item) for item in obj])
-    elif kind is frozenset:
-        copy = frozenset([_freeze(item) for item in obj])
     else:
         return obj
     stario_immortalize(<PyObject*>copy)
@@ -4450,7 +5061,7 @@ cdef Py_ssize_t _freeze_consts(object code) except -1:
     return count
 
 
-def freeze_code(dict namespace):
+def freeze_code(dict namespace not None):
     """Make the constants of a module's code immortal (free-threaded builds).
 
     Called at the end of a module on the request path, with ``globals()``.

@@ -141,7 +141,7 @@ async def serve_raw(
         tasks.add(task)
         try:
             await handler(raw, reader, writer)
-        except (ConnectionError, asyncio.IncompleteReadError):
+        except ConnectionError, asyncio.IncompleteReadError:
             pass
         finally:
             tasks.discard(task)
@@ -359,7 +359,7 @@ async def connect_proxy(
     ) -> None:
         try:
             head = await reader.readuntil(b"\r\n\r\n")
-        except (asyncio.IncompleteReadError, ConnectionError):
+        except asyncio.IncompleteReadError, ConnectionError:
             writer.transport.abort()
             return
         log.heads.append(head)

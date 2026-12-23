@@ -1,18 +1,13 @@
 """Read Datastar request signals, and tell a Datastar request from a page load."""
 
-from types import NoneType, UnionType
 from typing import (
     Any,
     TypedDict,
-    Union,
     cast,
-    get_args,
-    get_origin,
-    get_type_hints,
-    is_typeddict,
     overload,
 )
 
+from stario._json_schema import check_typeddict_schema, ensure_typeddict_schema
 from stario.exceptions import RequestBodyError
 from stario.http.request import Request
 from stario.json import loads as json_loads
@@ -77,9 +72,12 @@ async def read_signals(
     then knows each key and its type. Stario checks the top level of the
     blob against the class and raises `RequestBodyError` (400) when:
 
-    - a required key is missing;
-    - a value of a `str`, `int`, `float` or `bool` key (or a union of these
-      with `None`) has another JSON type. An `int` passes for `float`.
+    - a required key is missing (honoring `total=False`, `Required`, and
+      `NotRequired`);
+    - a value of a `str`, `int`, `float`, `bool`, `None`, or `Literal[...]`
+      key (or a union of these) has another JSON type or value. An `int`
+      passes for `float`, non-finite floats are rejected, and `bool` does not
+      pass for `int`.
 
     Stario does not check other values (lists, nested objects, `FileSignal`)
     or keys the class does not name; they pass through unchanged.
@@ -96,10 +94,8 @@ async def read_signals(
         SSE(w).patch_signals({"n": sig["n"] + sig.get("step", 1)})
     ```
     """
-    if schema is not None and not is_typeddict(schema):
-        raise TypeError(
-            f"read_signals() schema must be a TypedDict class, not {schema!r}"
-        )
+    if schema is not None:
+        ensure_typeddict_schema(schema, caller="read_signals")
     if req.method.upper() in ("GET", "HEAD", "DELETE"):
         raw = req.query.get("datastar", "")
     else:
@@ -118,50 +114,13 @@ async def read_signals(
         signals = cast(dict[str, Any], value)
 
     if schema is not None:
-        _check(signals, schema)
-    return signals
-
-
-_SCALARS = (str, int, float, bool, NoneType)
-# The required keys of a schema, and the JSON types each scalar key accepts.
-type _Rules = tuple[frozenset[str], tuple[tuple[str, tuple[type, ...]], ...]]
-_RULES: dict[type, _Rules] = {}
-
-
-def _rules(schema: type) -> _Rules:
-    """Required keys and `(key, JSON types)` per scalar key, once per class."""
-    if (rules := _RULES.get(schema)) is not None:
-        return rules
-    typed: list[tuple[str, tuple[type, ...]]] = []
-    for key, hint in get_type_hints(schema).items():
-        origin = get_origin(hint)
-        members = get_args(hint) if origin in (Union, UnionType) else (hint,)
-        if not all(m in _SCALARS for m in members):
-            continue  # a list, a nested object, Any: not checked
-        allowed = set(members)
-        if float in allowed:
-            allowed.add(int)  # JSON `5` is a valid float
-        typed.append((key, tuple(allowed)))
-    rules = (cast(frozenset[str], schema.__required_keys__), tuple(typed))
-    _RULES[schema] = rules
-    return rules
-
-
-def _check(signals: dict[str, Any], schema: type) -> None:
-    required, typed = _rules(schema)
-    if missing := required - signals.keys():
-        raise RequestBodyError(
-            400, f"Missing Datastar signals: {', '.join(sorted(missing))}"
+        check_typeddict_schema(
+            signals,
+            schema,
+            missing_label="Datastar signals",
+            invalid_label="Datastar signal",
         )
-    for key, allowed in typed:
-        if key not in signals:
-            continue
-        value = signals[key]
-        # `bool` is an `int` subclass: `true` must not pass for an `int` key.
-        if type(value) is bool and bool not in allowed:
-            raise RequestBodyError(400, f"Invalid Datastar signal: {key}")
-        if not isinstance(value, allowed):
-            raise RequestBodyError(400, f"Invalid Datastar signal: {key}")
+    return signals
 
 
 def is_datastar(req: Request) -> bool:
