@@ -62,19 +62,35 @@ TARGETS = [
     "sanic",
     "falcon",
     "robyn",
-    "stario-ft",  # free-threaded 3.14t build; used by the multicore phase
+    "stario-ft",  # free-threaded 3.14t build; multicore by default, or single-core when named
+    "stario-ft-base",  # STARIO_FT_BASE_SPEC baseline (default stario==6.0.0)
+    "stario-base",  # STARIO_BASE_SPEC baseline (default stario==6.0.0)
     "stario-mp",  # N GIL processes on SO_REUSEPORT (apps/stario_mp.py); multicore only
-    # Stario on loopyloop (github.com/Bobowski/loopyloop), an asyncio loop on io_uring
-    # with an epoll fallback. Opt-in: name them on the command line (LOOPYLOOP_SPEC).
-    "stario-loopy",  # io_uring backend
-    "stario-loopy-epoll",  # epoll backend
-    "stario-mp-loopy",  # stario-mp on loopyloop (io_uring); multicore only
-    "stario-ft-loopy",  # stario-ft on loopyloop (io_uring, PYTHON_GIL=0); multicore only
+    # Stario on ringloop (Linux io_uring with epoll fallback). Opt-in: name on CLI.
+    "stario-ring",  # io_uring backend
+    "stario-ring-base",  # STARIO_BASE_SPEC on ringloop (io_uring)
+    "stario-ring-epoll",  # epoll backend
+    "stario-mp-ring",  # stario-mp on ringloop (io_uring); multicore only
+    "stario-ft-ring",  # stario-ft on ringloop (io_uring)
+    "stario-ft-ring-base",  # STARIO_FT_BASE_SPEC on ringloop (io_uring)
 ]
-LOOPY = {"stario-loopy", "stario-loopy-epoll", "stario-mp-loopy", "stario-ft-loopy"}
+RING = {
+    "stario-ring",
+    "stario-ring-base",
+    "stario-ring-epoll",
+    "stario-mp-ring",
+    "stario-ft-ring",
+    "stario-ft-ring-base",
+}
+FT_TARGETS = {"stario-ft", "stario-ft-base", "stario-ft-ring", "stario-ft-ring-base"}
+BASE_TARGETS = {"stario-base", "stario-ring-base", "stario-ft-base", "stario-ft-ring-base"}
 # Targets whose framework ships response compression (enabled in `compress`).
-COMPRESSING = {"stario", "stario-loopy", "stario-loopy-epoll", "fastapi", "blacksheep-uvicorn",
-               "blacksheep-granian"}
+COMPRESSING = {
+    "stario", "stario-base", "stario-ft", "stario-ft-base",
+    "stario-ring", "stario-ring-base", "stario-ring-epoll",
+    "stario-ft-ring", "stario-ft-ring-base",
+    "fastapi", "blacksheep-uvicorn", "blacksheep-granian",
+}
 NO_SSE: set[str] = set()
 
 ENDPOINTS = {
@@ -86,10 +102,15 @@ ENDPOINTS = {
 }
 
 BROWSER_AE = "gzip, deflate, br, zstd"
-LOOPY_SPEC = os.environ.get("LOOPYLOOP_SPEC", f"loopyloop @ file://{ROOT.parent / 'loopyloop'}")
+RING_SPEC = os.environ.get("RINGLOOP_SPEC", f"ringloop @ file://{ROOT.parent / 'ringloop'}")
+STARIO_SPEC = os.environ.get("STARIO_SPEC", f"stario @ file://{ROOT}")
+STARIO_FT_SPEC = os.environ.get("STARIO_FT_SPEC", f"stario @ file://{ROOT}")
+STARIO_BASE_SPEC = os.environ.get("STARIO_BASE_SPEC", "stario==6.0.0")
+STARIO_FT_BASE_SPEC = os.environ.get("STARIO_FT_BASE_SPEC", "stario==6.0.0")
 
 PACKAGES = {
-    "stario": [os.environ.get("STARIO_SPEC", f"stario @ file://{ROOT}"), "uvloop", "orjson"],
+    "stario": [STARIO_SPEC, "uvloop", "orjson"],
+    "stario-base": [STARIO_BASE_SPEC, "uvloop", "orjson"],
     "fastapi": ["fastapi", "uvicorn[standard]", "jinja2"],
     "blacksheep-uvicorn": ["blacksheep", "uvicorn[standard]", "orjson", "pydantic", "jinja2"],
     "blacksheep-granian": ["blacksheep", "granian[uvloop]", "orjson", "pydantic", "jinja2"],
@@ -97,15 +118,20 @@ PACKAGES = {
     "sanic": ["sanic", "orjson", "jinja2"],
     "falcon": ["falcon", "uvicorn[standard]", "msgspec", "jinja2"],
     "robyn": ["robyn[pydantic,templating]"],
-    "stario-ft": [os.environ.get("STARIO_FT_SPEC", f"stario @ file://{ROOT}"), "uvloop", "msgspec"],
-    "stario-loopy": [os.environ.get("STARIO_SPEC", f"stario @ file://{ROOT}"), "orjson", LOOPY_SPEC],
-    "stario-ft-loopy": [os.environ.get("STARIO_FT_SPEC", f"stario @ file://{ROOT}"), "msgspec",
-                        LOOPY_SPEC],
+    "stario-ft": [STARIO_FT_SPEC, "uvloop", "msgspec"],
+    "stario-ft-base": [STARIO_FT_BASE_SPEC, "uvloop", "msgspec"],
+    "stario-ring": [STARIO_SPEC, "orjson", RING_SPEC],
+    "stario-ring-base": [STARIO_BASE_SPEC, "orjson", RING_SPEC],
+    "stario-ft-ring": [STARIO_FT_SPEC, "msgspec", RING_SPEC],
+    "stario-ft-ring-base": [STARIO_FT_BASE_SPEC, "msgspec", RING_SPEC],
 }
 # Targets of the multicore phase (each gets MC_WORKERS workers / threads).
-MULTICORE = ["stario-ft", "stario-mp", "fastapi", "blacksheep-granian", "sanic", "robyn",
-             "stario-ft-loopy", "stario-mp-loopy"]
-MULTICORE_ONLY = {"stario-ft", "stario-mp", "stario-ft-loopy", "stario-mp-loopy"}
+MULTICORE = [
+    "stario-ft", "stario-ft-base", "stario-mp",
+    "fastapi", "blacksheep-granian", "sanic", "robyn",
+    "stario-ft-ring", "stario-ft-ring-base", "stario-mp-ring",
+]
+MULTICORE_ONLY = FT_TARGETS | {"stario-mp", "stario-mp-ring"}
 
 
 def log(*args) -> None:
@@ -113,9 +139,12 @@ def log(*args) -> None:
 
 
 def env_name(target: str) -> str:
-    # stario-mp reuses the GIL env; the loopyloop variants share one env per build.
-    return {"stario-mp": "stario", "stario-loopy-epoll": "stario-loopy",
-            "stario-mp-loopy": "stario-loopy"}.get(target, target)
+    # stario-mp reuses the GIL env; ringloop variants share one env per build/ref.
+    return {
+        "stario-mp": "stario",
+        "stario-ring-epoll": "stario-ring",
+        "stario-mp-ring": "stario-ring",
+    }.get(target, target)
 
 
 def py(target: str) -> str:
@@ -128,7 +157,7 @@ def ensure_env(target: str, python: str, refresh: bool) -> None:
     if refresh and env_dir.exists():
         shutil.rmtree(env_dir)
     if not Path(py(target)).exists():
-        if target in ("stario-ft", "stario-ft-loopy"):
+        if target in FT_TARGETS:
             python += "t"
         subprocess.run(["uv", "venv", "-q", str(env_dir), "--python", python], check=True)
         subprocess.run(
@@ -140,10 +169,14 @@ def ensure_env(target: str, python: str, refresh: bool) -> None:
 def versions(target: str) -> str:
     names = {
         "stario": ["stario", "uvloop", "orjson"],
+        "stario-base": ["stario", "uvloop", "orjson"],
         "stario-ft": ["stario", "uvloop", "msgspec"],
+        "stario-ft-base": ["stario", "uvloop", "msgspec"],
         "stario-mp": ["stario", "uvloop", "orjson"],
-        "stario-loopy": ["stario", "loopyloop", "orjson"],
-        "stario-ft-loopy": ["stario", "loopyloop", "msgspec"],
+        "stario-ring": ["stario", "ringloop", "orjson"],
+        "stario-ring-base": ["stario", "ringloop", "orjson"],
+        "stario-ft-ring": ["stario", "ringloop", "msgspec"],
+        "stario-ft-ring-base": ["stario", "ringloop", "msgspec"],
         "fastapi": ["fastapi", "starlette", "uvicorn", "pydantic", "jinja2"],
         "blacksheep-uvicorn": ["blacksheep", "uvicorn", "orjson", "pydantic", "jinja2"],
         "blacksheep-granian": ["blacksheep", "granian", "orjson", "pydantic", "jinja2"],
@@ -170,18 +203,18 @@ def server_cmd(target: str, host: str, port: int, workers: int = 1) -> list[str]
         "--no-access-log", "--log-level", "warning",
     ]
     match target:
-        case "stario" | "stario-ft":
-            # stario-ft: STARIO_THREADS (set in start_server) event-loop threads.
+        case "stario" | "stario-base" | "stario-ft" | "stario-ft-base":
+            # stario-ft*: STARIO_THREADS (set in start_server) event-loop threads.
             return [
                 py(target), "-c",
                 "import uvloop; from stario import serve; "
                 "from apps.stario_app import bootstrap; uvloop.run(serve(bootstrap))",
             ]
-        case "stario-mp" | "stario-mp-loopy":
-            # stario-mp-loopy: BENCH_LOOP=loopyloop (set in start_server)
+        case "stario-mp" | "stario-mp-ring":
+            # stario-mp-ring: BENCH_LOOP=ringloop (set in start_server)
             return [py(target), "-m", "apps.stario_mp", str(workers)]
-        case "stario-loopy" | "stario-loopy-epoll" | "stario-ft-loopy":
-            return [py(target), "-m", "apps.stario_loopy"]
+        case "stario-ring" | "stario-ring-base" | "stario-ring-epoll" | "stario-ft-ring" | "stario-ft-ring-base":
+            return [py(target), "-m", "apps.stario_ring"]
         case "fastapi":
             return uvicorn("apps.fastapi_app:app")
         case "blacksheep-uvicorn":
@@ -380,16 +413,14 @@ def start_server(target: str, cfg, run_dir: Path, *, compress: bool, workers: in
         env["BENCH_GZIP_LEVEL"] = str(cfg.gzip_level)
     if target.startswith("stario"):
         env.update(STARIO_HOST=cfg.host, STARIO_PORT=str(port), STARIO_TRACER="noop")
-        if target in ("stario-ft", "stario-ft-loopy"):
+        if target in FT_TARGETS:
             env["STARIO_THREADS"] = str(workers)
-        if target in LOOPY:
+            if cfg.pin_threads:
+                env["STARIO_PIN_THREADS"] = "1"
+        if target in RING:
             # Set explicitly so a silent fallback to epoll fails the launcher.
-            env["LOOPYLOOP_BACKEND"] = "epoll" if target.endswith("-epoll") else "uring"
-            env["BENCH_LOOP"] = "loopyloop"
-        if target == "stario-ft-loopy":
-            # loopyloop's extension doesn't declare free-threading support, so importing
-            # it would turn the GIL back on. Untested upstream: an experimental row.
-            env["PYTHON_GIL"] = "0"
+            env["RINGLOOP_BACKEND"] = "epoll" if target.endswith("-epoll") else "uring"
+            env["BENCH_LOOP"] = "ringloop"
         if not compress:
             for codec in ("ZSTD", "BROTLI", "GZIP"):
                 env[f"STARIO_COMPRESS_{codec}_LEVEL"] = "-1"
@@ -761,9 +792,10 @@ def phase_multicore(target: str, cfg, run_dir: Path, results: Results, phases) -
 # every target instead of landing on whichever happened to run last.
 GROUPS = [
     ("http", {"throughput", "sweep", "mixed"}, phase_http,
-     lambda t: t not in MULTICORE_ONLY),
+     lambda t: t not in MULTICORE_ONLY or t in FT_TARGETS),
     ("compress", {"compress"}, phase_compress, lambda t: t in COMPRESSING),
-    ("capacity", {"sse", "conns"}, phase_capacity, lambda t: t not in MULTICORE_ONLY),
+    ("capacity", {"sse", "conns"}, phase_capacity,
+     lambda t: t not in MULTICORE_ONLY or t in FT_TARGETS),
     ("multicore", {"multicore"}, phase_multicore, lambda t: t in MULTICORE),
 ]
 
@@ -1015,6 +1047,8 @@ def main() -> None:
                     help="force one gzip level in every framework (compress phase)")
     ap.add_argument("--mc-workers", type=int, default=int(env("MC_WORKERS", "2")))
     ap.add_argument("--mc-cpus", default=env("MC_CPUS", "0,1"))
+    ap.add_argument("--pin-threads", action="store_true", default=env("STARIO_PIN_THREADS") == "1",
+                    help="set STARIO_PIN_THREADS=1 on free-threaded Stario targets")
     ap.add_argument("--host", default=env("HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(env("PORT", "3000")))
     ap.add_argument("--server-cpus", default=env("SERVER_CPUS", "0"))
@@ -1030,15 +1064,15 @@ def main() -> None:
     cfg.conn_clients = [int(x) for x in cfg.conn_clients.split(",") if x]
     phases = set(cfg.phases.split(","))
     targets = []
-    default = [t for t in TARGETS if t not in MULTICORE_ONLY | LOOPY]
+    default = [t for t in TARGETS if t not in MULTICORE_ONLY | RING | BASE_TARGETS]
     if "multicore" in phases:
-        default += sorted(MULTICORE_ONLY - LOOPY)
+        default += sorted(MULTICORE_ONLY - RING - BASE_TARGETS)
     for t in cfg.targets or default:
         targets += t.split(",")
     for t in targets:
         if t not in TARGETS:
             sys.exit(f"unknown target {t}; choose from {', '.join(TARGETS)}")
-    if "stario" not in targets and phases - {"multicore"}:
+    if not any(t.startswith("stario") for t in targets) and phases - {"multicore"}:
         targets.insert(0, "stario")  # the reference page and the baseline column
     for tool in ("uv", "wrk", "taskset"):
         if not shutil.which(tool):

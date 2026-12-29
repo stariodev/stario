@@ -442,12 +442,6 @@ cdef class ParsedQuery:
             buf + param.value_off, param.value_len
         )
 
-    cdef bint _name_eq(self, Py_ssize_t i, const char* kbuf, Py_ssize_t klen, object key) except -1:
-        cdef const char* buf = self._query_buf()
-        if buf == NULL:
-            return False
-        return _query_name_matches(buf, &self._params[i], kbuf, klen, key)
-
     cdef object _index_get(self, object key, object default):
         cdef const char* buf
         cdef const char* kbuf

@@ -237,3 +237,28 @@ def test_compression_config_from_env_stream_window_log(
     monkeypatch.setenv("STARIO_COMPRESS_STREAM_WINDOW_LOG", "bogus")
     with pytest.raises(StarioError, match="STREAM_WINDOW_LOG"):
         CompressionConfig.from_env()
+
+
+def test_negotiate_content_encoding_edge_cases() -> None:
+    assert negotiate_content_encoding("", (b"br", b"zstd")) is None
+    assert negotiate_content_encoding(None, (b"br", b"zstd")) is None
+    assert negotiate_content_encoding("gzip;q=0", (b"gzip",)) is None
+    assert negotiate_content_encoding("*;q=0.5", (b"br", b"gzip")) == b"br"
+    assert negotiate_content_encoding("br;q=0.8, identity;q=0.8", (b"br",)) is None
+    assert (
+        negotiate_content_encoding(
+            "deflate, gzip;q=0.5", (b"deflate", b"gzip"), (b"deflate", b"gzip")
+        )
+        == b"deflate"
+    )
+    assert negotiate_content_encoding("br, zstd", (b"br",), (b"zstd", b"br")) == b"br"
+    assert negotiate_content_encoding("gzip;q=nan, br;q=inf", (b"gzip", b"br")) is None
+
+
+def test_http_date_formats_imf_fixdate() -> None:
+    from stario_cython.exchange import http_date
+
+    assert http_date(0) == b"Thu, 01 Jan 1970 00:00:00 GMT"
+    assert http_date(1787011200) == b"Tue, 18 Aug 2026 00:00:00 GMT"
+    with pytest.raises((OverflowError, ValueError)):
+        http_date(10**20)

@@ -298,6 +298,7 @@ cdef extern from *:
     Py_ssize_t stario_utf8_into(char* d, int kind, const void* p, Py_ssize_t n, int esc) nogil
     PyObject* stario_type(PyObject* o)
     int stario_immortalize(object op)
+    int stario_immortalize_owned(object op)
     object stario_shared_str(object s)
     object stario_shared_tuple(object t)
     object stario_shared_dict()
@@ -2828,3 +2829,10 @@ def splice_child(value):
     if value_type is int or value_type is float:
         return str(value)
     return _render((value,), 1, False)
+
+
+# Make module-level Cython functions immortal (free-threaded builds).
+for _v in list(globals().values()):
+    if type(_v) is type(render) and getattr(_v, "__module__", None) == __name__:
+        stario_immortalize_owned(_v)
+del _v

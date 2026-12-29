@@ -1576,7 +1576,6 @@ cdef class CHttpProtocol(HttpConnection):
             ex._h2_header_deadline = now + self.header_timeout
             return
         if now >= ex._h2_header_deadline:
-            ex._h2_awaiting_headers = False
             self._h2_reject_stream(ex._h2_stream_id, NGHTTP2_CANCEL)
             self._h2_send()
 
@@ -2858,29 +2857,16 @@ cdef class CHttpProtocol(HttpConnection):
         if transport is None or transport.is_closing():
             return
         date = self.connections.c_date()
-        if head_only:
-            transport.write(
-                b"".join((
-                    _status_line(status),
-                    date,
-                    b"content-type: text/plain; charset=utf-8\r\n",
-                    b"content-length: %d\r\n" % len(body),
-                    b"connection: close\r\n",
-                    b"\r\n",
-                ))
-            )
-        else:
-            transport.write(
-                b"".join((
-                    _status_line(status),
-                    date,
-                    b"content-type: text/plain; charset=utf-8\r\n",
-                    b"content-length: %d\r\n" % len(body),
-                    b"connection: close\r\n",
-                    b"\r\n",
-                    body,
-                ))
-            )
+        parts = (
+            _status_line(status),
+            date,
+            b"content-type: text/plain; charset=utf-8\r\n",
+            b"content-length: %d\r\n" % len(body),
+            b"connection: close\r\n",
+            b"\r\n",
+            b"" if head_only else body,
+        )
+        transport.write(b"".join(parts))
 
     cdef void _protocol_error(
         self,
@@ -3434,7 +3420,6 @@ cdef class CHttpProtocol(HttpConnection):
         cdef object path
         if ex is None or self.rejected:
             return
-        ex._h2_awaiting_headers = False
         self._h2_settle(ex)
         try:
             ex._h2_headers_done = True
@@ -3485,13 +3470,12 @@ cdef class CHttpProtocol(HttpConnection):
         if namelen > 0 and name[0] == 58:
             # Pseudo-headers: validated here, bound at dispatch.
             if namelen == 7 and memcmp(hn, ":method", 7) == 0:
-                if ex._h2_got_method:
+                if ex._h2_method is not None:
                     self._h2_reject_stream(stream_id, NGHTTP2_PROTOCOL_ERROR)
                     return True
                 if valuelen == 7 and memcmp(hv, "CONNECT", 7) == 0:
                     self._h2_reject_stream(stream_id, NGHTTP2_PROTOCOL_ERROR)
                     return True
-                ex._h2_got_method = True
                 ex._h2_method = _method_from_bytes(hv, valuelen)
                 if ex._h2_method is METH_HEAD:
                     ex._head_request = True
@@ -3605,7 +3589,6 @@ cdef class CHttpProtocol(HttpConnection):
                 self._h2_end_stream(stream_id)
             return
 
-        ex._h2_awaiting_headers = False
         if ex._h2_headers_too_large:
             self._h2_protocol_status(ex, 431)
             return

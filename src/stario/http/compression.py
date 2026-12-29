@@ -1,13 +1,17 @@
 """HTTP content-coding negotiation and one-shot encoding for precompressed files."""
 
 import math
-from collections.abc import Iterable, Mapping
-from functools import lru_cache
-from types import MappingProxyType
+from collections.abc import Iterable
 
 from stario._env import env_int, env_optional_int, env_optional_str
 from stario.exceptions import StarioError
 from stario_cython.codecs import brotli_compress, zstd_compress
+from stario_cython.exchange import (
+    content_type_is_compressible as content_type_is_compressible,
+)
+from stario_cython.exchange import (
+    negotiate_content_encoding as negotiate_content_encoding,
+)
 
 # `negotiate_content_encoding` honors `Accept-Encoding` q-values, then prefers
 # zstd -> br -> gzip when the client weights supported encodings equally.
@@ -27,7 +31,6 @@ _GZIP_WINDOW_BITS_MAX = 15
 _STREAM_WINDOW_LOG_MIN = 10
 _STREAM_WINDOW_LOG_MAX = 24
 _ENCODING_PREFERENCE = (b"zstd", b"br", b"gzip")
-_ACCEPT_ENCODING_CACHE_MAX_BYTES = 512
 
 
 def _normalize_preference(
@@ -89,101 +92,11 @@ def _parse_accept_encoding_uncached(accept_encoding: bytes) -> dict[bytes, float
     return parsed
 
 
-@lru_cache(maxsize=64)
-def _parse_accept_encoding_cached(accept_encoding: bytes) -> Mapping[bytes, float]:
-    return MappingProxyType(_parse_accept_encoding_uncached(accept_encoding))
-
-
-def parse_accept_encoding(accept_encoding: str | bytes) -> Mapping[bytes, float]:
+def parse_accept_encoding(accept_encoding: str | bytes) -> dict[bytes, float]:
     """Parse `Accept-Encoding` into lowercased token bytes -> q-value."""
     if isinstance(accept_encoding, str):
         accept_encoding = accept_encoding.encode("latin-1")
-    if len(accept_encoding) > _ACCEPT_ENCODING_CACHE_MAX_BYTES:
-        return _parse_accept_encoding_uncached(accept_encoding)
-    return _parse_accept_encoding_cached(accept_encoding)
-
-
-def negotiate_content_encoding(
-    accept_encoding: str | bytes | None,
-    available: Iterable[bytes],
-    preference: Iterable[bytes] = _ENCODING_PREFERENCE,
-) -> bytes | None:
-    """Choose the best available content-coding from `Accept-Encoding`.
-
-    `preference` lists the encodings this path serves, best first; it breaks
-    ties between encodings the client weights equally.
-    """
-    if not accept_encoding:
-        return None
-
-    accepted = parse_accept_encoding(accept_encoding)
-    wildcard_q = accepted.get(b"*", 0.0)
-    available_items = (
-        available
-        if isinstance(available, (set, frozenset, dict, tuple, list))
-        else tuple(available)
-    )
-    best_q = 0.0
-    best_encoding: bytes | None = None
-
-    for encoding in preference:
-        if encoding not in available_items:
-            continue
-        q = accepted.get(encoding, wildcard_q)
-        if q > best_q:
-            best_q = q
-            best_encoding = encoding
-
-    if best_encoding is None:
-        return None
-
-    identity_q = accepted.get(b"identity")
-    if identity_q is not None and identity_q >= best_q:
-        return None
-
-    return best_encoding
-
-
-_NONCOMPRESSIBLE_CONTENT_TYPE_PREFIXES = (
-    b"image/",
-    b"audio/",
-    b"video/",
-)
-
-_NONCOMPRESSIBLE_CONTENT_TYPES = frozenset(
-    (
-        b"application/gzip",
-        b"application/x-gzip",
-        b"application/zip",
-        b"application/x-zip-compressed",
-        b"application/x-7z-compressed",
-        b"application/vnd.rar",
-        b"application/x-rar-compressed",
-        b"application/x-bzip",
-        b"application/x-bzip2",
-        b"application/x-xz",
-        b"application/zstd",
-        b"application/x-zstd",
-        b"font/woff",
-        b"font/woff2",
-    )
-)
-
-
-def content_type_is_compressible(content_type: bytes) -> bool:
-    """Return False for missing types, already-compressed/binary media types."""
-    media_type = content_type.split(b";", 1)[0].strip().lower()
-    if not media_type:
-        return False
-
-    if media_type.startswith(b"text/") or media_type == b"application/json":
-        return True
-    if media_type in _NONCOMPRESSIBLE_CONTENT_TYPES:
-        return False
-    if media_type == b"image/svg+xml":
-        return True
-
-    return not media_type.startswith(_NONCOMPRESSIBLE_CONTENT_TYPE_PREFIXES)
+    return _parse_accept_encoding_uncached(accept_encoding)
 
 
 DEFAULT_MIN_SIZE = 512

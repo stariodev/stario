@@ -20,6 +20,14 @@ cdef inline void _lower_copy(
             ch += 32
         dst[i] = <char>ch
 
+cdef struct AcceptEncodingQ:
+    int br
+    int zstd
+    int gzip
+    int wildcard
+    int identity
+
+
 cdef enum:
     HEADER_NAME_STACK = 256
     ABORT_NONE = 0
@@ -50,8 +58,6 @@ cdef int _fold_header_name(object name, char* buf, Py_ssize_t* out_n) except -1
 # 256 bytes: nonzero for an RFC 9110 tchar (the lowercase byte), 0 otherwise.
 # Filled at import; the client checks request methods and names with it.
 cdef const uint8_t* header_name_table() noexcept
-cdef object _intern_name(const char* src, size_t n)
-cdef object _encode_name(str name)
 cdef bint host_value_ok(const char* value, size_t n) noexcept
 cdef object _host_without_port_n(const char* s, Py_ssize_t n)
 cdef int scan_request_path(const char* p, Py_ssize_t n, bint allow_raw_utf8) noexcept
@@ -65,25 +71,19 @@ cdef class Headers:
     cdef list _values
     cdef Py_ssize_t _n
 
-    cdef Py_ssize_t _find_n(self, const char* name, Py_ssize_t n) noexcept
-    cdef Py_ssize_t _compact_except(self, const char* name, Py_ssize_t n) noexcept
+    cdef Py_ssize_t _find_lower(self, const char* lower, Py_ssize_t n) noexcept
+    cdef Py_ssize_t _compact_except_lower(self, const char* lower, Py_ssize_t n) noexcept
     cdef void _store_at(self, Py_ssize_t index, object wire, object line)
+    cdef void _set_lower(self, const char* lower, Py_ssize_t n, object value)
+    cdef void _add_lower(self, const char* lower, Py_ssize_t n, object value)
     cdef object c_get(self, object name)
     cdef void c_set(self, object name, object value)
     cdef void c_add(self, object name, object value)
-    cdef void c_add_raw(
-        self,
-        const char* name,
-        Py_ssize_t nlen,
-        const char* value,
-        Py_ssize_t vlen,
-    )
     cdef void c_remove(self, object name)
     cdef void c_clear(self) noexcept
     cdef bint c_empty(self) noexcept
     cdef bint c_vary_contains(self, object token)
     cdef void c_merge_vary(self, object token)
-    cdef int _add_ba(self, object buf, Py_ssize_t* length, const char* src, Py_ssize_t n) except -1
     cdef int _write_pair_at(self, object buf, Py_ssize_t* length, Py_ssize_t index) except -1
     cdef int c_write_wire_ba(self, object buf, Py_ssize_t* length) except -1
     cdef object c_scan_respond(self, object content_type)
@@ -322,11 +322,7 @@ cdef class RequestExchange:
     cdef Py_ssize_t _req_url_offset
     cdef Py_ssize_t _req_url_length
     cdef bint _req_accept_present
-    cdef int _req_br_q
-    cdef int _req_zstd_q
-    cdef int _req_gzip_q
-    cdef int _req_wildcard_q
-    cdef int _req_identity_q
+    cdef AcceptEncodingQ _req_ae
     cdef public Headers headers
     cdef StarioBrotli* _brotli
     cdef StarioZstd* _zstd
@@ -352,10 +348,8 @@ cdef class RequestExchange:
     cdef int _gzip_window
     cdef int _s_brotli_level
     cdef int _s_brotli_window
-    cdef int _s_brotli_lgblock
     cdef int _s_zstd_window
     cdef int _s_zstd_hash
-    cdef int _s_zstd_chain
     cdef int _s_gzip_window
     cdef int _s_gzip_mem
     cdef Py_ssize_t _compress_min_size
@@ -424,7 +418,6 @@ cdef class RequestExchange:
     cdef Py_ssize_t _h2_pending_off
     cdef bint _h2_body_done
     cdef object _h2_method
-    cdef bint _h2_got_method
     cdef bint _h2_got_path
     cdef bint _h2_got_authority
     cdef bint _h2_got_host
@@ -433,7 +426,6 @@ cdef class RequestExchange:
     cdef bint _h2_headers_sent
     cdef bint _h2_headers_too_large
     cdef Py_ssize_t _h2_head_bytes
-    cdef bint _h2_awaiting_headers
     cdef double _h2_header_deadline
     cdef bint _h2_outbound
     # END_STREAM for the response has left nghttp2.
@@ -548,8 +540,7 @@ cdef class RequestExchange:
     cdef char* _body_ptr(self) noexcept
     cdef int _body_reserve(self, Py_ssize_t need) noexcept
     cdef int _body_reserve_checked(self, Py_ssize_t need) except? -1
-    cdef int _adopt_expected_body_buffer(self) noexcept
-    cdef int _adopt_expected_body_checked(self) except? -1
+    cdef void _adopt_expected_body_buffer(self) except *
     cdef object _body_to_bytes(self)
     cdef object _body_take(self, Py_ssize_t max_n)
     cdef void reset_response(self, int encoding)
@@ -619,7 +610,7 @@ cdef class RequestHeaders:
     cdef Py_ssize_t c_find_n(self, const char* query, Py_ssize_t query_length) noexcept
     cdef object c_value_str(self, Py_ssize_t index)
     cdef object c_get_n(self, const char* query, Py_ssize_t query_length)
-    cdef object c_getlist_n(self, const char* query, Py_ssize_t query_length)
+    cdef object c_getlist_n(self, const char* query, Py_ssize_t query_length, bint decode=*)
     cdef object c_request_indexed(self, Py_ssize_t index)
     cdef void c_parse_cookies(self, dict out) except *
 

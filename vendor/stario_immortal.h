@@ -48,6 +48,9 @@ static inline int stario_immortalize(PyObject* op) {
         return 0;
     }
 #if PY_VERSION_HEX >= 0x030F0000
+    if (_Py_IsImmortal(op)) {
+        return 1;
+    }
     return PyUnstable_SetImmortal(op);
 #else
     if (PY_SSIZE_T_MAX <= _Py_IMMORTAL_REFCNT_LOCAL) {
@@ -89,11 +92,8 @@ static inline int stario_immortalize_owned(PyObject* op) {
         return 1;
     }
 #if PY_VERSION_HEX >= 0x030F0000
-    if (PyUnstable_SetImmortal(op)) {
-        return 1;
-    }
-#endif
-#if defined(_Py_IMMORTAL_REFCNT_LOCAL) && defined(_Py_REF_SHARED_SHIFT)
+    return PyUnstable_SetImmortal(op);
+#elif defined(_Py_IMMORTAL_REFCNT_LOCAL) && defined(_Py_REF_SHARED_SHIFT)
     if (PY_SSIZE_T_MAX <= _Py_IMMORTAL_REFCNT_LOCAL) {
         return 0;
     }

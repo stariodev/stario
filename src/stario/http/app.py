@@ -48,8 +48,6 @@ class App(Router):
         """
         super().__init__()
         self._app_state = AppState()
-        self._app_state.host_routing = self._host_routing
-        self._app_state.router = None
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError as exc:
@@ -58,7 +56,6 @@ class App(Router):
                 help_text="Create App inside serve(), bootstrap, or async test code.",
             ) from exc
 
-        self._shutdown_event = threading.Event()
         self._shutdown_lock = threading.Lock()
         self._loop_shutdown: dict[asyncio.AbstractEventLoop, asyncio.Future[None]] = {}
         self._task_local = threading.local()
@@ -95,7 +92,7 @@ class App(Router):
                     fut = loop.create_future()
                     self._loop_shutdown[loop] = fut
             self._task_local.shutdown_fut = (loop, fut)
-        if self._shutdown_event.is_set() and not fut.done():
+        if self._app_state.shutting_down and not fut.done():
             self._wake(loop, fut)
         return fut
 
@@ -159,11 +156,10 @@ class App(Router):
     @property
     def shutting_down(self) -> bool:
         """`True` once the runner has started draining this app."""
-        return self._shutdown_event.is_set()
+        return self._app_state.shutting_down
 
     def signal_shutdown(self) -> None:
         """Complete shutdown on every attached loop."""
-        self._shutdown_event.set()
         self._app_state.shutting_down = True
         with self._shutdown_lock:
             items = list(self._loop_shutdown.items())

@@ -595,3 +595,257 @@ async def test_threaded_shutdown_names_tasks_from_every_thread(
     assert {e["attributes"]["task.name"] for e in events} == {"deaf"}
     workers = [e for e in events if "server.thread" in e["attributes"]]
     assert all(e["attributes"]["server.thread"] == 1 for e in workers)
+
+
+@pytest.mark.parametrize(
+    ("module", "expected"),
+    [
+        ("asyncio", "asyncio"),
+        ("asyncio.unix_events", "asyncio"),
+        ("ringloop", "ringloop"),
+        ("ringloop.loop", "ringloop"),
+        ("uvloop", "uvloop"),
+        ("uvloop.loop", "uvloop"),
+        ("zuvloop._loop", "zuvloop"),
+        ("rloop.loop", "rloop"),
+        ("builtins", "unknown"),
+    ],
+)
+def test_loop_implementation_reports_package_name(module: str, expected: str) -> None:
+    FakeLoop = type("FakeLoop", (), {"__module__": module})
+    assert loop_implementation(FakeLoop()) == expected  # type: ignore[arg-type]
+
+
+def test_loop_implementation_walks_mro_past_main_subclass() -> None:
+    BaseLoop = type("BaseLoop", (), {"__module__": "ringloop.loop"})
+    SubLoop = type("SubLoop", (BaseLoop,), {"__module__": "__main__"})
+    assert loop_implementation(SubLoop()) == "ringloop"  # type: ignore[arg-type]
+
+
+def test_same_loop_factory_preserves_ringloop_backend() -> None:
+    seen: list[str | None] = []
+
+    class FakeRingLoop:
+        __module__ = "ringloop.loop"
+
+        def __init__(self, backend: str | None = None) -> None:
+            self.backend = backend
+            seen.append(backend)
+
+    factory = _same_loop_factory(FakeRingLoop(backend="epoll"))  # type: ignore[arg-type]
+    created = factory()
+    assert created.backend == "epoll"  # type: ignore[attr-defined]
+    assert seen == ["epoll", "epoll"]
+
+
+@pytest.mark.asyncio
+async def test_drain_listener_calls_abort_clients() -> None:
+    from stario.telemetry.noop import NoOpTracer
+    from stario_cython.exchange import Connections
+
+    called: list[str] = []
+
+    class FakeServer:
+        def close(self) -> None:
+            called.append("close")
+
+        def abort_clients(self) -> None:
+            called.append("abort_clients")
+
+        async def wait_closed(self) -> None:
+            called.append("wait_closed")
+
+    async def empty_bootstrap(app: App, span: Any):
+        yield
+
+    app = App()
+    srv = Server(
+        empty_bootstrap,
+        NoOpTracer(),
+        config=ServerConfig(host="127.0.0.1", port=8000, graceful_shutdown_timeout=0.0),
+    )
+    await srv._drain_listener(FakeServer(), app, Connections())  # type: ignore[arg-type]
+    assert called == ["close", "abort_clients", "wait_closed"]
+
+
+@pytest.mark.asyncio
+async def test_create_listener_passes_backlog_for_existing_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from stario.telemetry.noop import NoOpTracer
+    from stario_cython.exchange import Connections
+
+    captured: list[int | None] = []
+    loop = asyncio.get_running_loop()
+
+    async def fake_create_server(*args: Any, **kwargs: Any) -> object:
+        captured.append(kwargs.get("backlog"))
+        return object()
+
+    monkeypatch.setattr(loop, "create_server", fake_create_server)
+
+    async def empty_bootstrap(app: App, span: Any):
+        yield
+
+    srv = Server(
+        empty_bootstrap,
+        NoOpTracer(),
+        config=ServerConfig(host="127.0.0.1", port=8000, backlog=1536),
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        await srv._create_listener(sock, App(), Connections())
+    assert captured == [1536]
+
+
+@pytest.mark.asyncio
+async def test_signal_handlers_prefer_loop_and_fall_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+
+    from stario.telemetry.noop import NoOpTracer
+
+    async def empty_bootstrap(app: App, span: Any):
+        yield
+
+    srv = Server(empty_bootstrap, NoOpTracer(), config=ServerConfig(port=8000))
+    loop = asyncio.get_running_loop()
+    added: list[int] = []
+    removed: list[int] = []
+    fallback: list[int] = []
+
+    def fake_add(sig: int, _cb: Any) -> None:
+        added.append(sig)
+
+    def fake_remove(sig: int) -> None:
+        removed.append(sig)
+
+    monkeypatch.setattr(loop, "add_signal_handler", fake_add)
+    monkeypatch.setattr(loop, "remove_signal_handler", fake_remove)
+    with srv._signal_handlers(App()):
+        assert added
+    assert removed == added
+
+    def fail_add(_sig: int, _cb: Any) -> None:
+        raise NotImplementedError
+
+    monkeypatch.setattr(loop, "add_signal_handler", fail_add)
+    monkeypatch.setattr(
+        signal, "signal", lambda sig, handler: fallback.append(sig) or handler
+    )
+    with srv._signal_handlers(App()):
+        assert fallback
+
+
+def test_loop_connections_supports_slots_loop_without_dict() -> None:
+    from stario_cython.exchange import (
+        Connections,
+        bind_loop_connections,
+        loop_connections,
+    )
+
+    class SlotsLoop:
+        __slots__ = ("__weakref__",)
+
+    loop = SlotsLoop()
+    conns = Connections()
+    assert bind_loop_connections(loop, conns) is conns  # type: ignore[arg-type]
+    assert loop_connections(loop) is conns  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_threaded_shutdown_records_stuck_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker thread still alive after join_timeout is recorded on shutdown span."""
+    if not reuseport_supported(unix=False):
+        pytest.skip("SO_REUSEPORT is required for STARIO_THREADS>1")
+    monkeypatch.setenv("STARIO_THREADS_ALLOW_GIL", "1")
+    output = StringIO()
+    apps: list[App] = []
+    release = threading.Event()
+    port = _free_tcp_port()
+
+    async def serve_bootstrap(app: App, span: Any):
+        apps.append(app)
+
+        async def hello(_c: Any, w: Any) -> None:
+            w.text("ok")
+
+        app.add(Route("GET", "/"), hello)
+        yield
+
+    server = Server(
+        serve_bootstrap,
+        JsonTracer(output),
+        config=ServerConfig(
+            host="127.0.0.1",
+            port=port,
+            graceful_shutdown_timeout=0.0,
+            threads=2,
+        ),
+    )
+
+    real_run_worker = server.run_reuseport_worker
+    blocked_threads: list[threading.Thread] = []
+
+    async def stuck_worker(worker: Any) -> None:
+        blocked_threads.append(worker.thread)
+        await real_run_worker(worker)
+        release.wait(timeout=5.0)
+
+    monkeypatch.setattr(server, "run_reuseport_worker", stuck_worker)
+    monkeypatch.setattr(
+        "stario.http.server._LoopWorker.join",
+        lambda self, timeout=None: None,
+    )
+
+    thread, errors = _run_server(server)
+    try:
+        reader, writer = await _connect_tcp("127.0.0.1", port)
+        writer.write(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        await _read_http_response(reader)
+        writer.close()
+        apps[0].signal_shutdown()
+        thread.join(5.0)
+        assert errors == []
+    finally:
+        release.set()
+        for t in blocked_threads:
+            t.join(5.0)
+
+    spans = [json.loads(line) for line in output.getvalue().splitlines()]
+    shutdown = next(s for s in spans if s["name"] == "server.shutdown")
+    assert shutdown["attributes"]["server.shutdown.stuck_workers"] == 1
+
+
+@pytest.mark.skipif(gil_is_enabled(), reason="requires free-threaded Python")
+def test_server_hotpath_shared_objects_are_immortal() -> None:
+    from stario.http.context import _NO_PARAMS, EMPTY_MATCH
+    from stario.http.middleware import _FETCH_SAFE_METHODS
+    from stario_cython.exchange import (
+        content_type_is_compressible,
+        http_date,
+        negotiate_content_encoding,
+    )
+    from stario_cython.markup import (
+        remember_attrs,
+        render_bytes,
+        splice_attribute,
+        splice_child,
+    )
+
+    for obj in (
+        EMPTY_MATCH,
+        _NO_PARAMS,
+        _FETCH_SAFE_METHODS,
+        render_bytes,
+        splice_child,
+        splice_attribute,
+        remember_attrs,
+        negotiate_content_encoding,
+        content_type_is_compressible,
+        http_date,
+    ):
+        assert sys._is_immortal(obj), f"expected immortal: {obj!r}"

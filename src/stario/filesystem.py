@@ -25,7 +25,6 @@ import os
 import re
 import stat as stat_module
 import sys
-import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from os import stat_result
@@ -42,6 +41,7 @@ from stario.http.compression import (
 from stario.http.headers import encode_header_value
 from stario.http.route import Route, append_query_fragment, public_prefix
 from stario_cython.codecs import xxh64
+from stario_cython.exchange import http_date as _http_date
 
 if TYPE_CHECKING:
     from stario.http.app import App
@@ -258,20 +258,6 @@ class _Ready:
         for encoding, data in cached.encodings.items():
             self.etags[encoding] = _etag(hashed.digest, encoding)
             self.content_lengths[encoding] = b"%d" % len(data)
-
-
-@functools.lru_cache(maxsize=256)
-def _negotiate_cached(accept: bytes, available: tuple[bytes, ...]) -> bytes | None:
-    return negotiate_content_encoding(accept, available, CODECS)
-
-
-def _negotiate(accept: bytes, available: tuple[bytes, ...]) -> bytes | None:
-    """`negotiate_content_encoding` over `CODECS`; few distinct headers repeat."""
-    if not accept:
-        return None
-    if len(accept) > 512:
-        return negotiate_content_encoding(accept, available, CODECS)
-    return _negotiate_cached(accept, available)
 
 
 def _identity(stat: stat_result) -> tuple[int, int, int, int]:
@@ -593,33 +579,6 @@ def _stat_validator(stat: stat_result) -> str:
     return f"{stat.st_dev:x}-{stat.st_ino:x}-{stat.st_mtime_ns:x}-{stat.st_size:x}"
 
 
-_HTTP_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-_HTTP_MONTHS = (
-    "",
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
-)
-
-
-@functools.lru_cache(maxsize=1024)
-def _http_date(seconds: int) -> bytes:
-    tm = time.gmtime(seconds)
-    return (
-        f"{_HTTP_DAYS[tm.tm_wday]}, {tm.tm_mday:02d} {_HTTP_MONTHS[tm.tm_mon]} "
-        f"{tm.tm_year:04d} {tm.tm_hour:02d}:{tm.tm_min:02d}:{tm.tm_sec:02d} GMT"
-    ).encode("ascii")
-
-
 def _range_header(
     request: RequestHeaders, identity_etag: bytes, modified: float
 ) -> bytes:
@@ -769,7 +728,9 @@ def _emit_ready(request: RequestHeaders, writer: Writer, ready: _Ready) -> None:
     body go out through the same two functions `_serve` uses.
     """
     encoding = (
-        _negotiate(request.unsafe_get(b"accept-encoding", b""), ready.vary)
+        negotiate_content_encoding(
+            request.unsafe_get(b"accept-encoding", b""), ready.vary, CODECS
+        )
         if ready.vary
         else None
     )
@@ -1182,8 +1143,10 @@ class _Mount:
         encoding = (
             None
             if byte_range is not None or not encodings
-            else _negotiate(
-                request.unsafe_get(b"accept-encoding", b""), tuple(encodings)
+            else negotiate_content_encoding(
+                request.unsafe_get(b"accept-encoding", b""),
+                tuple(encodings),
+                CODECS,
             )
         )
         etag = identity_etag if encoding is None else _etag(validator, encoding)

@@ -329,60 +329,36 @@ cdef inline bint _span_digits(const char* s, Py_ssize_t n) noexcept:
     return True
 
 
-cdef object _ascii_lower_latin1(const char* s, Py_ssize_t n):
-    """Lowercased ASCII copy of ``s`` as a Latin-1 Unicode string."""
-    cdef char stack[512]
-    cdef char* buf
-    cdef bint heap = False
+cdef object _ascii_lower(const char* s, Py_ssize_t n, bint utf8):
+    """Lowercased ASCII copy of ``s`` (Latin-1 when ``utf8`` is false)."""
     cdef Py_ssize_t i
+    cdef unsigned char bits = 0
     cdef unsigned char c
+    cdef object out
+    cdef unsigned char* dst
+    cdef bytes tmp
+    cdef char* buf
     if n <= 0:
         return ""
-    if n <= 512:
-        buf = stack
-    else:
-        buf = <char*>malloc(<size_t>n)
-        if buf == NULL:
-            raise MemoryError()
-        heap = True
-    try:
+    for i in range(n):
+        bits |= <unsigned char>s[i]
+    if bits < 128 or not utf8:
+        out = PyUnicode_New(n, 127 if bits < 128 else 255)
+        dst = <unsigned char*>PyUnicode_1BYTE_DATA(out)
         for i in range(n):
             c = <unsigned char>s[i]
             if 65 <= c <= 90:
                 c += 32
-            buf[i] = <char>c
-        return PyUnicode_DecodeLatin1(buf, n, NULL)
-    finally:
-        if heap:
-            free(buf)
-
-
-cdef object _ascii_lower_utf8(const char* s, Py_ssize_t n):
-    """Lowercased ASCII copy of UTF-8 ``s`` as a Unicode string."""
-    cdef char stack[512]
-    cdef char* buf
-    cdef bint heap = False
-    cdef Py_ssize_t i
-    cdef unsigned char c
-    if n <= 0:
-        return ""
-    if n <= 512:
-        buf = stack
-    else:
-        buf = <char*>malloc(<size_t>n)
-        if buf == NULL:
-            raise MemoryError()
-        heap = True
-    try:
-        for i in range(n):
-            c = <unsigned char>s[i]
-            if 65 <= c <= 90:
-                c += 32
-            buf[i] = <char>c
-        return PyUnicode_DecodeUTF8(buf, n, NULL)
-    finally:
-        if heap:
-            free(buf)
+            dst[i] = c
+        return out
+    tmp = PyBytes_FromStringAndSize(NULL, n)
+    buf = PyBytes_AS_STRING(tmp)
+    for i in range(n):
+        c = <unsigned char>s[i]
+        if 65 <= c <= 90:
+            c += 32
+        buf[i] = <char>c
+    return PyUnicode_DecodeUTF8(buf, n, NULL)
 
 
 cdef void _host_without_port_span(
@@ -449,7 +425,7 @@ cdef object _host_without_port_n(const char* s, Py_ssize_t n):
     cdef Py_ssize_t start = 0
     cdef Py_ssize_t m = 0
     _host_without_port_span(s, n, &start, &m)
-    return _ascii_lower_latin1(s + start, m)
+    return _ascii_lower(s + start, m, False)
 
 
 cdef bytes _quote_path(object path):
@@ -487,7 +463,7 @@ def host_without_port(str host not None):
     cdef Py_ssize_t m = 0
     cdef const char* p = PyUnicode_AsUTF8AndSize(host, &n)
     _host_without_port_span(p, n, &start, &m)
-    return _ascii_lower_utf8(p + start, m)
+    return _ascii_lower(p + start, m, True)
 
 
 def decode_request_path(raw):

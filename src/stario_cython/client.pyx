@@ -3133,30 +3133,14 @@ cdef class EventReader:
         return event
 
 
-# -- last: this module's functions that the request path calls from Python --
-
-cdef extern from "Python.h":
-    PyObject* PyDict_GetItemString(object d, const char* key)
-
 # The process-wide helpers (`freeze`, `freeze_code`, `Shared`) live in
 # stario_cython.exchange; this module needs only the C rule.
 cdef extern from "stario_immortal.h":
     int stario_immortalize_owned(PyObject* op)
 
 
-cdef void _freeze_functions(dict namespace) noexcept:
-    """Make the module-level functions that Python code calls per request immortal.
-
-    A Cython function object is an ordinary object to the interpreter:
-    every call from another thread writes its refcount. Only the module
-    dict refers to these, and the importing thread built them.
-    """
-    cdef PyObject* fn
-    cdef const char* name
-    for name in (b"plain_url", b"split_plain", b"check_request"):
-        fn = PyDict_GetItemString(namespace, name)
-        if fn != NULL:
-            stario_immortalize_owned(fn)
-
-
-_freeze_functions(globals())
+# Make module-level Cython functions immortal (free-threaded builds).
+for _v in list(globals().values()):
+    if type(_v) is type(check_request) and getattr(_v, "__module__", None) == __name__:
+        stario_immortalize_owned(<PyObject*>_v)
+del _v
