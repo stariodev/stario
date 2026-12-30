@@ -792,11 +792,12 @@ def phase_multicore(target: str, cfg, run_dir: Path, results: Results, phases) -
 # every target instead of landing on whichever happened to run last.
 GROUPS = [
     ("http", {"throughput", "sweep", "mixed"}, phase_http,
-     lambda t: t not in MULTICORE_ONLY or t in FT_TARGETS),
-    ("compress", {"compress"}, phase_compress, lambda t: t in COMPRESSING),
+     lambda t, explicit: t not in MULTICORE_ONLY or (explicit and t in FT_TARGETS)),
+    ("compress", {"compress"}, phase_compress,
+     lambda t, explicit: t in COMPRESSING and (explicit or t not in FT_TARGETS)),
     ("capacity", {"sse", "conns"}, phase_capacity,
-     lambda t: t not in MULTICORE_ONLY or t in FT_TARGETS),
-    ("multicore", {"multicore"}, phase_multicore, lambda t: t in MULTICORE),
+     lambda t, explicit: t not in MULTICORE_ONLY or (explicit and t in FT_TARGETS)),
+    ("multicore", {"multicore"}, phase_multicore, lambda t, _explicit: t in MULTICORE),
 ]
 
 
@@ -1067,12 +1068,18 @@ def main() -> None:
     default = [t for t in TARGETS if t not in MULTICORE_ONLY | RING | BASE_TARGETS]
     if "multicore" in phases:
         default += sorted(MULTICORE_ONLY - RING - BASE_TARGETS)
+    explicit_targets = bool(cfg.targets)
     for t in cfg.targets or default:
         targets += t.split(",")
     for t in targets:
         if t not in TARGETS:
             sys.exit(f"unknown target {t}; choose from {', '.join(TARGETS)}")
-    if not any(t.startswith("stario") for t in targets) and phases - {"multicore"}:
+    single_core_stario = any(
+        t.startswith("stario")
+        and (t not in MULTICORE_ONLY or (explicit_targets and t in FT_TARGETS))
+        for t in targets
+    )
+    if not single_core_stario and phases - {"multicore"}:
         targets.insert(0, "stario")  # the reference page and the baseline column
     for tool in ("uv", "wrk", "taskset"):
         if not shutil.which(tool):
@@ -1118,7 +1125,7 @@ def main() -> None:
     for group, group_phases, run, applies in GROUPS:
         if not phases & group_phases:
             continue
-        group_targets = [t for t in targets if applies(t)]
+        group_targets = [t for t in targets if applies(t, explicit_targets)]
         rounds = (cfg.capacity_rounds or cfg.rounds) if group == "capacity" else cfg.rounds
         for r in range(rounds):
             order = round_order(group_targets, r, rounds)

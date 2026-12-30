@@ -721,6 +721,15 @@ def _emit_cached(writer: Writer, cached: _Cached, encoding: bytes | None) -> Non
     writer.write_headers(200).end(body)
 
 
+def _accept_encoding_header(request: RequestHeaders) -> bytes:
+    values = request.unsafe_getlist(b"accept-encoding")
+    if not values:
+        return b""
+    if len(values) == 1:
+        return values[0]
+    return b", ".join(values)
+
+
 def _emit_ready(request: RequestHeaders, writer: Writer, ready: _Ready) -> None:
     """`_Mount._serve` for a held `Assets` file and a request without `Range`.
 
@@ -728,9 +737,7 @@ def _emit_ready(request: RequestHeaders, writer: Writer, ready: _Ready) -> None:
     body go out through the same two functions `_serve` uses.
     """
     encoding = (
-        negotiate_content_encoding(
-            request.unsafe_get(b"accept-encoding", b""), ready.vary, CODECS
-        )
+        negotiate_content_encoding(_accept_encoding_header(request), ready.vary, CODECS)
         if ready.vary
         else None
     )
@@ -1144,7 +1151,7 @@ class _Mount:
             None
             if byte_range is not None or not encodings
             else negotiate_content_encoding(
-                request.unsafe_get(b"accept-encoding", b""),
+                _accept_encoding_header(request),
                 tuple(encodings),
                 CODECS,
             )

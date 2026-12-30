@@ -165,17 +165,19 @@ Targets (one worker each unless the phase says otherwise):
 | `stario-mp` | N GIL Stario processes sharing the port with `SO_REUSEPORT`, via the benchmark launcher `apps/stario_mp.py` (multicore phase only; Stario ships no multi-process mode, and each process has its own `Relay`) |
 
 Opt-in targets, run only when named on the command line: the same Stario app
-on [loopyloop](https://github.com/Bobowski/loopyloop), an asyncio loop on
-io_uring with an epoll fallback, instead of uvloop (launcher
-`apps/stario_loopy.py`). They install `LOOPYLOOP_SPEC`, a checkout next to
-this one by default. Each launcher exits if loopyloop picks another backend
-than the one asked for.
+on `ringloop`, an asyncio loop on io_uring with an epoll fallback, instead of
+uvloop (launcher `apps/stario_ring.py`). They install `RINGLOOP_SPEC`, a
+checkout next to this one by default. Each launcher exits if ringloop picks
+another backend than the one asked for. Baseline targets install
+`STARIO_BASE_SPEC` / `STARIO_FT_BASE_SPEC` (default `stario==6.0.0`) for
+interleaved A/B comparisons.
 
 | Target | What runs |
 | --- | --- |
-| `stario-loopy` / `stario-loopy-epoll` | one loop, io_uring / epoll backend |
-| `stario-mp-loopy` | `stario-mp` on loopyloop (multicore phase only) |
-| `stario-ft-loopy` | `stario-ft` on loopyloop with `PYTHON_GIL=0` (multicore phase only; loopyloop doesn't declare free-threading support yet, so this row is experimental) |
+| `stario-ring` / `stario-ring-epoll` | one loop, io_uring / epoll backend |
+| `stario-ring-base` | `STARIO_BASE_SPEC` on ringloop (io_uring) |
+| `stario-mp-ring` | `stario-mp` on ringloop (io_uring; multicore phase only) |
+| `stario-ft-ring` / `stario-ft-ring-base` | `stario-ft` / `STARIO_FT_BASE_SPEC` on ringloop (io_uring) |
 
 The Stario target installs `stario @ file://<checkout>` (a source build:
 needs the native libraries in [`CYTHON.md`](../CYTHON.md)). To benchmark a

@@ -121,11 +121,11 @@ def _same_loop_factory(
     without arguments, as all of those are.
     """
     loop_class: Any = type(loop)
-    ring_backend = (
-        getattr(loop, "backend", None)
-        if loop_implementation(loop) == "ringloop"
-        else None
+    is_ringloop = any(
+        (cls.__module__ or "").split(".", 1)[0] == "ringloop"
+        for cls in type(loop).__mro__
     )
+    ring_backend = getattr(loop, "backend", None) if is_ringloop else None
 
     def new_loop() -> asyncio.AbstractEventLoop:
         try:
@@ -758,26 +758,37 @@ class Server:
             try:
                 loop.add_signal_handler(sig, on_signal)
                 loop_signals.append(sig)
-            except NotImplementedError, RuntimeError, ValueError:
+            except NotImplementedError, RuntimeError, ValueError, OSError:
                 try:
                     signal.signal(sig, _on_signal)
-                except RuntimeError, ValueError:
+                except RuntimeError, ValueError, OSError:
                     previous_handlers.pop(sig, None)
 
         try:
             yield
         finally:
-            for sig in loop_signals:
-                with suppress(NotImplementedError, RuntimeError, ValueError):
-                    loop.remove_signal_handler(sig)
-            for sig, previous in previous_handlers.items():
-                try:
-                    if app.shutting_down:
-                        signal.signal(sig, signal.SIG_IGN)
-                    else:
-                        signal.signal(sig, previous)
-                except RuntimeError, ValueError:
-                    continue
+            old_mask = None
+            if loop_signals and hasattr(signal, "pthread_sigmask"):
+                with suppress(OSError, ValueError):
+                    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, loop_signals)
+            try:
+                for sig in loop_signals:
+                    with suppress(
+                        NotImplementedError, RuntimeError, ValueError, OSError
+                    ):
+                        loop.remove_signal_handler(sig)
+                for sig, previous in previous_handlers.items():
+                    try:
+                        if app.shutting_down:
+                            signal.signal(sig, signal.SIG_IGN)
+                        elif previous is not None:
+                            signal.signal(sig, previous)
+                    except RuntimeError, ValueError, OSError, TypeError:
+                        continue
+            finally:
+                if old_mask is not None:
+                    with suppress(OSError, ValueError):
+                        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
     @contextmanager
     def _unix_listen_socket(self) -> Generator[socket.socket | None]:

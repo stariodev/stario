@@ -5,9 +5,14 @@ asset fingerprints."""
 cimport cython
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
 from cpython.pycapsule cimport PyCapsule_New
+from cpython.ref cimport PyObject
 from libc.stdint cimport uint64_t
 from cpython.buffer cimport PyBUF_FORMAT, PyBUF_ND, PyBuffer_Release, PyObject_GetBuffer
 from libc.string cimport memcpy, memset
+
+cdef extern from "stario_immortal.h":
+    int STARIO_FREE_THREADED
+    int stario_immortalize_owned(PyObject* op) noexcept
 
 cdef extern from "Python.h":
     ctypedef struct PyMutex:
@@ -552,3 +557,11 @@ cdef class xxh64:
 
     def hexdigest(self):
         return f"{self._digest():016x}"
+
+
+# Make module-level Cython functions immortal (free-threaded builds).
+if STARIO_FREE_THREADED:
+    for _v in list(globals().values()):
+        if type(_v) is type(brotli_compress) and getattr(_v, "__module__", None) == __name__:
+            stario_immortalize_owned(<PyObject*>_v)
+    del _v

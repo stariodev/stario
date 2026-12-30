@@ -1,6 +1,5 @@
 """HTTP content-coding negotiation and one-shot encoding for precompressed files."""
 
-import math
 from collections.abc import Iterable
 
 from stario._env import env_int, env_optional_int, env_optional_str
@@ -11,6 +10,9 @@ from stario_cython.exchange import (
 )
 from stario_cython.exchange import (
     negotiate_content_encoding as negotiate_content_encoding,
+)
+from stario_cython.exchange import (
+    parse_accept_encoding as parse_accept_encoding,
 )
 
 # `negotiate_content_encoding` honors `Accept-Encoding` q-values, then prefers
@@ -57,46 +59,6 @@ def _normalize_preference(
         return _ENCODING_PREFERENCE
     ordered = names + [name for name in _ENCODING_PREFERENCE if name not in seen]
     return ordered[0], ordered[1], ordered[2]
-
-
-def _parse_accept_encoding_uncached(accept_encoding: bytes) -> dict[bytes, float]:
-    parsed: dict[bytes, float] = {}
-
-    if b";" not in accept_encoding:
-        for raw_part in accept_encoding.split(b","):
-            token = raw_part.strip().lower()
-            if token:
-                parsed[token] = 1.0
-        return parsed
-
-    for raw_part in accept_encoding.split(b","):
-        token, sep, params = raw_part.partition(b";")
-        token = token.strip().lower()
-        if not token:
-            continue
-
-        q = 1.0
-        while sep:
-            param, sep, params = params.partition(b";")
-            key, eq, value = param.partition(b"=")
-            if eq and key.strip().lower() == b"q":
-                try:
-                    q = float(value)
-                except ValueError:
-                    q = 0.0
-                if not math.isfinite(q):
-                    q = 0.0
-                break
-
-        parsed[token] = max(0.0, min(1.0, q))
-    return parsed
-
-
-def parse_accept_encoding(accept_encoding: str | bytes) -> dict[bytes, float]:
-    """Parse `Accept-Encoding` into lowercased token bytes -> q-value."""
-    if isinstance(accept_encoding, str):
-        accept_encoding = accept_encoding.encode("latin-1")
-    return _parse_accept_encoding_uncached(accept_encoding)
 
 
 DEFAULT_MIN_SIZE = 512

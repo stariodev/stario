@@ -230,7 +230,7 @@ cdef inline int _intern_lookup(const char* src, size_t n) noexcept:
 
 cdef object _intern_wire_lower(const char* lower, size_t n):
     cdef int index
-    if n >= HEADER_NAME_STACK - 2:
+    if n >= HEADER_NAME_STACK:
         raise ValueError("Invalid header name: too long")
     index = _intern_lookup(lower, n)
     if index < 0:
@@ -530,7 +530,7 @@ cdef class Headers:
         cdef bytes key = <bytes>name
         cdef char buf[HEADER_NAME_STACK]
         cdef Py_ssize_t n = PyBytes_GET_SIZE(key)
-        if n >= HEADER_NAME_STACK - 2:
+        if n >= HEADER_NAME_STACK:
             raise ValueError("Invalid header name: too long")
         _lower_copy(buf, PyBytes_AS_STRING(key), <size_t>n)
         self._set_lower(buf, n, value)
@@ -539,7 +539,7 @@ cdef class Headers:
         cdef bytes key = <bytes>name
         cdef char buf[HEADER_NAME_STACK]
         cdef Py_ssize_t n = PyBytes_GET_SIZE(key)
-        if n >= HEADER_NAME_STACK - 2:
+        if n >= HEADER_NAME_STACK:
             raise ValueError("Invalid header name: too long")
         _lower_copy(buf, PyBytes_AS_STRING(key), <size_t>n)
         self._add_lower(buf, n, value)

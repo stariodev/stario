@@ -370,22 +370,58 @@ cdef extern from *:
     static int stario_date_line(long long second, char* out, size_t cap) {
         static const char days[] = "SunMonTueWedThuFriSat";
         static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-        struct tm parts;
-        time_t t = (time_t)second;
-    #if defined(_WIN32)
-        if (gmtime_s(&parts, &t) != 0) {
+        if (second < -62167219200LL || second > 253402300799LL || cap < 38) {
             return -1;
         }
-    #else
-        if (gmtime_r(&t, &parts) == NULL) {
-            return -1;
+        int64_t days_epoch = second / 86400;
+        int64_t rem = second % 86400;
+        if (rem < 0) {
+            rem += 86400;
+            days_epoch -= 1;
         }
-    #endif
-        return snprintf(
-            out, cap, "date: %.3s, %02d %.3s %04d %02d:%02d:%02d GMT\\r\\n",
-            days + parts.tm_wday * 3, parts.tm_mday, months + parts.tm_mon * 3,
-            parts.tm_year + 1900, parts.tm_hour, parts.tm_min, parts.tm_sec
-        );
+        int wday = (int)((days_epoch + 4) % 7);
+        if (wday < 0) {
+            wday += 7;
+        }
+        int hour = (int)(rem / 3600);
+        int minute = (int)((rem % 3600) / 60);
+        int sec = (int)(rem % 60);
+        /* Howard Hinnant civil_from_days (proleptic Gregorian, years 0000..9999). */
+        int64_t z = days_epoch + 719468;
+        int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+        uint64_t doe = (uint64_t)(z - era * 146097);
+        uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        int64_t y = (int64_t)yoe + era * 400;
+        uint64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        uint64_t mp = (5 * doy + 2) / 153;
+        int day = (int)(doy - (153 * mp + 2) / 5 + 1);
+        int month = (int)(mp < 10 ? mp + 3 : mp - 9);
+        int year = (int)(y + (month <= 2));
+        memcpy(out, "date: ", 6);
+        memcpy(out + 6, days + wday * 3, 3);
+        out[9] = ',';
+        out[10] = ' ';
+        out[11] = (char)('0' + day / 10);
+        out[12] = (char)('0' + day % 10);
+        out[13] = ' ';
+        memcpy(out + 14, months + (month - 1) * 3, 3);
+        out[17] = ' ';
+        out[18] = (char)('0' + (year / 1000) % 10);
+        out[19] = (char)('0' + (year / 100) % 10);
+        out[20] = (char)('0' + (year / 10) % 10);
+        out[21] = (char)('0' + year % 10);
+        out[22] = ' ';
+        out[23] = (char)('0' + hour / 10);
+        out[24] = (char)('0' + hour % 10);
+        out[25] = ':';
+        out[26] = (char)('0' + minute / 10);
+        out[27] = (char)('0' + minute % 10);
+        out[28] = ':';
+        out[29] = (char)('0' + sec / 10);
+        out[30] = (char)('0' + sec % 10);
+        memcpy(out + 31, " GMT\\r\\n", 6);
+        out[37] = '\\0';
+        return 37;
     }
 
     /* Recycle uniqueness and the test counter are per OS thread. */
@@ -622,7 +658,7 @@ cdef int _parse_qvalue(
     if start >= end:
         return 0
 
-    # "1" or "1.000..0" — the only forms above 0.
+    # "1" or "1.0".."1.000" — RFC 9110 §12.4.2, the only forms above 0.
     if value[start] == <char>49:
         start += 1
         if start == end:
@@ -630,10 +666,13 @@ cdef int _parse_qvalue(
         if value[start] != <char>46:
             return 0
         start += 1
-        while start < end:
+        while start < end and digits < 3:
             if value[start] != <char>48:
                 return 0
+            digits += 1
             start += 1
+        if start != end:
+            return 0
         return 1000
 
     if value[start] != <char>48:
@@ -677,6 +716,49 @@ cdef inline void _reset_ae_q(AcceptEncodingQ* q) noexcept:
     q.identity = -1
 
 
+cdef int _parse_segment_qvalue(
+    const char* value,
+    size_t separator,
+    size_t segment_end,
+) noexcept:
+    cdef size_t param_start = separator
+    cdef size_t param_end
+    cdef size_t equals
+    cdef size_t key_start
+    cdef size_t key_end
+    while param_start < segment_end:
+        param_start += 1
+        param_end = param_start
+        while param_end < segment_end and value[param_end] != <char>59:
+            param_end += 1
+        equals = param_start
+        while equals < param_end and value[equals] != <char>61:
+            equals += 1
+        key_start = param_start
+        while key_start < equals and (
+            value[key_start] == <char>32
+            or value[key_start] == <char>9
+        ):
+            key_start += 1
+        key_end = equals
+        while key_end > key_start and (
+            value[key_end - 1] == <char>32
+            or value[key_end - 1] == <char>9
+        ):
+            key_end -= 1
+        if (
+            equals < param_end
+            and key_end - key_start == 1
+            and (
+                value[key_start] == <char>113
+                or value[key_start] == <char>81
+            )
+        ):
+            return _parse_qvalue(value, equals + 1, param_end)
+        param_start = param_end
+    return 1000
+
+
 cdef void _scan_accept_encoding(
     const char* value,
     size_t length,
@@ -686,11 +768,6 @@ cdef void _scan_accept_encoding(
     cdef size_t segment_end
     cdef size_t separator
     cdef size_t token_end
-    cdef size_t param_start
-    cdef size_t param_end
-    cdef size_t equals
-    cdef size_t key_start
-    cdef size_t key_end
     cdef int qval
     while start < length:
         segment_end = start
@@ -710,39 +787,7 @@ cdef void _scan_accept_encoding(
         ):
             token_end -= 1
 
-        qval = 1000
-        param_start = separator
-        while param_start < segment_end:
-            param_start += 1
-            param_end = param_start
-            while param_end < segment_end and value[param_end] != <char>59:
-                param_end += 1
-            equals = param_start
-            while equals < param_end and value[equals] != <char>61:
-                equals += 1
-            key_start = param_start
-            while key_start < equals and (
-                value[key_start] == <char>32
-                or value[key_start] == <char>9
-            ):
-                key_start += 1
-            key_end = equals
-            while key_end > key_start and (
-                value[key_end - 1] == <char>32
-                or value[key_end - 1] == <char>9
-            ):
-                key_end -= 1
-            if (
-                equals < param_end
-                and key_end - key_start == 1
-                and (
-                    value[key_start] == <char>113
-                    or value[key_start] == <char>81
-                )
-            ):
-                qval = _parse_qvalue(value, equals + 1, param_end)
-                break
-            param_start = param_end
+        qval = _parse_segment_qvalue(value, separator, segment_end)
 
         if _token_equals(value, start, token_end, "br", 2):
             q.br = qval
@@ -782,7 +827,7 @@ cdef inline int _pick_encoding(
     return best
 
 
-cdef inline int _encoding_id(object token) noexcept:
+cdef inline int _encoding_id(object token) except -2:
     if token == b"br":
         return ENCODING_BR
     if token == b"zstd":
@@ -790,6 +835,66 @@ cdef inline int _encoding_id(object token) noexcept:
     if token == b"gzip":
         return ENCODING_GZIP
     return -1
+
+
+cdef bytes _accept_encoding_bytes(object accept_encoding):
+    if type(accept_encoding) is bytes:
+        return <bytes>accept_encoding
+    if isinstance(accept_encoding, str):
+        return (<str>accept_encoding).encode("utf-8", "replace")
+    if isinstance(accept_encoding, (bytes, bytearray, memoryview)):
+        return bytes(accept_encoding)
+    raise TypeError(
+        f"Accept-Encoding must be str or bytes-like, got {type(accept_encoding).__name__}"
+    )
+
+
+def parse_accept_encoding(accept_encoding):
+    """Parse ``Accept-Encoding`` into lowercased token bytes -> q-value."""
+    cdef bytes accept_bytes = _accept_encoding_bytes(accept_encoding)
+    cdef const char* value = PyBytes_AS_STRING(accept_bytes)
+    cdef size_t length = <size_t>PyBytes_GET_SIZE(accept_bytes)
+    cdef dict parsed = {}
+    cdef size_t start = 0
+    cdef size_t segment_end
+    cdef size_t separator
+    cdef size_t token_end
+    cdef size_t tok_len
+    cdef size_t i
+    cdef int qval
+    cdef object token
+    cdef char* dst
+    cdef unsigned char ch
+    while start < length:
+        segment_end = start
+        while segment_end < length and value[segment_end] != <char>44:
+            segment_end += 1
+        while start < segment_end and (
+            value[start] == <char>32 or value[start] == <char>9
+        ):
+            start += 1
+        separator = start
+        while separator < segment_end and value[separator] != <char>59:
+            separator += 1
+        token_end = separator
+        while token_end > start and (
+            value[token_end - 1] == <char>32
+            or value[token_end - 1] == <char>9
+        ):
+            token_end -= 1
+        if token_end > start:
+            qval = _parse_segment_qvalue(value, separator, segment_end)
+            tok_len = token_end - start
+            token = PyBytes_FromStringAndSize(NULL, <Py_ssize_t>tok_len)
+            dst = PyBytes_AS_STRING(token)
+            for i in range(tok_len):
+                ch = <unsigned char>value[start + i]
+                if 65 <= ch <= 90:
+                    ch += 32
+                dst[i] = <char>ch
+            parsed[token] = qval / 1000.0
+        start = segment_end + 1
+    return parsed
 
 
 cdef tuple _DEFAULT_ENCODING_PREFERENCE = (b"zstd", b"br", b"gzip")
@@ -809,14 +914,9 @@ def negotiate_content_encoding(
     cdef AcceptEncodingQ q
     cdef bint custom = False
     cdef list pref_list
-    if not accept_encoding:
+    if accept_encoding is None:
         return None
-    if type(accept_encoding) is bytes:
-        accept_bytes = <bytes>accept_encoding
-    elif isinstance(accept_encoding, str):
-        accept_bytes = (<str>accept_encoding).encode("latin-1")
-    else:
-        accept_bytes = bytes(accept_encoding)
+    accept_bytes = _accept_encoding_bytes(accept_encoding)
     if not accept_bytes:
         return None
 
@@ -836,8 +936,6 @@ def negotiate_content_encoding(
         pref_list.append(item)
 
     if custom:
-        from stario.http.compression import parse_accept_encoding
-
         accepted = parse_accept_encoding(accept_bytes)
         wildcard_q = accepted.get(b"*", 0.0)
         available_items = (
@@ -880,9 +978,9 @@ def http_date(long long second):
     """Format a POSIX timestamp as RFC 9110 IMF-fixdate bytes."""
     cdef char buf[64]
     cdef int n = stario_date_line(second, buf, 64)
-    if n < 8 or n >= 64:
+    if n != 37:
         raise ValueError(f"invalid HTTP date timestamp: {second}")
-    return PyBytes_FromStringAndSize(buf + 6, n - 8)
+    return PyBytes_FromStringAndSize(buf + 6, 29)
 
 
 cdef inline bint _may_have_body(int status) noexcept:
@@ -1908,9 +2006,6 @@ cdef class RequestExchange:
             elif memcmp(name, "expect", 6) == 0:
                 if _contains_token(value, value_length, "100-continue", 12):
                     self._req_expect_continue = True
-        elif name_length == 10 and memcmp(name, "connection", 10) == 0:
-            if _contains_token(value, value_length, "close", 5):
-                self._req_connection_close = True
         elif name_length == 13 and memcmp(name, "authorization", 13) == 0:
             if self._req_authorization_index < 0:
                 self._req_authorization_index = self._req_raw_count
@@ -2052,7 +2147,6 @@ cdef class RequestExchange:
     cdef void _clear_hot_request_headers(self) noexcept:
         self._req_encoding = ENCODING_NONE
         self._req_expect_continue = False
-        self._req_connection_close = False
         self._req_content_length = -1
         self._req_accept_present = False
         _reset_ae_q(&self._req_ae)
@@ -4148,7 +4242,9 @@ cdef class RequestHeaders:
 
     cdef object c_get(self, object name):
         cdef bytes key = name
-        return self.c_get_n(<const char*>key, <Py_ssize_t>len(key))
+        if key is None:
+            raise TypeError("header name must be bytes")
+        return self.c_get_n(PyBytes_AS_STRING(key), PyBytes_GET_SIZE(key))
 
     cdef object c_request_indexed(self, Py_ssize_t index):
         cdef RawHeader* header
@@ -4186,7 +4282,7 @@ cdef class RequestHeaders:
         for index in range(self._count()):
             header = &table[index]
             if (
-                header.name_length == <uint32_t>query_length
+                <Py_ssize_t>header.name_length == query_length
                 and memcmp(
                     arena + header.name_offset,
                     query,
@@ -4223,7 +4319,7 @@ cdef class RequestHeaders:
         for index in range(start, self._count()):
             header = &table[index]
             if (
-                header.name_length == <uint32_t>query_length
+                <Py_ssize_t>header.name_length == query_length
                 and memcmp(
                     arena + header.name_offset,
                     query,
@@ -4307,7 +4403,9 @@ cdef class RequestHeaders:
 
     def unsafe_getlist(self, name):
         cdef bytes key = name
-        return self.c_getlist_n(<const char*>key, <Py_ssize_t>len(key))
+        if key is None:
+            raise TypeError("header name must be bytes")
+        return self.c_getlist_n(PyBytes_AS_STRING(key), PyBytes_GET_SIZE(key))
 
     def items(self):
         cdef RawHeader* table = self._headers()
@@ -4366,20 +4464,12 @@ cdef class RequestHeaders:
         cdef set seen = set()
         for index in range(self._count()):
             header = &table[index]
-            if header.name_length < HEADER_NAME_STACK - 2:
-                seen.add(
-                    _intern_wire_lower(
-                        arena + header.name_offset,
-                        header.name_length,
-                    )
+            seen.add(
+                PyBytes_FromStringAndSize(
+                    arena + header.name_offset,
+                    header.name_length,
                 )
-            else:
-                seen.add(
-                    PyBytes_FromStringAndSize(
-                        arena + header.name_offset,
-                        header.name_length,
-                    )
-                )
+            )
         return len(seen)
 
     def __bool__(self):
@@ -5017,54 +5107,66 @@ cdef class Connections:
 _LOOP_ATTRIBUTE = "_stario_connections"
 _LOOP_CONN_LOCK = _threading.Lock()
 _LOOP_CONN_FALLBACK = _weakref.WeakKeyDictionary()
+_LOOP_CONN_STRONG = {}
+
+
+cdef object _resolve_loop_connections(object loop, Connections provided):
+    cdef object existing
+    cdef bint weakrefable = True
+    cdef object loop_id
+    cdef object entry
+    cdef object dead_id
+    cdef object is_closed
+    cdef list dead_ids
+    cdef Connections conns
+    with _LOOP_CONN_LOCK:
+        existing = getattr(loop, _LOOP_ATTRIBUTE, None)
+        if existing is not None:
+            return existing
+        try:
+            existing = _LOOP_CONN_FALLBACK.get(loop)
+        except TypeError:
+            weakrefable = False
+            loop_id = id(loop)
+            entry = _LOOP_CONN_STRONG.get(loop_id)
+            if entry is not None and entry[0] is loop:
+                return entry[1]
+        else:
+            if existing is not None:
+                return existing
+        conns = provided if provided is not None else Connections()
+        try:
+            setattr(loop, _LOOP_ATTRIBUTE, conns)
+            return conns
+        except AttributeError:
+            if weakrefable:
+                _LOOP_CONN_FALLBACK[loop] = conns
+            else:
+                dead_ids = []
+                for dead_id, entry in _LOOP_CONN_STRONG.items():
+                    is_closed = getattr(entry[0], "is_closed", None)
+                    if is_closed is not None and is_closed():
+                        dead_ids.append(dead_id)
+                for dead_id in dead_ids:
+                    del _LOOP_CONN_STRONG[dead_id]
+                _LOOP_CONN_STRONG[id(loop)] = (loop, conns)
+            return conns
 
 
 def loop_connections(loop):
     """The ``Connections`` of ``loop``: the server's, or one made on first use."""
-    try:
-        return getattr(loop, _LOOP_ATTRIBUTE)
-    except AttributeError:
-        pass
-    connections = Connections()
-    try:
-        setattr(loop, _LOOP_ATTRIBUTE, connections)
-        return connections
-    except AttributeError:
-        with _LOOP_CONN_LOCK:
-            existing = _LOOP_CONN_FALLBACK.get(loop)
-            if existing is None:
-                _LOOP_CONN_FALLBACK[loop] = connections
-                return connections
-            return existing
+    existing = getattr(loop, _LOOP_ATTRIBUTE, None)
+    if existing is not None:
+        return existing
+    return _resolve_loop_connections(loop, None)
 
 
 def bind_loop_connections(loop, Connections connections not None):
     """Make ``connections`` the loop's clock for client deadlines, unless it has one."""
-    try:
-        existing = getattr(loop, _LOOP_ATTRIBUTE)
-    except AttributeError:
-        try:
-            setattr(loop, _LOOP_ATTRIBUTE, connections)
-            return connections
-        except AttributeError:
-            with _LOOP_CONN_LOCK:
-                existing = _LOOP_CONN_FALLBACK.get(loop)
-                if existing is None:
-                    _LOOP_CONN_FALLBACK[loop] = connections
-                    return connections
-                return existing
-    if existing is None:
-        try:
-            setattr(loop, _LOOP_ATTRIBUTE, connections)
-            return connections
-        except AttributeError:
-            with _LOOP_CONN_LOCK:
-                existing = _LOOP_CONN_FALLBACK.get(loop)
-                if existing is None:
-                    _LOOP_CONN_FALLBACK[loop] = connections
-                    return connections
-                return existing
-    return existing
+    existing = getattr(loop, _LOOP_ATTRIBUTE, None)
+    if existing is not None:
+        return existing
+    return _resolve_loop_connections(loop, connections)
 
 
 from abc import ABCMeta
@@ -5102,13 +5204,9 @@ cdef object _freeze(object obj):
             if frozen is not item:
                 changed = True
             items.append(frozen)
-        if not changed and stario_immortalize(<PyObject*>obj):
-            return obj
         copy = tuple(items) if kind is tuple else frozenset(items)
         stario_immortalize(<PyObject*>copy)
         return copy
-    if stario_immortalize(<PyObject*>obj):  # a temporary nothing else holds
-        return obj
     if kind is bytes:
         copy = PyBytes_FromStringAndSize(PyBytes_AS_STRING(obj), PyBytes_GET_SIZE(obj))
     elif kind is float:
@@ -5127,10 +5225,10 @@ cdef object _freeze(object obj):
 def freeze(obj):
     """``obj`` as an object every thread may read without writing its refcount.
 
-    On a free-threaded build: a temporary that nothing else references is
-    made immortal in place; for a str, bytes, float, int, tuple or frozenset
-    that others hold, an equal immortal copy is returned (a str is
-    interned); any other object comes back as it is. With the GIL, ``obj``
+    On a free-threaded build: for a ``str``, ``bytes``, ``float``, ``int``,
+    ``tuple`` or ``frozenset``, returns an equal immortal copy (a ``str`` is
+    interned); any other object comes back unchanged (use ``new_shared()`` or
+    ``freeze_owned()`` for in-place immortalization). With the GIL, ``obj``
     itself. Only for objects that live as long as the process: an immortal
     object is never freed.
     """

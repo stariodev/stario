@@ -636,7 +636,10 @@ cdef int _cb_chunk_header(llhttp_t* parser) noexcept:
         return -1
     if not proto.h1_chunked:
         return 0
-    proto.h1_credit = 16 + 2 * <long long>stario_parser_content_length(parser)
+    cdef uint64_t chunk_len = stario_parser_content_length(parser)
+    if chunk_len > (<uint64_t>1 << 40):
+        chunk_len = <uint64_t>1 << 40
+    proto.h1_credit = 16 + 2 * <long long>chunk_len
     # Stop llhttp here: ``_h1_exec`` reads where the size line ended and
     # counts the framing before it (one extra execute per chunk).
     proto.h1_pause = PAUSE_AT_CHUNK
@@ -2182,14 +2185,7 @@ cdef class CHttpProtocol(HttpConnection):
             or ((flags & F_CONTENT_LENGTH) != 0 and content_length > 0)
         )
         # Recycle resets this; snapshot first if the connection still needs it.
-        exchange._keep_alive = (
-            llhttp_should_keep_alive(self.parser) != 0
-            or (
-                http_major == 1
-                and http_minor == 1
-                and not exchange._req_connection_close
-            )
-        )
+        exchange._keep_alive = llhttp_should_keep_alive(self.parser) != 0
 
         if http_major != 1:
             self._protocol_error(400, "Invalid HTTP request")
@@ -2218,9 +2214,7 @@ cdef class CHttpProtocol(HttpConnection):
             self._protocol_error(
                 431,
                 "Request header fields too large",
-                has_body
-                or not exchange._keep_alive
-                or llhttp_should_keep_alive(self.parser) == 0,
+                has_body or not exchange._keep_alive,
             )
             return
 

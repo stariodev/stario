@@ -303,7 +303,6 @@ cdef class RequestExchange:
     # Request-scoped flags reused by dispatch, body, and the writer.
     cdef int _req_encoding
     cdef bint _req_expect_continue
-    cdef bint _req_connection_close
     cdef Py_ssize_t _req_content_length
     cdef char* _req_arena
     cdef Py_ssize_t _req_arena_len
