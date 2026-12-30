@@ -434,7 +434,7 @@ cdef inline bytes _trusted_bytes(object value):
     if type(value) is str:
         return (<str>value).encode("latin-1")
     raise TypeError(
-        f"Headers() keys and values must be str or bytes, not {type(value).__name__}"
+        f"Header keys and values must be str or bytes, not {type(value).__name__}"
     )
 
 
@@ -488,7 +488,7 @@ cdef inline bytes _validate_hdr_val(object value):
             raise ValueError("Invalid header value")
         return raw
     raise TypeError(
-        f"Headers() keys and values must be str or bytes, not {type(value).__name__}"
+        f"Header keys and values must be str or bytes, not {type(value).__name__}"
     )
 
 
@@ -505,13 +505,18 @@ cdef class Headers:
         self._values = []
         self._n = 0
         if raw_header_data:
-            for key, value in raw_header_data.items():
-                _validate_hdr_key(key, buf, &n)
-                if type(value) is list:
-                    for item in value:
-                        self._add_lower(buf, n, _validate_hdr_val(item))
-                else:
-                    self._set_lower(buf, n, _validate_hdr_val(value))
+            if isinstance(raw_header_data, (Headers, RequestHeaders)):
+                for key, value in raw_header_data.unsafe_items():
+                    _validate_hdr_key(key, buf, &n)
+                    self._add_lower(buf, n, _validate_hdr_val(value))
+            else:
+                for key, value in raw_header_data.items():
+                    _validate_hdr_key(key, buf, &n)
+                    if type(value) is list:
+                        for item in value:
+                            self._add_lower(buf, n, _validate_hdr_val(item))
+                    else:
+                        self._set_lower(buf, n, _validate_hdr_val(value))
 
     cdef Py_ssize_t _find_lower(self, const char* lower, Py_ssize_t n) noexcept:
         cdef Py_ssize_t i

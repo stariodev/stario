@@ -1584,13 +1584,11 @@ class TTYTracer:
             return
         width, rows = _terminal_size()
         now = _clock_ns()
-        pending_items: list[tuple[RecordingSpan, dict[UUID, list[RecordingSpan]]]] = []
         blocks: list[str] = []
         live_text: str | None = None
         with self._lock:
             while self._pending:
-                pending_items.append(self._pending.popleft())
-            for root, kids in pending_items:
+                root, kids = self._pending.popleft()
                 try:
                     blocks.append(self._renderer(width, kids, now).history_block(root))
                 except Exception as exc:

@@ -363,6 +363,21 @@ def test_headers_constructor_accepts_valid_str_and_bytes() -> None:
     assert hb.unsafe_getlist(b"x-multi") == [b"1", b"2"]
 
 
+def test_headers_constructor_preserves_duplicates_from_headers_and_request_headers() -> (
+    None
+):
+    src = Headers()
+    src.add("Set-Cookie", "a=1")
+    src.add("Set-Cookie", "b=2")
+    assert Headers(src).items() == [("set-cookie", "a=1"), ("set-cookie", "b=2")]
+    assert Headers(RequestHeaders(src)).items() == [
+        ("set-cookie", "a=1"),
+        ("set-cookie", "b=2"),
+    ]
+    with pytest.raises(ValueError, match="Invalid header"):
+        Headers(RequestHeaders({b"bad name": b"1"}))
+
+
 @pytest.mark.parametrize("length", [254, 255])
 def test_headers_accept_254_and_255_byte_names_consistently(length: int) -> None:
     name = "a" * length
@@ -578,6 +593,88 @@ async def test_stream_slices_cached_bodies_validates_max_chunk_and_skips_empty()
         transport.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_req", "max_chunk", "expected_chunks"),
+    [
+        (
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello",
+            10,
+            [b"hello"],
+        ),
+        (
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello",
+            3,
+            [b"hel", b"lo"],
+        ),
+        (
+            b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"5\r\nhello\r\n0\r\n\r\n",
+            10,
+            [b"hello"],
+        ),
+        (
+            b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"a\r\n0123456789\r\na\r\n0123456789\r\n0\r\n\r\n",
+            10,
+            [b"0123456789", b"0123456789"],
+        ),
+    ],
+)
+async def test_stream_complete_body_ignores_post_complete_disconnect(
+    raw_req: bytes,
+    max_chunk: int,
+    expected_chunks: list[bytes],
+) -> None:
+    app = App()
+    gate = asyncio.Event()
+    result: dict[str, Any] = {}
+
+    async def upload(c: Any, w: Any) -> None:
+        chunks: list[bytes] = []
+        async for ch in c.req.stream(max_chunk=max_chunk):
+            chunks.append(ch)
+            await gate.wait()
+        result["chunks"] = chunks
+        w.text("ok")
+
+    app.add(Route("POST /"), upload)
+    proto, transport = _make_protocol(app)
+    try:
+        proto.data_received(raw_req)
+        await asyncio.sleep(0)
+        transport.abort()
+        gate.set()
+        await app.drain_tasks()
+        assert result["chunks"] == expected_chunks
+    finally:
+        transport.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_complete_body_connection_close_inside_loop() -> None:
+    app = App()
+    chunks: list[bytes] = []
+
+    async def upload(c: Any, w: Any) -> None:
+        async for ch in c.req.stream(max_chunk=10):
+            chunks.append(ch)
+            w.text("ok")
+
+    app.add(Route("POST /"), upload)
+    proto, transport = _make_protocol(app)
+    try:
+        proto.data_received(
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n"
+            b"Connection: close\r\n\r\nhello"
+        )
+        await asyncio.sleep(0)
+        await app.drain_tasks()
+        assert chunks == [b"hello"]
+    finally:
+        transport.close()
+
+
 # -- HTTP/1.1 chunked credit overflow & Connection close rules ----------------
 
 
@@ -714,8 +811,21 @@ async def test_h10_connection_close_wins_on_server_and_client(
         + conn_value
         + b"\r\nContent-Length: 2\r\n\r\nok"
     )
+    assert client_proto.read() == b"ok"
     assert client_proto.reusable is False
     client_transport.close()
+
+    # Positive control: HTTP/1.0 keep-alive alone stays reusable once drained.
+    ka_proto = ClientProtocol(asyncio.get_running_loop(), max_header_bytes=16384)
+    ka_transport = _RecordingTransport()
+    ka_proto.connection_made(ka_transport)
+    ka_proto.send_request(b"GET", b"/", b"example.com", Headers())
+    ka_proto.data_received(
+        b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok"
+    )
+    assert ka_proto.read() == b"ok"
+    assert ka_proto.reusable is True
+    ka_transport.close()
 
 
 @pytest.mark.asyncio

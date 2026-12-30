@@ -11,7 +11,9 @@ from stario.markup.types import HtmlElement
 class Headers:
     def __init__(
         self,
-        raw_header_data: Mapping[str, str | list[str]]
+        raw_header_data: Headers
+        | RequestHeaders
+        | Mapping[str, str | list[str]]
         | Mapping[bytes, bytes | list[bytes]]
         | None = None,
     ) -> None: ...

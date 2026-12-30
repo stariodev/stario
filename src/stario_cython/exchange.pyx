@@ -4006,23 +4006,38 @@ cdef class RequestExchange:
             cached_n = PyBytes_GET_SIZE(cached)
             if cached_n == 0:
                 return
+            if cached_n <= chunk_size:
+                yield cached
+                return
             while cached_off < cached_n:
-                if cached_off == 0 and cached_n <= chunk_size:
-                    yield cached
-                else:
-                    yield cached[cached_off : cached_off + chunk_size]
+                yield cached[cached_off : cached_off + chunk_size]
+                cached_off += chunk_size
+                if cached_off >= cached_n:
+                    return
                 if generation != self._generation:
                     raise StarioRuntime(BODY_GONE_ERROR)
-                if self._abort_reason != ABORT_NONE:
-                    self._raise_abort()
-                cached_off += chunk_size
             return
         self._maybe_continue()
 
         while True:
-            while self._body_used >= chunk_size or (
-                self._body_complete and self._body_used > 0
-            ):
+            if self._body_complete and self._abort_reason == ABORT_NONE:
+                if self._body_used == 0:
+                    return
+                cached = self._body_to_bytes()
+                cached_n = PyBytes_GET_SIZE(cached)
+                cached_off = 0
+                if cached_n <= chunk_size:
+                    yield cached
+                    return
+                while cached_off < cached_n:
+                    yield cached[cached_off : cached_off + chunk_size]
+                    cached_off += chunk_size
+                    if cached_off >= cached_n:
+                        return
+                    if generation != self._generation:
+                        raise StarioRuntime(BODY_GONE_ERROR)
+                return
+            while self._body_used >= chunk_size:
                 out = self._body_take(chunk_size)
                 if self._body_used < LOW_WATER:
                     self._connection.set_body_paused(self, False)
@@ -4031,10 +4046,12 @@ cdef class RequestExchange:
                     raise StarioRuntime(BODY_GONE_ERROR)
                 if self._abort_reason != ABORT_NONE:
                     self._raise_abort()
+                if self._body_complete:
+                    break
             if self._abort_reason != ABORT_NONE:
                 self._raise_abort()
             if self._body_complete:
-                return
+                continue
             # Reading must be on before we wait, or nothing arrives.
             before = self._total_read
             self._connection.set_body_paused(self, False)
