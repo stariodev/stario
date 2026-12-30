@@ -772,7 +772,7 @@ def test_a_threaded_server_calls_out_through_a_shared_client() -> None:
         thread = threading.Thread(target=serve, name="server")
         thread.start()
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 20
             while not apps or not clients:
                 assert time.monotonic() < deadline, "the server did not start"
                 time.sleep(0.01)

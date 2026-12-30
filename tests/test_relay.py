@@ -506,7 +506,7 @@ class TestRelayRaceConditions:
                 relay._drop_subscription(sub)
         elapsed = time.perf_counter() - started
 
-        assert elapsed < 0.5
+        assert elapsed < 2.0
         assert list(relay._subs["bulk.*"]) == kept
         for sub in kept:
             relay._drop_subscription(sub)

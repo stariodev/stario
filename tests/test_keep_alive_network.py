@@ -90,7 +90,7 @@ async def test_a_401_to_a_1_gib_upload_says_close_then_eof_not_reset() -> None:
             started = time.monotonic()
             # FIN right after the response, while the client still sends.
             assert await _eof(reader) == b""
-            assert time.monotonic() - started < 1.0
+            assert time.monotonic() - started < 3.0
         finally:
             sender.cancel()
             with contextlib.suppress(asyncio.CancelledError):

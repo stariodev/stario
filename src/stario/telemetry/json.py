@@ -286,7 +286,7 @@ class JsonTracer:
         *,
         parent: Span | None = None,
     ) -> RecordingSpan:
-        if not self._running:
+        if not self._running or self._stop_requested:
             raise RuntimeError("JsonTracer must be entered before creating spans.")
         return RecordingSpan.create(
             cast(Tracer, self),
@@ -315,9 +315,10 @@ class JsonTracer:
                 self._output = open(  # noqa: SIM115
                     self._path, "a", encoding="utf-8", newline="\n"
                 )
+            self._wake.clear()
             with self._pending_lock:
+                self._stop_requested = False
                 self._running = True
-            self._stop_requested = False
             self._thread = threading.Thread(
                 target=self._writer_loop,
                 name="stario-json-tracer",

@@ -255,9 +255,13 @@ def _probe_unix_reuseport(flag: int) -> bool:
     global _unix_reuseport_ok
     if _unix_reuseport_ok is not None:
         return _unix_reuseport_ok
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:
+        _unix_reuseport_ok = False
+        return False
     from tempfile import TemporaryDirectory
 
-    first = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    first = socket.socket(af_unix, socket.SOCK_STREAM)
     second: socket.socket | None = None
     try:
         with TemporaryDirectory(prefix="stario-reuseport-") as tmpdir:
@@ -265,7 +269,7 @@ def _probe_unix_reuseport(flag: int) -> bool:
             first.setsockopt(socket.SOL_SOCKET, flag, 1)
             first.bind(path)
             first.listen(1)
-            second = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            second = socket.socket(af_unix, socket.SOCK_STREAM)
             second.setsockopt(socket.SOL_SOCKET, flag, 1)
             second.bind(path)
             second.listen(1)
@@ -478,7 +482,8 @@ class Server:
                 "ssl_shutdown_timeout": min(self.config.requests.header_timeout, 5.0),
             }
         if listen_sock is not None:
-            if listen_sock.family == socket.AF_UNIX:
+            af_unix = getattr(socket, "AF_UNIX", None)
+            if af_unix is not None and listen_sock.family == af_unix:
                 return await loop.create_unix_server(
                     protocol_factory,
                     sock=listen_sock,
@@ -683,14 +688,15 @@ class Server:
         """Join (or create) the Unix SO_REUSEPORT group on `unix_socket`."""
         path = self.config.unix_socket
         flag = getattr(socket, "SO_REUSEPORT", None)
-        if path is None or flag is None:
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if path is None or flag is None or af_unix is None:
             raise StarioError(
                 "Unix SO_REUSEPORT is not available",
                 help_text="Set STARIO_THREADS=1 or listen on TCP.",
             )
         if leader:
             self._remove_stale_unix_socket(path)
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock = socket.socket(af_unix, socket.SOCK_STREAM)
         bound = False
         try:
             sock.setsockopt(socket.SOL_SOCKET, flag, 1)

@@ -60,7 +60,10 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
   `loop.add_signal_handler()` with `pthread_sigmask`-guarded teardown,
   `OSError` fallback, and `previous is None` guards; called
   `server.abort_clients()` on shutdown for stalled TLS handshakes; passed
-  `backlog` consistently for pre-bound sockets; preserved `ringloop`
+  `backlog` consistently for pre-bound sockets and guarded `socket.AF_UNIX`
+  in `_create_listener()`, `_probe_unix_reuseport()`, and
+  `_bind_unix_reuseport()` (fixing Windows `AttributeError`); preserved
+  `ringloop`
   `backend` across worker threads (including subclasses); unified
   `loop_connections()` / `bind_loop_connections()` with support for `None`
   attributes, slotted loops, and non-weakrefable loops; and recorded
@@ -70,8 +73,13 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
   immortalized hot-path singletons (`_NOOP_SPAN`, `_NOOP_SPAN_ID`,
   `NOOP_TRACER`, `EMPTY_ROUTE`, `_NF_HIT`, `sharing._mark`) and Cython module
   functions (guarded by `STARIO_FREE_THREADED`), and fixed shutdown/render
-  races in `JsonTracer` (`_running` checked atomically under `_pending_lock`)
-  and `TTYTracer` (orphan-child history rendering inside `_lock`).
+  races in `JsonTracer` (`_running` checked atomically under `_pending_lock`,
+  `create()` rejects new spans once shutdown starts, and re-entry resets
+  `_wake`/`_stop_requested` before enabling `_running`) and `TTYTracer`
+  (orphan-child history rendering inside `_lock`).
+- **Response charset lookup on Python 3.15**: rejected non-ASCII `charset`
+  names before `codecs.lookup()`, avoiding Python 3.15's
+  `DeprecationWarning`.
 
 ### Changed & Performance
 

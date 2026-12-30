@@ -12,6 +12,7 @@ import email.utils
 import io
 import os
 import signal
+import socket
 import sys
 import threading
 import types
@@ -30,6 +31,7 @@ from stario.http.compression import (
     negotiate_content_encoding,
     parse_accept_encoding,
 )
+from stario.http.config import ServerConfig
 from stario.http.headers import Headers
 from stario.http.route import EMPTY_ROUTE
 from stario.http.server import Server, _same_loop_factory, gil_is_enabled
@@ -1125,21 +1127,30 @@ async def test_assets_and_files_honor_multiple_accept_encoding_headers(
 
 
 def test_json_tracer_exit_never_strands_spans() -> None:
-    for _ in range(10):
+    for _ in range(15):
         output = io.StringIO()
-        tracer = JsonTracer(output=output, flush_interval=60.0, max_batch_spans=1000)
+        tracer = JsonTracer(
+            output=output,
+            flush_interval=60.0,
+            max_pending_spans=256,
+            max_batch_spans=64,
+        )
         tracer.__enter__()
+        writer_thread = tracer._thread
+        barrier = threading.Barrier(5)
         stop = threading.Event()
         total_ended = 0
         count_lock = threading.Lock()
 
-        def worker(
+        def creator(
             t: JsonTracer = tracer,
+            b: threading.Barrier = barrier,
             ev: threading.Event = stop,
             lk: threading.Lock = count_lock,
         ) -> None:
             nonlocal total_ended
             local = 0
+            b.wait()
             while not ev.is_set():
                 try:
                     span = t.create("op")
@@ -1151,17 +1162,67 @@ def test_json_tracer_exit_never_strands_spans() -> None:
             with lk:
                 total_ended += local
 
-        threads = [threading.Thread(target=worker) for _ in range(4)]
+        def finisher(
+            t: JsonTracer = tracer,
+            b: threading.Barrier = barrier,
+            lk: threading.Lock = count_lock,
+        ) -> None:
+            nonlocal total_ended
+            spans = [t.create("inflight") for _ in range(64)]
+            for span in spans:
+                span.start()
+            b.wait()
+            for span in spans:
+                span.end()
+            with lk:
+                total_ended += len(spans)
+
+        threads = [
+            threading.Thread(target=creator),
+            threading.Thread(target=creator),
+            threading.Thread(target=finisher),
+            threading.Thread(target=finisher),
+        ]
         for t in threads:
             t.start()
+        barrier.wait()
         tracer.__exit__(None, None, None)
         stop.set()
         for t in threads:
             t.join(timeout=5.0)
+            assert not t.is_alive()
 
+        assert writer_thread is not None
+        assert not writer_thread.is_alive()
         assert tracer._pending == []
         written = len([ln for ln in output.getvalue().splitlines() if ln.strip()])
         assert written + tracer.stats().dropped_spans == total_ended
+
+
+async def test_create_listener_without_af_unix_attribute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[int | None] = []
+    loop = asyncio.get_running_loop()
+
+    async def fake_create_server(*args: Any, **kwargs: Any) -> object:
+        captured.append(kwargs.get("backlog"))
+        return object()
+
+    monkeypatch.delattr(socket, "AF_UNIX", raising=False)
+    monkeypatch.setattr(loop, "create_server", fake_create_server)
+
+    async def empty_bootstrap(app: App, span: Any):
+        yield
+
+    srv = Server(
+        empty_bootstrap,
+        NoOpTracer(),
+        config=ServerConfig(host="127.0.0.1", port=8000, backlog=1536),
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        await srv._create_listener(sock, App(), Connections())
+    assert captured == [1536]
 
 
 def test_tty_tracer_renders_orphan_child_under_lock(

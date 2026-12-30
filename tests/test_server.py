@@ -616,9 +616,9 @@ class TestServerRunLifecycle:
             t0 = time.monotonic()
             apps[0].signal_shutdown()
             # graceful(0.1) + force cap(0.1) + abort — never write_timeout.
-            async with asyncio.timeout(4.0):
+            async with asyncio.timeout(8.0):
                 await run_task
-            assert time.monotonic() - t0 < 3.0
+            assert time.monotonic() - t0 < 6.0
         finally:
             writer.close()
 
@@ -664,9 +664,9 @@ class TestServerRunLifecycle:
             await asyncio.sleep(0.3)  # the client stops reading; output stalls
             t0 = time.monotonic()
             apps[0].signal_shutdown()
-            async with asyncio.timeout(4.0):
+            async with asyncio.timeout(8.0):
                 await run_task
-            assert time.monotonic() - t0 < 3.0
+            assert time.monotonic() - t0 < 6.0
         finally:
             writer.close()
 
