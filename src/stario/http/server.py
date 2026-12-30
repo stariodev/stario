@@ -19,7 +19,7 @@ from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import Token
 from types import FrameType
-from typing import Any, Literal
+from typing import Any
 
 from stario._env import env_bool
 from stario.exceptions import StarioError
@@ -89,8 +89,6 @@ if sys.platform == "win32":
 else:
     SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
-type EventLoopKind = Literal["asyncio", "uvloop"]
-
 # Upper bound on the force-close loop after the graceful wait (see _drain_listener).
 _FORCE_CLOSE_CAP = 1.0
 
@@ -101,14 +99,15 @@ _ACCEPT_REGISTER_YIELDS = 10
 
 def loop_implementation(
     loop: asyncio.AbstractEventLoop | None = None,
-) -> EventLoopKind:
-    """Classify the running (or given) loop as `asyncio` or `uvloop`."""
+) -> str:
+    """Name the running (or given) event loop's package (`asyncio`, `ringloop`, `uvloop`, ...)."""
     if loop is None:
         loop = asyncio.get_running_loop()
-    module = type(loop).__module__
-    if module == "uvloop" or module.startswith("uvloop."):
-        return "uvloop"
-    return "asyncio"
+    for cls in type(loop).__mro__:
+        pkg = (cls.__module__ or "").split(".", 1)[0]
+        if pkg and pkg not in ("__main__", "builtins"):
+            return pkg
+    return "unknown"
 
 
 def _same_loop_factory(
@@ -116,15 +115,25 @@ def _same_loop_factory(
 ) -> Callable[[], asyncio.AbstractEventLoop]:
     """Factory for extra worker threads: new loops of `loop`'s own class.
 
-    Works for stdlib asyncio, uvloop, and third-party loops (loopyloop,
-    rloop, a `uvloop.Loop` subclass, ...), and ignores any process-wide
-    loop policy. The class must be constructible without arguments, as all
-    of those are.
+    Works for ringloop (preserving its `backend`), stdlib asyncio, uvloop,
+    and other drop-in loops (zuvloop, rloop, a `uvloop.Loop` subclass, ...),
+    and ignores any process-wide loop policy. The class must be constructible
+    without arguments, as all of those are.
     """
-    loop_class = type(loop)
+    loop_class: Any = type(loop)
+    is_ringloop = any(
+        (cls.__module__ or "").split(".", 1)[0] == "ringloop"
+        for cls in type(loop).__mro__
+    )
+    ring_backend = getattr(loop, "backend", None) if is_ringloop else None
 
     def new_loop() -> asyncio.AbstractEventLoop:
         try:
+            if ring_backend is not None:
+                try:
+                    return loop_class(backend=ring_backend)
+                except TypeError:
+                    pass
             return loop_class()
         except TypeError as exc:
             name = f"{loop_class.__module__}.{loop_class.__qualname__}"
@@ -246,9 +255,13 @@ def _probe_unix_reuseport(flag: int) -> bool:
     global _unix_reuseport_ok
     if _unix_reuseport_ok is not None:
         return _unix_reuseport_ok
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:
+        _unix_reuseport_ok = False
+        return False
     from tempfile import TemporaryDirectory
 
-    first = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    first = socket.socket(af_unix, socket.SOCK_STREAM)
     second: socket.socket | None = None
     try:
         with TemporaryDirectory(prefix="stario-reuseport-") as tmpdir:
@@ -256,7 +269,7 @@ def _probe_unix_reuseport(flag: int) -> bool:
             first.setsockopt(socket.SOL_SOCKET, flag, 1)
             first.bind(path)
             first.listen(1)
-            second = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            second = socket.socket(af_unix, socket.SOCK_STREAM)
             second.setsockopt(socket.SOL_SOCKET, flag, 1)
             second.bind(path)
             second.listen(1)
@@ -287,9 +300,7 @@ class _LoopWorker:
         self.server = server
         self.loop_factory = loop_factory
         self.loop: asyncio.AbstractEventLoop | None = None
-        self.loop_kind: EventLoopKind | None = None
         self.connections = connections
-        self.listen_sock: socket.socket | None = None
         self.cpu: int | None = None
         self.ready = threading.Event()
         self.error: BaseException | None = None
@@ -329,6 +340,7 @@ async def serve(
 
     Start a loop with the implementation you want::
 
+        ringloop.run(serve(bootstrap))
         asyncio.run(serve(bootstrap))
         uvloop.run(serve(bootstrap))
 
@@ -383,7 +395,6 @@ class Server:
         self._used = False
         self._urgent_drain = False
         self._thread_count = 1
-        self._leader_sock: socket.socket | None = None
         # Allowed CPUs, read before any thread is pinned (see pin_worker_cpu).
         self.cpus: list[int] = []
 
@@ -471,11 +482,20 @@ class Server:
                 "ssl_shutdown_timeout": min(self.config.requests.header_timeout, 5.0),
             }
         if listen_sock is not None:
-            if listen_sock.family == socket.AF_UNIX:
+            af_unix = getattr(socket, "AF_UNIX", None)
+            if af_unix is not None and listen_sock.family == af_unix:
                 return await loop.create_unix_server(
-                    protocol_factory, sock=listen_sock, **tls
+                    protocol_factory,
+                    sock=listen_sock,
+                    backlog=self.config.backlog,
+                    **tls,
                 )
-            return await loop.create_server(protocol_factory, sock=listen_sock, **tls)
+            return await loop.create_server(
+                protocol_factory,
+                sock=listen_sock,
+                backlog=self.config.backlog,
+                **tls,
+            )
         return await loop.create_server(
             protocol_factory,
             self.config.host,
@@ -584,6 +604,10 @@ class Server:
             record_cancelled(span, cancelled)
             span.event("server.shutdown.closed")
 
+        # Also drop peers still stalled mid-TLS-handshake (not yet in `connections`).
+        abort_clients = getattr(server, "abort_clients", None)
+        if abort_clients is not None:
+            abort_clients()
         await server.wait_closed()
         return cancelled
 
@@ -664,14 +688,15 @@ class Server:
         """Join (or create) the Unix SO_REUSEPORT group on `unix_socket`."""
         path = self.config.unix_socket
         flag = getattr(socket, "SO_REUSEPORT", None)
-        if path is None or flag is None:
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if path is None or flag is None or af_unix is None:
             raise StarioError(
                 "Unix SO_REUSEPORT is not available",
                 help_text="Set STARIO_THREADS=1 or listen on TCP.",
             )
         if leader:
             self._remove_stale_unix_socket(path)
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock = socket.socket(af_unix, socket.SOCK_STREAM)
         bound = False
         try:
             sock.setsockopt(socket.SOL_SOCKET, flag, 1)
@@ -726,6 +751,7 @@ class Server:
             app.signal_shutdown()
 
         previous_handlers: dict[signal.Signals, PreviousSignalHandler] = {}
+        loop_signals: list[signal.Signals] = []
 
         def _on_signal(_signum: int, _frame: FrameType | None) -> None:
             loop.call_soon_threadsafe(on_signal)
@@ -733,21 +759,42 @@ class Server:
         for sig in SHUTDOWN_SIGNALS:
             try:
                 previous_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, _on_signal)
             except RuntimeError, ValueError:
                 continue
+            try:
+                loop.add_signal_handler(sig, on_signal)
+                loop_signals.append(sig)
+            except NotImplementedError, RuntimeError, ValueError, OSError:
+                try:
+                    signal.signal(sig, _on_signal)
+                except RuntimeError, ValueError, OSError:
+                    previous_handlers.pop(sig, None)
 
         try:
             yield
         finally:
-            for sig, previous in previous_handlers.items():
-                try:
-                    if app.shutting_down:
-                        signal.signal(sig, signal.SIG_IGN)
-                    else:
-                        signal.signal(sig, previous)
-                except RuntimeError, ValueError:
-                    continue
+            old_mask = None
+            if loop_signals and hasattr(signal, "pthread_sigmask"):
+                with suppress(OSError, ValueError):
+                    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, loop_signals)
+            try:
+                for sig in loop_signals:
+                    with suppress(
+                        NotImplementedError, RuntimeError, ValueError, OSError
+                    ):
+                        loop.remove_signal_handler(sig)
+                for sig, previous in previous_handlers.items():
+                    try:
+                        if app.shutting_down:
+                            signal.signal(sig, signal.SIG_IGN)
+                        elif previous is not None:
+                            signal.signal(sig, previous)
+                    except RuntimeError, ValueError, OSError, TypeError:
+                        continue
+            finally:
+                if old_mask is not None:
+                    with suppress(OSError, ValueError):
+                        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
     @contextmanager
     def _unix_listen_socket(self) -> Generator[socket.socket | None]:
@@ -807,9 +854,7 @@ class Server:
     async def run_reuseport_worker(self, worker: _LoopWorker) -> None:
         """Extra thread: bind SO_REUSEPORT, serve until shutdown, then drain."""
         loop = asyncio.get_running_loop()
-        kind = loop_implementation(loop)
         worker.loop = loop
-        worker.loop_kind = kind
         worker.app.attach_loop(loop)
         unix = self.config.unix_socket is not None
         sock = self._bind_unix_reuseport(leader=False) if unix else None
@@ -820,7 +865,6 @@ class Server:
                 worker.connections,
                 reuse_port=not unix,
             )
-            worker.listen_sock = sock
             sock = None
             worker.ready.set()
             try:
@@ -882,7 +926,6 @@ class Server:
                 connections,
                 reuse_port=not unix,
             )
-            self._leader_sock = sock
             sock = None
             drained = False
             try:
@@ -925,6 +968,11 @@ class Server:
                 for worker in started_workers:
                     remaining = max(0.0, join_deadline - time.monotonic())
                     await asyncio.to_thread(worker.join, remaining)
+                stuck_workers = sum(
+                    1 for worker in started_workers if worker.thread.is_alive()
+                )
+                if stuck_workers:
+                    span.attr("server.shutdown.stuck_workers", stuck_workers)
                 # Workers drain on their own loops; thread 0 owns the span.
                 total_rejected = connections.rejected + sum(
                     worker.connections.rejected for worker in started_workers

@@ -8,7 +8,7 @@ the kernel. Each process has its own Relay, so it fits stateless HTTP only.
 Benchmark use only; Stario does not ship a multi-process mode.
 
     python -m apps.stario_mp 2
-    BENCH_LOOP=loopyloop python -m apps.stario_mp 2   # on loopyloop instead of uvloop
+    BENCH_LOOP=ringloop python -m apps.stario_mp 2   # on ringloop instead of uvloop
 """
 
 import contextlib
@@ -16,10 +16,10 @@ import os
 import signal
 import sys
 
-if os.environ.get("BENCH_LOOP") == "loopyloop":  # stario-mp-loopy
-    import loopyloop
+if os.environ.get("BENCH_LOOP") == "ringloop":  # stario-mp-ring
+    import ringloop
 
-    BaseLoop = loopyloop.Loop  # backend from LOOPYLOOP_BACKEND
+    BaseLoop = ringloop.Loop  # backend from RINGLOOP_BACKEND
 else:
     import uvloop
 
@@ -40,12 +40,12 @@ def worker() -> None:
 
     async def main() -> None:
         loop = asyncio.get_running_loop()
-        want = os.environ.get("LOOPYLOOP_BACKEND")
-        if hasattr(loop, "backend"):  # loopyloop: a silent fallback would skew the run
+        want = os.environ.get("RINGLOOP_BACKEND")
+        if hasattr(loop, "backend"):  # ringloop: a silent fallback would skew the run
             if want and loop.backend != want:
                 print(f"stario_mp: asked for {want!r}, got {loop.backend!r}", file=sys.stderr)
                 os._exit(1)
-            print(f"stario_mp: pid {os.getpid()} loopyloop backend={loop.backend}",
+            print(f"stario_mp: pid {os.getpid()} ringloop backend={loop.backend}",
                   file=sys.stderr, flush=True)
         await serve(bootstrap)
 

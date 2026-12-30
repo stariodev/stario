@@ -399,6 +399,7 @@ cdef inline bint _ascii_ieq(const char* s, const char* lower, Py_ssize_t n) noex
     return True
 
 
+cdef int F_CONNECTION_CLOSE = 0x2
 cdef int F_CHUNKED = 0x8
 cdef int F_CONTENT_LENGTH = 0x20
 cdef int F_TRANSFER_ENCODING = 0x200
@@ -636,7 +637,10 @@ cdef int _cb_chunk_header(llhttp_t* parser) noexcept:
         return -1
     if not proto.h1_chunked:
         return 0
-    proto.h1_credit = 16 + 2 * <long long>stario_parser_content_length(parser)
+    cdef uint64_t chunk_len = stario_parser_content_length(parser)
+    if chunk_len > (<uint64_t>1 << 40):
+        chunk_len = <uint64_t>1 << 40
+    proto.h1_credit = 16 + 2 * <long long>chunk_len
     # Stop llhttp here: ``_h1_exec`` reads where the size line ended and
     # counts the framing before it (one extra execute per chunk).
     proto.h1_pause = PAUSE_AT_CHUNK
@@ -1576,7 +1580,6 @@ cdef class CHttpProtocol(HttpConnection):
             ex._h2_header_deadline = now + self.header_timeout
             return
         if now >= ex._h2_header_deadline:
-            ex._h2_awaiting_headers = False
             self._h2_reject_stream(ex._h2_stream_id, NGHTTP2_CANCEL)
             self._h2_send()
 
@@ -2185,11 +2188,7 @@ cdef class CHttpProtocol(HttpConnection):
         # Recycle resets this; snapshot first if the connection still needs it.
         exchange._keep_alive = (
             llhttp_should_keep_alive(self.parser) != 0
-            or (
-                http_major == 1
-                and http_minor == 1
-                and not exchange._req_connection_close
-            )
+            and (flags & F_CONNECTION_CLOSE) == 0
         )
 
         if http_major != 1:
@@ -2219,9 +2218,7 @@ cdef class CHttpProtocol(HttpConnection):
             self._protocol_error(
                 431,
                 "Request header fields too large",
-                has_body
-                or not exchange._keep_alive
-                or llhttp_should_keep_alive(self.parser) == 0,
+                has_body or not exchange._keep_alive,
             )
             return
 
@@ -2762,7 +2759,6 @@ cdef class CHttpProtocol(HttpConnection):
         pipelined/keep-alive exchange immediately.
         """
         cdef object transport = self.transport
-        cdef object conn
         cdef bint keep
         if exchange._http2:
             # Keep the stream mapped until on_stream_close so the DATA
@@ -2776,14 +2772,10 @@ cdef class CHttpProtocol(HttpConnection):
             self._drop_pending()
             return
 
-        if not exchange.headers.c_empty():
-            conn = exchange.headers.c_get(b"connection")
-            if conn is not None and (
-                conn == b"close" or conn.lower() == b"close"
-            ):
-                self._close_when_done(exchange)
-                self._drop_pending()
-                return
+        if not exchange.headers.c_empty() and exchange.headers.c_connection_close():
+            self._close_when_done(exchange)
+            self._drop_pending()
+            return
 
         keep = exchange._keep_alive
         if not keep or (
@@ -2858,29 +2850,16 @@ cdef class CHttpProtocol(HttpConnection):
         if transport is None or transport.is_closing():
             return
         date = self.connections.c_date()
-        if head_only:
-            transport.write(
-                b"".join((
-                    _status_line(status),
-                    date,
-                    b"content-type: text/plain; charset=utf-8\r\n",
-                    b"content-length: %d\r\n" % len(body),
-                    b"connection: close\r\n",
-                    b"\r\n",
-                ))
-            )
-        else:
-            transport.write(
-                b"".join((
-                    _status_line(status),
-                    date,
-                    b"content-type: text/plain; charset=utf-8\r\n",
-                    b"content-length: %d\r\n" % len(body),
-                    b"connection: close\r\n",
-                    b"\r\n",
-                    body,
-                ))
-            )
+        parts = (
+            _status_line(status),
+            date,
+            b"content-type: text/plain; charset=utf-8\r\n",
+            b"content-length: %d\r\n" % len(body),
+            b"connection: close\r\n",
+            b"\r\n",
+            b"" if head_only else body,
+        )
+        transport.write(b"".join(parts))
 
     cdef void _protocol_error(
         self,
@@ -3434,7 +3413,6 @@ cdef class CHttpProtocol(HttpConnection):
         cdef object path
         if ex is None or self.rejected:
             return
-        ex._h2_awaiting_headers = False
         self._h2_settle(ex)
         try:
             ex._h2_headers_done = True
@@ -3485,13 +3463,12 @@ cdef class CHttpProtocol(HttpConnection):
         if namelen > 0 and name[0] == 58:
             # Pseudo-headers: validated here, bound at dispatch.
             if namelen == 7 and memcmp(hn, ":method", 7) == 0:
-                if ex._h2_got_method:
+                if ex._h2_method is not None:
                     self._h2_reject_stream(stream_id, NGHTTP2_PROTOCOL_ERROR)
                     return True
                 if valuelen == 7 and memcmp(hv, "CONNECT", 7) == 0:
                     self._h2_reject_stream(stream_id, NGHTTP2_PROTOCOL_ERROR)
                     return True
-                ex._h2_got_method = True
                 ex._h2_method = _method_from_bytes(hv, valuelen)
                 if ex._h2_method is METH_HEAD:
                     ex._head_request = True
@@ -3605,7 +3582,6 @@ cdef class CHttpProtocol(HttpConnection):
                 self._h2_end_stream(stream_id)
             return
 
-        ex._h2_awaiting_headers = False
         if ex._h2_headers_too_large:
             self._h2_protocol_status(ex, 431)
             return

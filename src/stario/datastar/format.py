@@ -654,15 +654,19 @@ def _merge_signal(node: dict[str, Any], parts: list[str], value: Any, key: str) 
         node[leaf] = value
 
 
-def _expand_for_encode(payload: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Validate and expand dotted signal keys; returns `payload` unchanged when
-    it is already a plain dict with no dotted keys."""
+def _expand_signals(payload: Mapping[str, Any], *, copy: bool) -> dict[str, Any]:
     if not _check_signal_keys(payload):
-        return payload if type(payload) is dict else dict(payload)
+        return dict(payload) if copy or type(payload) is not dict else payload
     tree: dict[str, Any] = {}
     for key, value in payload.items():
         _merge_signal(tree, key.split("."), value, key)
     return tree
+
+
+def _expand_for_encode(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Validate and expand dotted signal keys; returns `payload` unchanged when
+    it is already a plain dict with no dotted keys."""
+    return _expand_signals(payload, copy=False)
 
 
 def expand_signal_paths(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -677,13 +681,7 @@ def expand_signal_paths(payload: Mapping[str, Any]) -> dict[str, Any]:
     value — including `None`, which removes a signal — is a leaf.
     Conflicting paths raise `StarioError`.
     """
-    if not _check_signal_keys(payload):
-        # No dot anywhere — patch_signals runs per SSE event, so keep this cheap.
-        return dict(payload)
-    tree: dict[str, Any] = {}
-    for key, value in payload.items():
-        _merge_signal(tree, key.split("."), value, key)
-    return tree
+    return _expand_signals(payload, copy=True)
 
 
 def _ds_camel(text: str) -> str:

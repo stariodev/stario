@@ -218,6 +218,8 @@ _NOT_FOR_BODIES = frozenset(
 
 @lru_cache(maxsize=64)
 def _text_encoding(name: str) -> str:
+    if not name.isascii():
+        return "utf-8"
     try:
         info = codecs.lookup(name)
     except LookupError:

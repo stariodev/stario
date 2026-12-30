@@ -1584,11 +1584,15 @@ class TTYTracer:
             return
         width, rows = _terminal_size()
         now = _clock_ns()
-        pending_items: list[tuple[RecordingSpan, dict[UUID, list[RecordingSpan]]]] = []
+        blocks: list[str] = []
         live_text: str | None = None
         with self._lock:
             while self._pending:
-                pending_items.append(self._pending.popleft())
+                root, kids = self._pending.popleft()
+                try:
+                    blocks.append(self._renderer(width, kids, now).history_block(root))
+                except Exception as exc:
+                    blocks.append(self._fallback_block(root, width, exc))
             if self._live_enabled:
                 open_roots = sorted(
                     (s for s in self._roots.values() if s.started and s.in_progress),
@@ -1603,12 +1607,6 @@ class TTYTracer:
                         live_text = _clip_visible(
                             f"live view failed: {type(exc).__name__}", width
                         )
-        blocks: list[str] = []
-        for root, kids in pending_items:
-            try:
-                blocks.append(self._renderer(width, kids, now).history_block(root))
-            except Exception as exc:
-                blocks.append(self._fallback_block(root, width, exc))
         self._write_frame(blocks, live_text, width)
 
     def _fallback_block(self, span: RecordingSpan, width: int, exc: Exception) -> str:

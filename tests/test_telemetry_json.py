@@ -194,3 +194,35 @@ def test_json_tracer_exit_keeps_a_span_that_ends_while_the_writer_drains(
     assert names == ["first", "late"]
     assert tracer.stats().dropped_spans == 0
     assert "while stopped" not in capsys.readouterr().err
+
+
+def test_json_tracer_rejects_create_while_draining_and_reenters() -> None:
+    output = BlockingOutput()
+    tracer = JsonTracer(output=output, flush_interval=60.0, max_batch_spans=1)
+    tracer.__enter__()
+    with tracer.create("first"):
+        pass
+    assert output.blocked.wait(5)  # the writer is inside a write
+    in_flight = tracer.create("in_flight")
+    in_flight.start()
+
+    stopper = threading.Thread(target=tracer.__exit__, args=(None, None, None))
+    stopper.start()
+    while tracer._thread is not None:  # exit has asked the writer to stop
+        time.sleep(0.001)
+    with pytest.raises(RuntimeError, match="must be entered"):
+        tracer.create("new")
+    in_flight.end()
+    output.release.set()
+    stopper.join(5)
+    assert not stopper.is_alive()
+
+    names = [json.loads(line)["name"] for line in output.getvalue().splitlines()]
+    assert names == ["first", "in_flight"]
+
+    # Re-entering after a drained exit works cleanly.
+    with tracer, tracer.create("second"):
+        pass
+
+    names = [json.loads(line)["name"] for line in output.getvalue().splitlines()]
+    assert names == ["first", "in_flight", "second"]

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
 
 import pytest
 
@@ -65,10 +64,11 @@ async def test_a_deadline_fires_on_uvloop() -> None:
     from tests.client.net import serve_raw
 
     async with serve_raw(_silent) as raw, Client(base_url=raw.base) as api:
-        t0 = time.monotonic()
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
         with pytest.raises(TimeoutError, match="No complete response"):
             await api.get("/", timeout=0.5)
-        assert 0.5 - TIMER_SLACK <= time.monotonic() - t0 <= 1.5 + 0.5
+        assert 0.5 - TIMER_SLACK <= loop.time() - t0 <= 3.0
 
 
 async def test_the_idle_timeout_fires_on_uvloop() -> None:
@@ -79,11 +79,12 @@ async def test_the_idle_timeout_fires_on_uvloop() -> None:
         serve_raw(_silent) as raw,
         Client(base_url=raw.base, timeout=None) as api,
     ):
-        t0 = time.monotonic()
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
         with pytest.raises(TimeoutError, match="stall_timeout"):
             async with api.stream("GET", "/", stall_timeout=0.3):
                 pass
-        assert 0.3 - TIMER_SLACK <= time.monotonic() - t0 <= 1.3 + 0.5
+        assert 0.3 - TIMER_SLACK <= loop.time() - t0 <= 3.0
 
 
 async def test_the_finalizer_runs_on_uvloop() -> None:

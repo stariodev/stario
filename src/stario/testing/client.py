@@ -39,33 +39,7 @@ from stario.testing.load import aload_run
 from stario.testing.models import ClientRequest
 from stario.testing.response import TestResponse, TestStreamResponse
 from stario.testing.tracer import TestTracer
-from stario_cython.exchange import Connections
-
-_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-_MONTHS = (
-    "",
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
-)
-
-
-def _http_date_now() -> bytes:
-    tm = time.gmtime()
-    return (
-        f"{_DAYS[tm.tm_wday]}, {tm.tm_mday:02d} {_MONTHS[tm.tm_mon]} "
-        f"{tm.tm_year:04d} {tm.tm_hour:02d}:{tm.tm_min:02d}:{tm.tm_sec:02d} GMT"
-    ).encode("ascii")
-
+from stario_cython.exchange import Connections, http_date
 
 if TYPE_CHECKING:
     from typing import TypedDict, Unpack
@@ -472,7 +446,9 @@ class TestClient:
                 self._run = await self._async_app_cm.__aenter__()
                 cm_entered = True
                 self._app = self._run.app
-            self._connections.pin_date(b"date: " + _http_date_now() + b"\r\n")
+            self._connections.pin_date(
+                b"date: " + http_date(int(time.time())) + b"\r\n"
+            )
             assert self._app is not None
             self._client = _TestClientCore(
                 base_url=self.base_url,

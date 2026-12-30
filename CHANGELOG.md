@@ -6,6 +6,95 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ## Unreleased
 
+## 6.0.1 - 2026-12-30
+
+### Fixed
+
+- **`RequestExchange.stream()` abort-after-yield and `max_chunk` handling**:
+  abort checks now run after `yield` on incomplete uploads so disconnects and
+  oversize bodies with EOF no longer silently truncate or bypass 413, while
+  already-complete uploads finish cleanly even if the peer disconnects
+  afterward (matching `body()`). `Request.stream(max_chunk=...)` and
+  `RequestExchange.stream(max_chunk=...)` now slice pre-buffered/cached
+  bodies consistently, validate `max_chunk` cleanly (including `bool` and
+  overflowing integers), and yield nothing on empty bodies.
+- **Async HTTP/2 `HEAD` with `w.write_headers()`**: marked `HEAD` responses
+  complete before calling `h2_write_headers()` (which sends `END_STREAM`
+  synchronously when outside `h2_in_recv`), fixing false abandoned-stream
+  accounting and `GOAWAY (ENHANCE_YOUR_CALM)` after 101 requests (including
+  `Files`).
+- **HTTP/1.1 chunked framing credit**: saturated `chunk_len` before
+  computing `h1_credit` to eliminate signed 64-bit integer overflow UB on
+  crafted chunk-size headers.
+- **`Connection: close` handling across HTTP/1.0 and HTTP/1.1**: HTTP/1.0
+  `Connection: keep-alive, close` (and `close, keep-alive`) now honors
+  `close` on both server (`HttpProtocol`) and client (`ClientProtocol`).
+  HTTP/1.1 response `Connection` token lists (e.g. `x-custom, close`) and
+  multiple `Connection` headers now close the connection and drop pipelined
+  follow-ups.
+- **Parameterized host routing**: rejected leading/trailing dots and empty
+  labels (`..`) in the host trie so hosts like `.api.example.com` cannot
+  bypass exact-host routes or match wildcard/catchall host routes with empty
+  or dotted parameters.
+- **`Headers(raw_header_data)` validation and duplicate preservation**:
+  validated header names and values in the `Headers(...)` constructor (fixing
+  CRLF injection via constructor + `merge()`) and preserved duplicate headers
+  when constructing `Headers` from `Headers` or `RequestHeaders`.
+- **`ParsedCookies` and `ParsedQuery` edge cases**: `ParsedCookies.get()` now
+  uses zero-copy PEP 393 lookup matching `as_dict()` for cookie names past
+  256 bytes (and ignores overridden `str.__len__`). `ParsedQuery` now raises
+  `TypeError` on non-`bytes` input instead of swallowing it under `noexcept`,
+  and treats lone-surrogate lookup keys as misses instead of raising
+  `UnicodeEncodeError`.
+- **`http_date()`**: replaced `gmtime_r`/`gmtime_s` + `snprintf` with a pure-C
+  proleptic Gregorian formatter bounded to RFC 9110 4-digit years `0000..9999`,
+  fixing signed 32-bit year overflow UB and Windows UCRT negative/post-3000
+  timestamp failures.
+- **`Accept-Encoding` negotiation**: `Assets` and `Files` now combine
+  multiple `Accept-Encoding` header fields consistently with dynamic
+  responses. `negotiate_content_encoding()` and `parse_accept_encoding()`
+  share one strict RFC 9110 §12.4.2 C parser, fixing non-Latin-1
+  `UnicodeEncodeError`, rejecting `int` inputs, propagating `__eq__`
+  exceptions, and eliminating drift between fast and custom preference paths.
+- **Server lifecycle and `ringloop` compatibility**: switched to
+  `loop.add_signal_handler()` with `pthread_sigmask`-guarded teardown,
+  `OSError` fallback, and `previous is None` guards; called
+  `server.abort_clients()` on shutdown for stalled TLS handshakes; passed
+  `backlog` consistently for pre-bound sockets and guarded `socket.AF_UNIX`
+  in `_create_listener()`, `_probe_unix_reuseport()`, and
+  `_bind_unix_reuseport()` (fixing Windows `AttributeError`); preserved
+  `ringloop`
+  `backend` across worker threads (including subclasses); unified
+  `loop_connections()` / `bind_loop_connections()` with support for `None`
+  attributes, slotted loops, and non-weakrefable loops; and recorded
+  `server.shutdown.stuck_workers` on shutdown spans.
+- **Free-threaded Python (`3.14t` / `3.15t`) and telemetry**: restored the
+  Python 3.15t non-unique immortality fallback in `stario_immortal.h`,
+  immortalized hot-path singletons (`_NOOP_SPAN`, `_NOOP_SPAN_ID`,
+  `NOOP_TRACER`, `EMPTY_ROUTE`, `_NF_HIT`, `sharing._mark`) and Cython module
+  functions (guarded by `STARIO_FREE_THREADED`), and fixed shutdown/render
+  races in `JsonTracer` (`_running` checked atomically under `_pending_lock`,
+  `create()` rejects new spans once shutdown starts, and re-entry resets
+  `_wake`/`_stop_requested` before enabling `_running`) and `TTYTracer`
+  (orphan-child history rendering inside `_lock`).
+- **Response charset lookup on Python 3.15**: rejected non-ASCII `charset`
+  names before `codecs.lookup()`, avoiding Python 3.15's
+  `DeprecationWarning`.
+
+### Changed & Performance
+
+- Consolidated `http_date`, `content_type_is_compressible`,
+  `parse_accept_encoding`, and `negotiate_content_encoding` in C, removing
+  redundant Python caches/locks and duplicated formatters (including
+  `stario.testing.client`).
+- Cut allocations and removed dead code across `Headers`, `RequestHeaders`,
+  `ParsedCookies`, `path.pxi`, `protocol.pyx` (dropped redundant
+  `_req_connection_close`), `query.pxi`, `app.py`, `client.pyx`, and
+  `datastar/format.py`; removed dead `stario_immortalize()` calls in
+  `_freeze()` and updated its docstring.
+- Updated `benchmarks/server/` and `docs/free-threading.md` from `loopyloop`
+  to `ringloop` with interleaved A/B benchmark support and target-gating fixes.
+
 ## 6.0.0 - 2026-12-23
 
 Stario 6.0 removes all deprecated 5.x compatibility shims, hardens Cython and

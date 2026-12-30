@@ -518,12 +518,10 @@ async def main(only: str | None) -> None:
 
 
 if __name__ == "__main__":
-    case = sys.argv[1] if len(sys.argv) > 1 else None
-    try:
-        import uvloop
-    except ImportError:
-        asyncio.run(main(case))
-        print("(asyncio)")
-    else:
-        uvloop.run(main(case))
-        print("(uvloop)")
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("case", nargs="?")
+    ap.add_argument("--loop", choices=("auto", "ringloop", "uvloop", "asyncio"), default="auto")
+    args = ap.parse_args()
+    print(f"({inproc._run_with_loop(main(args.case), args.loop)})")

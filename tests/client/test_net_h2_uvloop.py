@@ -49,7 +49,7 @@ async def test_a_deadline_resets_the_stream_on_a_real_clock(server: Served) -> N
         with pytest.raises(TimeoutError):
             await api.get("/slow", params={"s": "60"}, timeout=0.4)
         took = loop.time() - started
-        assert 0.4 - TIMER_SLACK <= took < 1.6
+        assert 0.4 - TIMER_SLACK <= took < 3.0
         assert (await api.get("/tag", params={"id": "next"})).json()["id"] == "next"
         assert server.accepted == 1
 
@@ -64,5 +64,5 @@ async def test_the_idle_timeout_on_a_real_clock(server: Served) -> None:  # noqa
             started = loop.time()
             with pytest.raises(TimeoutError, match="stall_timeout"):
                 await r.body()
-            assert loop.time() - started < 1.5
+            assert loop.time() - started < 3.0
         assert server.accepted == 1

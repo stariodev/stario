@@ -347,23 +347,20 @@ cdef class ParsedCookies:
         return None
 
     def get(self, name, default=None):
-        cdef char buf[HEADER_NAME_STACK]
+        cdef const char* p
         cdef Py_ssize_t n
         cdef object found
-        if not isinstance(name, str):
+        if not isinstance(name, str) or PyUnicode_KIND(name) != PyUnicode_1BYTE_KIND:
             return default
-        try:
-            _latin1_stack(name, buf, HEADER_NAME_STACK, &n)
-        except (ValueError, UnicodeError):
-            # Too long or not Latin-1: no cookie has that name.
+        n = PyUnicode_GET_LENGTH(name)
+        if n == 0:
             return default
+        p = <const char*>PyUnicode_1BYTE_DATA(name)
         if self._headers is not None and isinstance(self._headers, RequestHeaders):
-            found = self._get_arena(buf, n)
+            found = self._get_arena(p, n)
         else:
-            found = self._get_lines(buf, n)
-        if found is None:
-            return default
-        return found
+            found = self._get_lines(p, n)
+        return default if found is None else found
 
     def as_dict(self):
         cdef dict out

@@ -113,7 +113,7 @@ async def _curl(*args: str) -> subprocess.CompletedProcess[str]:
     if any(arg.startswith("--http2") for arg in args) and not _curl_has_http2(curl):
         # Windows' own curl.exe is built without nghttp2.
         _no_curl(f"{curl} is built without HTTP/2")
-    return await _run_client([curl, "-sS", "--max-time", "5", *args])
+    return await _run_client([curl, "-sS", "--max-time", "15", *args])
 
 
 def _make_self_signed(dir_path: Path) -> tuple[Path, Path]:

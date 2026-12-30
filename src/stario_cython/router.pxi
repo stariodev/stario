@@ -90,6 +90,8 @@ cdef void _router_symbols():
         _ROUTER_DEFAULT_MNA = method_not_allowed_handler
         _ROUTER_MATCH_CLS = Match
         _NF_HIT = (default_not_found, EMPTY_ROUTE, EMPTY_MATCH)
+        if STARIO_FREE_THREADED:
+            stario_immortalize_owned(<PyObject*>_NF_HIT)
         stario_flag_set(&_router_symbols_bound, 1)
 
 
@@ -374,6 +376,15 @@ cdef object _resolve_tree_n(
     if host_n > 0 and host_p != NULL:
         nf_before = nf_hit
         custom_before = cust
+        if host_p[0] == 46 or host_p[host_n - 1] == 46:
+            status[0] = 2
+            custom[0] = custom_before
+            return nf_before if nf_before is not None else _NF_HIT
+        for i in range(host_n - 1):
+            if host_p[i] == 46 and host_p[i + 1] == 46:
+                status[0] = 2
+                custom[0] = custom_before
+                return nf_before if nf_before is not None else _NF_HIT
         end = host_n
         while end > 0:
             dot = end - 1

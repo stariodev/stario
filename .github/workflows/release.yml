@@ -32,9 +32,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           for minute in $(seq 1 55); do
-            run="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 1 \
+            if ! run="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 1 \
               --json databaseId,status,conclusion,url \
-              --jq '.[0] // empty | "\(.databaseId) \(.status) \(.conclusion) \(.url)"')"
+              --jq '.[0] // empty | "\(.databaseId) \(.status) \(.conclusion) \(.url)"')"; then
+              echo "gh run list failed (minute ${minute}); retrying..."
+              sleep 60
+              continue
+            fi
             if [[ -z "$run" ]]; then
               if (( minute >= 10 )); then
                 echo "No CI run on ${GITHUB_SHA}. Push the commit to main first, then tag it."
@@ -88,6 +92,9 @@ jobs:
 
   sdist:
     runs-on: ubuntu-26.04
+    env:
+      UV_HTTP_TIMEOUT: "120"
+      UV_HTTP_RETRIES: "5"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

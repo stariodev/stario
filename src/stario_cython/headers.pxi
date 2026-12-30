@@ -44,7 +44,6 @@ cdef extern from *:
         Py_ssize_t n;
         int kind;
         void* data;
-        stario_hdr_lower_init();
         if (!PyUnicode_Check(name)) {
             PyErr_SetString(PyExc_TypeError, "header name must be str");
             return -1;
@@ -84,7 +83,6 @@ cdef extern from *:
 
     static int stario_header_value_ok(const unsigned char* p, Py_ssize_t n) {
         Py_ssize_t i;
-        stario_hdr_lower_init();
         for (i = 0; i < n; i++) {
             if (!stario_hdr_value_ok[p[i]]) {
                 return 0;
@@ -109,7 +107,6 @@ cdef extern from *:
 cdef const char* _INTERN_C[INTERN_MAX]
 cdef Py_ssize_t _INTERN_N[INTERN_MAX]
 cdef uint8_t _INTERN_SLOT[INTERN_TABLE_SIZE]
-cdef list _INTERN_PY = []
 cdef list _INTERN_WIRE = []
 cdef int _INTERN_COUNT = 0
 
@@ -139,7 +136,6 @@ cdef void _intern_add(const char* src):
     cdef Py_ssize_t n = 0
     cdef int index = _INTERN_COUNT
     cdef uint32_t slot
-    cdef object py_name
     cdef object wire_name
     if index >= INTERN_MAX:
         return
@@ -147,11 +143,8 @@ cdef void _intern_add(const char* src):
         n += 1
     _INTERN_C[index] = src
     _INTERN_N[index] = n
-    py_name = PyBytes_FromStringAndSize(src, n)
     wire_name = _make_wire_name(src, <size_t>n)
-    stario_immortalize(<PyObject*>py_name)
     stario_immortalize(<PyObject*>wire_name)
-    _INTERN_PY.append(py_name)
     _INTERN_WIRE.append(wire_name)
     slot = _hash_bytes(src, <size_t>n) & (INTERN_TABLE_SIZE - 1)
     while _INTERN_SLOT[slot] != 0:
@@ -200,7 +193,6 @@ cdef void _init_intern() noexcept:
     _intern_add("authorization")
     _intern_add("proxy-authorization")
     _intern_add("idempotency-key")
-    stario_immortalize(<PyObject*>_INTERN_PY)
     stario_immortalize(<PyObject*>_INTERN_WIRE)
 
 
@@ -236,36 +228,24 @@ cdef inline int _intern_lookup(const char* src, size_t n) noexcept:
         slot = (slot + 1) & (INTERN_TABLE_SIZE - 1)
 
 
-cdef object _intern_name(const char* src, size_t n):
-    cdef char buf[HEADER_NAME_STACK]
+cdef object _intern_wire_lower(const char* lower, size_t n):
     cdef int index
     if n >= HEADER_NAME_STACK:
         raise ValueError("Invalid header name: too long")
-    _lower_copy(buf, src, n)
-    index = _intern_lookup(buf, n)
+    index = _intern_lookup(lower, n)
     if index < 0:
-        return PyBytes_FromStringAndSize(buf, <Py_ssize_t>n)
-    return _INTERN_PY[index]
-
-
-cdef object _intern_wire_name(const char* src, size_t n):
-    cdef char buf[HEADER_NAME_STACK]
-    cdef int index
-    if n >= HEADER_NAME_STACK - 2:
-        raise ValueError("Invalid header name: too long")
-    _lower_copy(buf, src, n)
-    index = _intern_lookup(buf, n)
-    if index < 0:
-        return _make_wire_name(buf, n)
+        return _make_wire_name(lower, n)
     return _INTERN_WIRE[index]
 
 
-# Identity-compared wire names for the headers respond() writes itself.
-cdef object WIRE_DATE = _intern_wire_name("date", 4)
-cdef object WIRE_CONTENT_TYPE = _intern_wire_name("content-type", 12)
-cdef object WIRE_CONTENT_LENGTH = _intern_wire_name("content-length", 14)
-cdef object WIRE_CONTENT_ENCODING = _intern_wire_name("content-encoding", 16)
-cdef object WIRE_TRANSFER_ENCODING = _intern_wire_name("transfer-encoding", 17)
+# Identity-compared wire names for the headers respond()/vary write/check itself.
+cdef object WIRE_DATE = _intern_wire_lower("date", 4)
+cdef object WIRE_CONTENT_TYPE = _intern_wire_lower("content-type", 12)
+cdef object WIRE_CONTENT_LENGTH = _intern_wire_lower("content-length", 14)
+cdef object WIRE_CONTENT_ENCODING = _intern_wire_lower("content-encoding", 16)
+cdef object WIRE_TRANSFER_ENCODING = _intern_wire_lower("transfer-encoding", 17)
+cdef object WIRE_VARY = _intern_wire_lower("vary", 4)
+cdef object WIRE_CONNECTION = _intern_wire_lower("connection", 10)
 
 
 cdef object _value_line(object value):
@@ -288,6 +268,44 @@ cdef object _bare_bytes(object stored, Py_ssize_t suffix):
     return PyBytes_FromStringAndSize(PyBytes_AS_STRING(raw), n - suffix)
 
 
+cdef inline object _bare_str(object stored, Py_ssize_t suffix):
+    cdef bytes raw = <bytes>stored
+    cdef Py_ssize_t n = PyBytes_GET_SIZE(raw)
+    if n <= suffix:
+        return ""
+    return PyUnicode_DecodeLatin1(PyBytes_AS_STRING(raw), n - suffix, NULL)
+
+
+cdef int _ba_append(
+    bytearray ba,
+    Py_ssize_t* length,
+    const char* src,
+    Py_ssize_t n,
+) except -1:
+    cdef Py_ssize_t need
+    cdef Py_ssize_t cap = PyByteArray_GET_SIZE(ba)
+    cdef Py_ssize_t next_cap
+    if n <= 0:
+        return 0
+    if n > PY_SSIZE_T_MAX - length[0]:
+        raise MemoryError()
+    need = length[0] + n
+    if need > cap:
+        if cap == 0:
+            next_cap = 256
+        elif cap > PY_SSIZE_T_MAX // 2:
+            next_cap = need
+        else:
+            next_cap = cap * 2
+        if next_cap < need:
+            next_cap = need
+        if PyByteArray_Resize(ba, next_cap) < 0:
+            raise MemoryError()
+    memcpy(PyByteArray_AS_STRING(ba) + length[0], src, <size_t>n)
+    length[0] = need
+    return 0
+
+
 cdef inline bint _wire_is(
     object wire,
     const char* name,
@@ -306,13 +324,6 @@ cdef inline bint _wire_is(
         and ws[n] == ':'
         and ws[n + 1] == ' '
     )
-
-
-cdef object _encode_name(str name):
-    cdef char buf[HEADER_NAME_STACK]
-    cdef Py_ssize_t n
-    stario_fold_header_name(name, buf, <Py_ssize_t>HEADER_NAME_STACK, &n)
-    return _intern_name(buf, <size_t>n)
 
 
 cdef object _encode_value(str value):
@@ -423,7 +434,7 @@ cdef inline bytes _trusted_bytes(object value):
     if type(value) is str:
         return (<str>value).encode("latin-1")
     raise TypeError(
-        f"Headers() keys and values must be str or bytes, not {type(value).__name__}"
+        f"Header keys and values must be str or bytes, not {type(value).__name__}"
     )
 
 
@@ -435,6 +446,52 @@ cdef object RESPOND_TE_ERROR = (
 )
 
 
+cdef inline int _validate_hdr_key(
+    object key, char* buf, Py_ssize_t* out_n
+) except -1:
+    cdef Py_ssize_t n
+    cdef Py_ssize_t i
+    cdef const unsigned char* p
+    cdef uint8_t mapped
+    if type(key) is str:
+        _fold_header_name(key, buf, out_n)
+        return 0
+    if type(key) is bytes:
+        n = PyBytes_GET_SIZE(key)
+        if n == 0:
+            raise ValueError("Invalid header name: empty")
+        if n >= HEADER_NAME_STACK:
+            raise ValueError("Invalid header name: too long")
+        p = <const unsigned char*>PyBytes_AS_STRING(key)
+        for i in range(n):
+            mapped = stario_hdr_lower[p[i]]
+            if mapped == 0:
+                raise ValueError(f"Invalid header name: {key!r}")
+            buf[i] = <char>mapped
+        out_n[0] = n
+        return 0
+    raise TypeError(
+        f"Headers() keys and values must be str or bytes, not {type(key).__name__}"
+    )
+
+
+cdef inline bytes _validate_hdr_val(object value):
+    cdef bytes raw
+    if type(value) is str:
+        return _encode_value(value)
+    if type(value) is bytes:
+        raw = <bytes>value
+        if not stario_header_value_ok(
+            <const unsigned char*>PyBytes_AS_STRING(raw),
+            PyBytes_GET_SIZE(raw),
+        ):
+            raise ValueError("Invalid header value")
+        return raw
+    raise TypeError(
+        f"Header keys and values must be str or bytes, not {type(value).__name__}"
+    )
+
+
 @cython.final
 @cython.no_gc
 cdef class Headers:
@@ -442,39 +499,39 @@ cdef class Headers:
         cdef object key
         cdef object value
         cdef object item
-        cdef bytes name
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n
         self._names = []
         self._values = []
         self._n = 0
         if raw_header_data:
-            for key, value in raw_header_data.items():
-                name = _trusted_bytes(key)
-                if type(value) is list:
-                    for item in value:
-                        self.c_add(name, _trusted_bytes(item))
-                else:
-                    self.c_set(name, _trusted_bytes(value))
+            if isinstance(raw_header_data, (Headers, RequestHeaders)):
+                for key, value in raw_header_data.unsafe_items():
+                    _validate_hdr_key(key, buf, &n)
+                    self._add_lower(buf, n, _validate_hdr_val(value))
+            else:
+                for key, value in raw_header_data.items():
+                    _validate_hdr_key(key, buf, &n)
+                    if type(value) is list:
+                        for item in value:
+                            self._add_lower(buf, n, _validate_hdr_val(item))
+                    else:
+                        self._set_lower(buf, n, _validate_hdr_val(value))
 
-    cdef Py_ssize_t _find_n(self, const char* name, Py_ssize_t n) noexcept:
-        cdef char buf[HEADER_NAME_STACK]
+    cdef Py_ssize_t _find_lower(self, const char* lower, Py_ssize_t n) noexcept:
         cdef Py_ssize_t i
-        if self._n == 0 or n >= HEADER_NAME_STACK:
-            return -1
-        _lower_copy(buf, name, <size_t>n)
         for i in range(self._n):
-            if _wire_is(self._names[i], buf, n):
+            if _wire_is(self._names[i], lower, n):
                 return i
         return -1
 
-    cdef Py_ssize_t _compact_except(self, const char* name, Py_ssize_t n) noexcept:
-        cdef char buf[HEADER_NAME_STACK]
+    cdef Py_ssize_t _compact_except_lower(
+        self, const char* lower, Py_ssize_t n
+    ) noexcept:
         cdef Py_ssize_t i
         cdef Py_ssize_t w = 0
-        if n >= HEADER_NAME_STACK:
-            return self._n
-        _lower_copy(buf, name, <size_t>n)
         for i in range(self._n):
-            if _wire_is(self._names[i], buf, n):
+            if _wire_is(self._names[i], lower, n):
                 continue
             if w != i:
                 self._names[w] = self._names[i]
@@ -496,56 +553,58 @@ cdef class Headers:
 
     cdef object c_get(self, object name):
         cdef bytes key = <bytes>name
-        cdef Py_ssize_t i = self._find_n(
-            PyBytes_AS_STRING(key),
-            PyBytes_GET_SIZE(key),
-        )
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n = PyBytes_GET_SIZE(key)
+        cdef Py_ssize_t i
+        if self._n == 0 or n >= HEADER_NAME_STACK:
+            return None
+        _lower_copy(buf, PyBytes_AS_STRING(key), <size_t>n)
+        i = self._find_lower(buf, n)
         if i < 0:
             return None
         return _bare_bytes(self._values[i], 2)
 
-    cdef void c_set(self, object name, object value):
-        cdef bytes key = <bytes>name
-        cdef const char* src = PyBytes_AS_STRING(key)
-        cdef Py_ssize_t n = PyBytes_GET_SIZE(key)
-        cdef object wire = _intern_wire_name(src, <size_t>n)
+    cdef void _set_lower(self, const char* lower, Py_ssize_t n, object value):
+        cdef object wire = _intern_wire_lower(lower, <size_t>n)
         cdef object line = _value_line(value)
-        cdef Py_ssize_t w = self._compact_except(src, n)
+        cdef Py_ssize_t w = self._compact_except_lower(lower, n)
         self._store_at(w, wire, line)
         self._n = w + 1
 
-    cdef void c_add(self, object name, object value):
-        cdef bytes key = <bytes>name
+    cdef void _add_lower(self, const char* lower, Py_ssize_t n, object value):
         self._store_at(
             self._n,
-            _intern_wire_name(PyBytes_AS_STRING(key), <size_t>PyBytes_GET_SIZE(key)),
+            _intern_wire_lower(lower, <size_t>n),
             _value_line(value),
         )
         self._n += 1
 
-    cdef void c_add_raw(
-        self,
-        const char* name,
-        Py_ssize_t nlen,
-        const char* value,
-        Py_ssize_t vlen,
-    ):
-        cdef object wire = _intern_wire_name(name, <size_t>nlen)
-        cdef object line = PyBytes_FromStringAndSize(NULL, vlen + 2)
-        cdef char* dst = PyBytes_AS_STRING(line)
-        if vlen:
-            memcpy(dst, value, <size_t>vlen)
-        dst[vlen] = '\r'
-        dst[vlen + 1] = '\n'
-        self._store_at(self._n, wire, line)
-        self._n += 1
+    cdef void c_set(self, object name, object value):
+        cdef bytes key = <bytes>name
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n = PyBytes_GET_SIZE(key)
+        if n >= HEADER_NAME_STACK:
+            raise ValueError("Invalid header name: too long")
+        _lower_copy(buf, PyBytes_AS_STRING(key), <size_t>n)
+        self._set_lower(buf, n, value)
+
+    cdef void c_add(self, object name, object value):
+        cdef bytes key = <bytes>name
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n = PyBytes_GET_SIZE(key)
+        if n >= HEADER_NAME_STACK:
+            raise ValueError("Invalid header name: too long")
+        _lower_copy(buf, PyBytes_AS_STRING(key), <size_t>n)
+        self._add_lower(buf, n, value)
 
     cdef void c_remove(self, object name):
         cdef bytes key = <bytes>name
-        self._n = self._compact_except(
-            PyBytes_AS_STRING(key),
-            PyBytes_GET_SIZE(key),
-        )
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n = PyBytes_GET_SIZE(key)
+        if n >= HEADER_NAME_STACK:
+            return
+        _lower_copy(buf, PyBytes_AS_STRING(key), <size_t>n)
+        self._n = self._compact_except_lower(buf, n)
 
     cdef void c_clear(self) noexcept:
         cdef Py_ssize_t i
@@ -557,13 +616,27 @@ cdef class Headers:
     cdef bint c_empty(self) noexcept:
         return self._n == 0
 
+    cdef bint c_connection_close(self) noexcept:
+        cdef Py_ssize_t i
+        cdef bytes raw
+        cdef Py_ssize_t n
+        for i in range(self._n):
+            if self._names[i] is WIRE_CONNECTION:
+                raw = <bytes>self._values[i]
+                n = PyBytes_GET_SIZE(raw)
+                if n >= 2 and _contains_token(
+                    PyBytes_AS_STRING(raw), <size_t>(n - 2), "close", 5
+                ):
+                    return True
+        return False
+
     cdef bint c_vary_contains(self, object token):
         cdef object token_lower = token.lower()
         cdef Py_ssize_t i
         cdef object value
         cdef object part
         for i in range(self._n):
-            if not _wire_is(self._names[i], "vary", 4):
+            if self._names[i] is not WIRE_VARY:
                 continue
             value = _bare_bytes(self._values[i], 2)
             for raw_part in value.split(b","):
@@ -581,7 +654,7 @@ cdef class Headers:
         cdef list kept = []
         cdef bint has_vary = False
         for i in range(self._n):
-            if not _wire_is(self._names[i], "vary", 4):
+            if self._names[i] is not WIRE_VARY:
                 continue
             has_vary = True
             value = _bare_bytes(self._values[i], 2)
@@ -593,41 +666,10 @@ cdef class Headers:
                     return
                 kept.append(part)
         if not has_vary or not kept:
-            self.c_set(b"vary", token)
+            self._set_lower("vary", 4, token)
             return
         kept.append(token)
-        self.c_set(b"vary", b", ".join(kept))
-
-    cdef int _add_ba(
-        self,
-        object buf,
-        Py_ssize_t* length,
-        const char* src,
-        Py_ssize_t n,
-    ) except -1:
-        cdef bytearray ba = buf
-        cdef Py_ssize_t need
-        cdef Py_ssize_t cap = PyByteArray_GET_SIZE(ba)
-        cdef Py_ssize_t next_cap
-        if n <= 0:
-            return 0
-        if n > PY_SSIZE_T_MAX - length[0]:
-            raise MemoryError()
-        need = length[0] + n
-        if need > cap:
-            if cap == 0:
-                next_cap = 256
-            elif cap > PY_SSIZE_T_MAX // 2:
-                next_cap = need
-            else:
-                next_cap = cap * 2
-            if next_cap < need:
-                next_cap = need
-            if PyByteArray_Resize(ba, next_cap) < 0:
-                raise MemoryError()
-        memcpy(PyByteArray_AS_STRING(ba) + length[0], src, <size_t>n)
-        length[0] = need
-        return 0
+        self._set_lower("vary", 4, b", ".join(kept))
 
     cdef int _write_pair_at(
         self,
@@ -637,13 +679,13 @@ cdef class Headers:
     ) except -1:
         cdef bytes name = <bytes>self._names[index]
         cdef bytes value = <bytes>self._values[index]
-        self._add_ba(
+        _ba_append(
             buf,
             length,
             PyBytes_AS_STRING(name),
             PyBytes_GET_SIZE(name),
         )
-        self._add_ba(
+        _ba_append(
             buf,
             length,
             PyBytes_AS_STRING(value),
@@ -741,13 +783,19 @@ cdef class Headers:
         return 0
 
     def add(self, str name not None, str value not None):
-        self.c_add(_encode_name(name), _encode_value(value))
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n
+        _fold_header_name(name, buf, &n)
+        self._add_lower(buf, n, _encode_value(value))
 
     def unsafe_add(self, bytes name not None, bytes value not None):
         self.c_add(name, value)
 
     def set(self, str name not None, str value not None):
-        self.c_set(_encode_name(name), _encode_value(value))
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n
+        _fold_header_name(name, buf, &n)
+        self._set_lower(buf, n, _encode_value(value))
 
     def unsafe_set(self, bytes name not None, bytes value not None):
         self.c_set(name, value)
@@ -757,20 +805,27 @@ cdef class Headers:
         self.c_merge_vary(token)
 
     def setdefault(self, str name not None, str value not None):
-        cdef object key = _encode_name(name)
-        cdef object existing = self.c_get(key)
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n
+        cdef Py_ssize_t i
         cdef object encoded
-        if existing is not None:
-            return existing.decode("latin-1")
+        _fold_header_name(name, buf, &n)
+        i = self._find_lower(buf, n)
+        if i >= 0:
+            return _bare_str(self._values[i], 2)
         encoded = _encode_value(value)
-        self.c_set(key, encoded)
-        return encoded.decode("latin-1")
+        self._add_lower(buf, n, encoded)
+        return value if type(value) is str else encoded.decode("latin-1")
 
     def get(self, str name not None, default=None):
-        cdef object wire = self.c_get(_encode_name(name))
-        if wire is None:
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n
+        cdef Py_ssize_t i
+        _fold_header_name(name, buf, &n)
+        i = self._find_lower(buf, n)
+        if i < 0:
             return default
-        return wire.decode("latin-1")
+        return _bare_str(self._values[i], 2)
 
     def unsafe_get(self, bytes name not None, default=None):
         cdef object value = self.c_get(name)
@@ -779,10 +834,15 @@ cdef class Headers:
         return value
 
     def getlist(self, str name not None):
-        return [
-            value.decode("latin-1")
-            for value in self.unsafe_getlist(_encode_name(name))
-        ]
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n
+        cdef Py_ssize_t i
+        cdef list result = []
+        _fold_header_name(name, buf, &n)
+        for i in range(self._n):
+            if _wire_is(self._names[i], buf, n):
+                result.append(_bare_str(self._values[i], 2))
+        return result
 
     def unsafe_getlist(self, bytes name not None):
         cdef bytes key = name
@@ -846,26 +906,25 @@ cdef class Headers:
             self._values[i] = None
 
     def remove(self, str name not None):
-        self.c_remove(_encode_name(name))
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n
+        _fold_header_name(name, buf, &n)
+        self._n = self._compact_except_lower(buf, n)
 
     def unsafe_remove(self, bytes name not None):
         self.c_remove(name)
 
     def items(self):
         return [
-            (name.decode("latin-1"), value.decode("latin-1"))
-            for name, value in self.unsafe_items()
+            (_bare_str(self._names[i], 2), _bare_str(self._values[i], 2))
+            for i in range(self._n)
         ]
 
     def unsafe_items(self):
-        cdef list result = []
-        cdef Py_ssize_t i
-        for i in range(self._n):
-            result.append((
-                _bare_bytes(self._names[i], 2),
-                _bare_bytes(self._values[i], 2),
-            ))
-        return result
+        return [
+            (_bare_bytes(self._names[i], 2), _bare_bytes(self._values[i], 2))
+            for i in range(self._n)
+        ]
 
     def __contains__(self, name):
         cdef char buf[HEADER_NAME_STACK]
@@ -874,7 +933,7 @@ cdef class Headers:
             _fold_header_name(name, buf, &n)
         except (TypeError, ValueError):
             return False
-        return self._find_n(buf, n) >= 0
+        return self._find_lower(buf, n) >= 0
 
     def __bool__(self):
         return self._n != 0

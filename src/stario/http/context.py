@@ -9,15 +9,16 @@ Python helpers.
 from __future__ import annotations
 
 import asyncio
+from asyncio import CancelledError, current_task, get_running_loop
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, overload
 
 from stario.exceptions import StarioError
 from stario.telemetry.core import Span
-from stario_cython.exchange import freeze
+from stario_cython.exchange import new_shared
 
-_NO_PARAMS: MappingProxyType[str, str] = MappingProxyType({})
+_NO_PARAMS: MappingProxyType[str, str] = new_shared(MappingProxyType, {})
 
 
 class StateKey[T]:
@@ -91,10 +92,7 @@ class Match:
         return EMPTY_MATCH
 
 
-EMPTY_MATCH = Match.__new__(Match)
-object.__setattr__(EMPTY_MATCH, "pattern", "")
-object.__setattr__(EMPTY_MATCH, "params", _NO_PARAMS)
-freeze(EMPTY_MATCH)
+EMPTY_MATCH = new_shared(Match, "")
 
 if TYPE_CHECKING:
     from stario.http.app import App
@@ -255,9 +253,9 @@ class _Alive[T]:
             task.cancel()
 
     async def __aenter__(self) -> _Alive[T]:
-        task = asyncio.current_task()
+        task = current_task()
         self._task = task
-        loop = task.get_loop() if task is not None else asyncio.get_running_loop()
+        loop = task.get_loop() if task is not None else get_running_loop()
         # The loop's own shutdown future, not the `app.shutdown` shield: a
         # done-callback cannot cancel it, and each shield would leave a
         # callback on that future until shutdown (one per scope).
@@ -294,7 +292,7 @@ class _Alive[T]:
         # somebody else made — it must propagate.
         return (
             exc_type is not None
-            and issubclass(exc_type, asyncio.CancelledError)
+            and issubclass(exc_type, CancelledError)
             and cancelling <= self._cancelling
         )
 

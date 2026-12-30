@@ -428,13 +428,32 @@ async def main(only: str | None) -> None:
             print(f"{name:<28}{ns / 1000:>10.2f}   ({writes:.1f} writes/req)")
 
 
+def _run_with_loop(coro, choice: str) -> str:
+    if choice == "asyncio":
+        asyncio.run(coro)
+        return "asyncio"
+    if choice == "auto":
+        for name in ("ringloop", "uvloop"):
+            try:
+                mod = __import__(name)
+            except ImportError:
+                continue
+            if name == "ringloop" and not getattr(mod, "NATIVE", False):
+                continue
+            mod.run(coro)
+            return name
+        asyncio.run(coro)
+        return "asyncio"
+    mod = __import__(choice)
+    mod.run(coro)
+    return choice
+
+
 if __name__ == "__main__":
-    case = sys.argv[1] if len(sys.argv) > 1 else None
-    try:
-        import uvloop
-    except ImportError:
-        asyncio.run(main(case))
-        print("(asyncio)")
-    else:
-        uvloop.run(main(case))
-        print("(uvloop)")
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("case", nargs="?")
+    ap.add_argument("--loop", choices=("auto", "ringloop", "uvloop", "asyncio"), default="auto")
+    args = ap.parse_args()
+    print(f"({_run_with_loop(main(args.case), args.loop)})")

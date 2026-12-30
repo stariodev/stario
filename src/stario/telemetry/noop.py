@@ -6,6 +6,8 @@ from types import TracebackType
 from typing import Any
 from uuid import UUID
 
+from stario_cython.exchange import new_shared
+
 from .core import Attributes, EventBody, Span, TelemetryStats, Tracer
 
 
@@ -86,8 +88,8 @@ class NoOpSpan:
         pass
 
 
-_NOOP_SPAN_ID = UUID(int=0)
-_NOOP_SPAN = NoOpSpan(_NOOP_SPAN_ID, _NOOP_SPAN_ID, None)
+_NOOP_SPAN_ID = new_shared(UUID, int=0)
+_NOOP_SPAN = new_shared(NoOpSpan, _NOOP_SPAN_ID, _NOOP_SPAN_ID, None)
 
 
 class NoOpTracer:
@@ -128,4 +130,4 @@ class NoOpTracer:
         return TelemetryStats()
 
 
-NOOP_TRACER = NoOpTracer()
+NOOP_TRACER = new_shared(NoOpTracer)

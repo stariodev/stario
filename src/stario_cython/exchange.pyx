@@ -18,11 +18,9 @@ cimport cython
 import asyncio
 import logging as _logging
 import threading as _threading
+import weakref as _weakref
 
-from libc.stddef cimport size_t
-from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc, realloc
-from libc.stdio cimport sprintf
 from libc.string cimport memcmp, memcpy, memmove
 from cpython.bytearray cimport (
     PyByteArray_AS_STRING,
@@ -46,7 +44,6 @@ from cpython.unicode cimport (
     PyUnicode_DecodeASCII,
     PyUnicode_DecodeLatin1,
     PyUnicode_DecodeUTF8,
-    PyUnicode_ReadChar,
 )
 
 from stario.exceptions import (
@@ -58,10 +55,7 @@ from stario.exceptions import (
 
 from stario_cython.compression_buf cimport (
     STARIO_CODECS_CAPSULE_NAME,
-    StarioBrotli,
     StarioCodecsAPI,
-    StarioGzip,
-    StarioZstd,
 )
 
 cdef extern from "stario_immortal.h":
@@ -73,6 +67,11 @@ cdef extern from "stario_immortal.h":
 
 cdef extern from "Python.h":
     Py_ssize_t PY_SSIZE_T_MAX
+    object PyUnicode_New(Py_ssize_t size, unsigned int maxchar)
+    void* PyUnicode_1BYTE_DATA(object u) noexcept
+    int PyUnicode_KIND(object u) noexcept
+    Py_ssize_t PyUnicode_GET_LENGTH(object u) noexcept
+    int PyUnicode_1BYTE_KIND
 
 cdef enum:
     DEFAULT_MIN_SIZE = 512
@@ -373,22 +372,58 @@ cdef extern from *:
     static int stario_date_line(long long second, char* out, size_t cap) {
         static const char days[] = "SunMonTueWedThuFriSat";
         static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-        struct tm parts;
-        time_t t = (time_t)second;
-    #if defined(_WIN32)
-        if (gmtime_s(&parts, &t) != 0) {
+        if (second < -62167219200LL || second > 253402300799LL || cap < 38) {
             return -1;
         }
-    #else
-        if (gmtime_r(&t, &parts) == NULL) {
-            return -1;
+        int64_t days_epoch = second / 86400;
+        int64_t rem = second % 86400;
+        if (rem < 0) {
+            rem += 86400;
+            days_epoch -= 1;
         }
-    #endif
-        return snprintf(
-            out, cap, "date: %.3s, %02d %.3s %04d %02d:%02d:%02d GMT\\r\\n",
-            days + parts.tm_wday * 3, parts.tm_mday, months + parts.tm_mon * 3,
-            parts.tm_year + 1900, parts.tm_hour, parts.tm_min, parts.tm_sec
-        );
+        int wday = (int)((days_epoch + 4) % 7);
+        if (wday < 0) {
+            wday += 7;
+        }
+        int hour = (int)(rem / 3600);
+        int minute = (int)((rem % 3600) / 60);
+        int sec = (int)(rem % 60);
+        /* Howard Hinnant civil_from_days (proleptic Gregorian, years 0000..9999). */
+        int64_t z = days_epoch + 719468;
+        int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+        uint64_t doe = (uint64_t)(z - era * 146097);
+        uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        int64_t y = (int64_t)yoe + era * 400;
+        uint64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        uint64_t mp = (5 * doy + 2) / 153;
+        int day = (int)(doy - (153 * mp + 2) / 5 + 1);
+        int month = (int)(mp < 10 ? mp + 3 : mp - 9);
+        int year = (int)(y + (month <= 2));
+        memcpy(out, "date: ", 6);
+        memcpy(out + 6, days + wday * 3, 3);
+        out[9] = ',';
+        out[10] = ' ';
+        out[11] = (char)('0' + day / 10);
+        out[12] = (char)('0' + day % 10);
+        out[13] = ' ';
+        memcpy(out + 14, months + (month - 1) * 3, 3);
+        out[17] = ' ';
+        out[18] = (char)('0' + (year / 1000) % 10);
+        out[19] = (char)('0' + (year / 100) % 10);
+        out[20] = (char)('0' + (year / 10) % 10);
+        out[21] = (char)('0' + year % 10);
+        out[22] = ' ';
+        out[23] = (char)('0' + hour / 10);
+        out[24] = (char)('0' + hour % 10);
+        out[25] = ':';
+        out[26] = (char)('0' + minute / 10);
+        out[27] = (char)('0' + minute % 10);
+        out[28] = ':';
+        out[29] = (char)('0' + sec / 10);
+        out[30] = (char)('0' + sec % 10);
+        memcpy(out + 31, " GMT\\r\\n", 6);
+        out[37] = '\\0';
+        return 37;
     }
 
     /* Recycle uniqueness and the test counter are per OS thread. */
@@ -625,7 +660,7 @@ cdef int _parse_qvalue(
     if start >= end:
         return 0
 
-    # "1" or "1.000..0" — the only forms above 0.
+    # "1" or "1.0".."1.000" — RFC 9110 §12.4.2, the only forms above 0.
     if value[start] == <char>49:
         start += 1
         if start == end:
@@ -633,10 +668,13 @@ cdef int _parse_qvalue(
         if value[start] != <char>46:
             return 0
         start += 1
-        while start < end:
+        while start < end and digits < 3:
             if value[start] != <char>48:
                 return 0
+            digits += 1
             start += 1
+        if start != end:
+            return 0
         return 1000
 
     if value[start] != <char>48:
@@ -670,6 +708,292 @@ cdef inline object _encoding_wire(int enc):
     if enc == ENCODING_GZIP:
         return b"gzip"
     return None
+
+
+cdef inline void _reset_ae_q(AcceptEncodingQ* q) noexcept:
+    q.br = -1
+    q.zstd = -1
+    q.gzip = -1
+    q.wildcard = -1
+    q.identity = -1
+
+
+cdef int _parse_segment_qvalue(
+    const char* value,
+    size_t separator,
+    size_t segment_end,
+) noexcept:
+    cdef size_t param_start = separator
+    cdef size_t param_end
+    cdef size_t equals
+    cdef size_t key_start
+    cdef size_t key_end
+    while param_start < segment_end:
+        param_start += 1
+        param_end = param_start
+        while param_end < segment_end and value[param_end] != <char>59:
+            param_end += 1
+        equals = param_start
+        while equals < param_end and value[equals] != <char>61:
+            equals += 1
+        key_start = param_start
+        while key_start < equals and (
+            value[key_start] == <char>32
+            or value[key_start] == <char>9
+        ):
+            key_start += 1
+        key_end = equals
+        while key_end > key_start and (
+            value[key_end - 1] == <char>32
+            or value[key_end - 1] == <char>9
+        ):
+            key_end -= 1
+        if (
+            equals < param_end
+            and key_end - key_start == 1
+            and (
+                value[key_start] == <char>113
+                or value[key_start] == <char>81
+            )
+        ):
+            return _parse_qvalue(value, equals + 1, param_end)
+        param_start = param_end
+    return 1000
+
+
+cdef inline bint _next_ae_segment(
+    const char* value,
+    size_t length,
+    size_t* pos,
+    size_t* tok_start,
+    size_t* tok_end,
+    size_t* sep,
+    size_t* seg_end,
+) noexcept:
+    cdef size_t start = pos[0]
+    cdef size_t end
+    cdef size_t separator
+    cdef size_t token_end
+    if start >= length:
+        return False
+    end = start
+    while end < length and value[end] != <char>44:
+        end += 1
+    while start < end and (value[start] == <char>32 or value[start] == <char>9):
+        start += 1
+    separator = start
+    while separator < end and value[separator] != <char>59:
+        separator += 1
+    token_end = separator
+    while token_end > start and (
+        value[token_end - 1] == <char>32 or value[token_end - 1] == <char>9
+    ):
+        token_end -= 1
+    tok_start[0] = start
+    tok_end[0] = token_end
+    sep[0] = separator
+    seg_end[0] = end
+    pos[0] = end + 1
+    return True
+
+
+cdef void _scan_accept_encoding(
+    const char* value,
+    size_t length,
+    AcceptEncodingQ* q,
+) noexcept:
+    cdef size_t pos = 0
+    cdef size_t start
+    cdef size_t segment_end
+    cdef size_t separator
+    cdef size_t token_end
+    cdef int qval
+    while _next_ae_segment(
+        value, length, &pos, &start, &token_end, &separator, &segment_end
+    ):
+        qval = _parse_segment_qvalue(value, separator, segment_end)
+
+        if _token_equals(value, start, token_end, "br", 2):
+            q.br = qval
+        elif _token_equals(value, start, token_end, "zstd", 4):
+            q.zstd = qval
+        elif _token_equals(value, start, token_end, "gzip", 4):
+            q.gzip = qval
+        elif _token_equals(value, start, token_end, "*", 1):
+            q.wildcard = qval
+        elif _token_equals(value, start, token_end, "identity", 8):
+            q.identity = qval
+
+
+cdef inline int _pick_encoding(
+    const AcceptEncodingQ* q,
+    const bint* on,
+    const int* order,
+    int n_order,
+) noexcept:
+    cdef int wildcard = q.wildcard if q.wildcard >= 0 else 0
+    cdef int q_of[4]
+    cdef int best_q = 0
+    cdef int best = ENCODING_NONE
+    cdef int enc
+    cdef int i
+    q_of[ENCODING_BR] = q.br if q.br >= 0 else wildcard
+    q_of[ENCODING_ZSTD] = q.zstd if q.zstd >= 0 else wildcard
+    q_of[ENCODING_GZIP] = q.gzip if q.gzip >= 0 else wildcard
+    for i in range(n_order):
+        enc = order[i]
+        if on[enc] and q_of[enc] > best_q:
+            best_q = q_of[enc]
+            best = enc
+    if best == ENCODING_NONE or q.identity >= best_q:
+        return ENCODING_NONE
+    return best
+
+
+cdef inline int _encoding_id(object token) except -2:
+    if token == b"br":
+        return ENCODING_BR
+    if token == b"zstd":
+        return ENCODING_ZSTD
+    if token == b"gzip":
+        return ENCODING_GZIP
+    return -1
+
+
+cdef bytes _accept_encoding_bytes(object accept_encoding):
+    if type(accept_encoding) is bytes:
+        return <bytes>accept_encoding
+    if isinstance(accept_encoding, str):
+        return (<str>accept_encoding).encode("utf-8", "replace")
+    if isinstance(accept_encoding, (bytes, bytearray, memoryview)):
+        return bytes(accept_encoding)
+    raise TypeError(
+        f"Accept-Encoding must be str or bytes-like, got {type(accept_encoding).__name__}"
+    )
+
+
+def parse_accept_encoding(accept_encoding):
+    """Parse ``Accept-Encoding`` into lowercased token bytes -> q-value."""
+    cdef bytes accept_bytes = _accept_encoding_bytes(accept_encoding)
+    cdef const char* value = PyBytes_AS_STRING(accept_bytes)
+    cdef size_t length = <size_t>PyBytes_GET_SIZE(accept_bytes)
+    cdef dict parsed = {}
+    cdef size_t pos = 0
+    cdef size_t start
+    cdef size_t segment_end
+    cdef size_t separator
+    cdef size_t token_end
+    cdef size_t tok_len
+    cdef size_t i
+    cdef int qval
+    cdef object token
+    cdef char* dst
+    cdef unsigned char ch
+    while _next_ae_segment(
+        value, length, &pos, &start, &token_end, &separator, &segment_end
+    ):
+        if token_end > start:
+            qval = _parse_segment_qvalue(value, separator, segment_end)
+            tok_len = token_end - start
+            token = PyBytes_FromStringAndSize(NULL, <Py_ssize_t>tok_len)
+            dst = PyBytes_AS_STRING(token)
+            for i in range(tok_len):
+                ch = <unsigned char>value[start + i]
+                if 65 <= ch <= 90:
+                    ch += 32
+                dst[i] = <char>ch
+            parsed[token] = qval / 1000.0
+    return parsed
+
+
+cdef tuple _DEFAULT_ENCODING_PREFERENCE = (b"zstd", b"br", b"gzip")
+
+
+def negotiate_content_encoding(
+    accept_encoding,
+    available,
+    preference=_DEFAULT_ENCODING_PREFERENCE,
+):
+    """Choose the best available content-coding from ``Accept-Encoding``."""
+    cdef bytes accept_bytes
+    cdef bint on[4]
+    cdef int order[3]
+    cdef int n_order = 0
+    cdef int enc
+    cdef AcceptEncodingQ q
+    cdef bint custom = False
+    cdef list pref_list = None
+    cdef int i
+    if accept_encoding is None:
+        return None
+    accept_bytes = _accept_encoding_bytes(accept_encoding)
+    if not accept_bytes:
+        return None
+
+    on[ENCODING_NONE] = False
+    on[ENCODING_BR] = False
+    on[ENCODING_ZSTD] = False
+    on[ENCODING_GZIP] = False
+
+    for item in preference:
+        if custom:
+            pref_list.append(item)
+            continue
+        enc = _encoding_id(item)
+        if enc < 0 or n_order >= 3:
+            custom = True
+            pref_list = [_encoding_wire(order[i]) for i in range(n_order)]
+            pref_list.append(item)
+        else:
+            order[n_order] = enc
+            n_order += 1
+
+    if custom:
+        accepted = parse_accept_encoding(accept_bytes)
+        wildcard_q = accepted.get(b"*", 0.0)
+        available_items = (
+            available
+            if isinstance(available, (set, frozenset, dict, tuple, list))
+            else tuple(available)
+        )
+        best_q = 0.0
+        best_encoding = None
+        for item in pref_list:
+            if item not in available_items:
+                continue
+            qv = accepted.get(item, wildcard_q)
+            if qv > best_q:
+                best_q = qv
+                best_encoding = item
+        if best_encoding is None:
+            return None
+        identity_q = accepted.get(b"identity")
+        if identity_q is not None and identity_q >= best_q:
+            return None
+        return best_encoding
+
+    for item in available:
+        enc = _encoding_id(item)
+        if enc >= 0:
+            on[enc] = True
+    if not (on[ENCODING_BR] or on[ENCODING_ZSTD] or on[ENCODING_GZIP]):
+        return None
+    _reset_ae_q(&q)
+    _scan_accept_encoding(
+        PyBytes_AS_STRING(accept_bytes),
+        <size_t>PyBytes_GET_SIZE(accept_bytes),
+        &q,
+    )
+    return _encoding_wire(_pick_encoding(&q, on, order, n_order))
+
+
+def http_date(long long second):
+    """Format a POSIX timestamp as RFC 9110 IMF-fixdate bytes."""
+    cdef char buf[64]
+    cdef int n = stario_date_line(second, buf, 64)
+    if n != 37:
+        raise ValueError(f"invalid HTTP date timestamp: {second}")
+    return PyBytes_FromStringAndSize(buf + 6, 29)
 
 
 cdef inline bint _may_have_body(int status) noexcept:
@@ -779,6 +1103,11 @@ cdef bint _c_content_type_is_compressible(bytes content_type) noexcept:
                 return False
         return True
     return True
+
+
+def content_type_is_compressible(bytes content_type not None):
+    """Return False for missing types, already-compressed/binary media types."""
+    return _c_content_type_is_compressible(content_type)
 
 
 cdef list _build_status_lines():
@@ -919,6 +1248,32 @@ cdef bint _connection_gone(object connection) except -1:
         return True
     future = connection.disconnect
     return future is not None and future.done()
+
+
+cdef inline Py_ssize_t _chunk_size_for(
+    object max_chunk, Py_ssize_t expected_size
+) except -1:
+    """Validated chunk size for `stream(max_chunk=...)`."""
+    cdef Py_ssize_t chunk_size
+    if max_chunk is None:
+        if expected_size > 0:
+            chunk_size = expected_size
+            if chunk_size > STREAM_CHUNK_CL:
+                return STREAM_CHUNK_CL
+            return chunk_size
+        return DEFAULT_STREAM_CHUNK
+    if type(max_chunk) is not int and (
+        isinstance(max_chunk, bool) or not isinstance(max_chunk, int)
+    ):
+        raise TypeError("max_chunk must be an int")
+    if max_chunk <= 0:
+        raise ValueError("max_chunk must be positive")
+    if max_chunk >= STREAM_CHUNK_LIMIT:
+        raise ValueError(
+            f"max_chunk ({max_chunk}) must be lower than "
+            f"stream chunk limit ({STREAM_CHUNK_LIMIT})"
+        )
+    return <Py_ssize_t>max_chunk
 
 
 cdef inline Py_ssize_t _limit_for(object max_size, Py_ssize_t default) except -1:
@@ -1128,13 +1483,26 @@ cdef class Request:
         return data
 
     async def stream(self, max_chunk=None, max_size=None):
+        cdef Py_ssize_t chunk_size = _chunk_size_for(max_chunk, -1)
         cdef Py_ssize_t limit = _limit_for(max_size, self._body_limit)
+        cdef Py_ssize_t n
+        cdef Py_ssize_t off = 0
+        cdef bytes raw
         if self._body is None:
             return
         if type(self._body) is bytes:
-            if PyBytes_GET_SIZE(self._body) > limit:
+            raw = <bytes>self._body
+            n = PyBytes_GET_SIZE(raw)
+            if n > limit:
                 raise RequestBodyError(413, "Request body too large")
-            yield self._body
+            if n == 0:
+                return
+            if n <= chunk_size:
+                yield raw
+                return
+            while off < n:
+                yield raw[off : off + chunk_size]
+                off += chunk_size
             return
         if self._body is _BODY_GONE:
             raise StarioRuntime(BODY_GONE_ERROR)
@@ -1200,7 +1568,6 @@ cdef class RequestExchange:
         self._h2_pending_off = 0
         self._h2_body_done = False
         self._h2_method = None
-        self._h2_got_method = False
         self._h2_got_path = False
         self._h2_got_authority = False
         self._h2_got_host = False
@@ -1209,7 +1576,6 @@ cdef class RequestExchange:
         self._h2_headers_sent = False
         self._h2_headers_too_large = False
         self._h2_head_bytes = 0
-        self._h2_awaiting_headers = False
         self._h2_header_deadline = 0.0
         self._h2_sent_total = 0
         self._h2_send_mark = 0
@@ -1241,10 +1607,8 @@ cdef class RequestExchange:
         self._gzip_enabled = False
         self._s_brotli_level = DEFAULT_BROTLI_LEVEL
         self._s_brotli_window = 0
-        self._s_brotli_lgblock = 0
         self._s_zstd_window = 0
         self._s_zstd_hash = 0
-        self._s_zstd_chain = 0
         self._s_gzip_window = 15
         self._s_gzip_mem = 0
         self._enc_order[0] = ENCODING_ZSTD
@@ -1313,10 +1677,8 @@ cdef class RequestExchange:
         if window is None:
             self._s_brotli_level = self._brotli_level
             self._s_brotli_window = self._brotli_window
-            self._s_brotli_lgblock = 0
             self._s_zstd_window = self._zstd_window
             self._s_zstd_hash = 0
-            self._s_zstd_chain = 0
             self._s_gzip_window = self._gzip_window
             self._s_gzip_mem = 0
         else:
@@ -1329,7 +1691,6 @@ cdef class RequestExchange:
                 else STREAM_BROTLI_LEVEL_MAX
             )
             self._s_brotli_window = stream_window
-            self._s_brotli_lgblock = 0
             # The zstd stream buffers dwarf its window, so the window sits
             # below stream_window_log to keep a stream near 150 KiB.
             self._s_zstd_window = (
@@ -1342,7 +1703,6 @@ cdef class RequestExchange:
                 if self._s_zstd_window - 3 > 6
                 else 6
             )
-            self._s_zstd_chain = self._s_zstd_hash
             self._s_gzip_window = (
                 stream_window - 2
                 if 9 <= stream_window - 2 <= 15
@@ -1369,7 +1729,7 @@ cdef class RequestExchange:
         self._brotli = _codecs_api.brotli_acquire(
             self._s_brotli_level,
             self._s_brotli_window,
-            self._s_brotli_lgblock,
+            0,
         )
         if self._brotli == NULL:
             raise StarioError("brotli stream init failed")
@@ -1382,7 +1742,7 @@ cdef class RequestExchange:
             self._zstd_level,
             self._s_zstd_window,
             self._s_zstd_hash,
-            self._s_zstd_chain,
+            self._s_zstd_hash,
         )
         if self._zstd == NULL:
             raise StarioError("zstd stream init failed")
@@ -1444,33 +1804,11 @@ cdef class RequestExchange:
             self._gzip_1s = NULL
 
     cdef int _buf_add(self, const char* src, Py_ssize_t n) except -1:
-        cdef bytearray buf
-        cdef Py_ssize_t need
-        cdef Py_ssize_t cap
-        cdef Py_ssize_t next_cap
         if n <= 0:
             return 0
-        if n > PY_SSIZE_T_MAX - self._out_len:
-            raise MemoryError()
         if self._out_buf is None:
             self._out_buf = bytearray(256)
-        buf = self._out_buf
-        need = self._out_len + n
-        cap = PyByteArray_GET_SIZE(buf)
-        if need > cap:
-            if cap == 0:
-                next_cap = 256
-            elif cap > PY_SSIZE_T_MAX // 2:
-                next_cap = need
-            else:
-                next_cap = cap * 2
-            if next_cap < need:
-                next_cap = need
-            if PyByteArray_Resize(buf, next_cap) < 0:
-                raise MemoryError()
-        memcpy(PyByteArray_AS_STRING(buf) + self._out_len, src, <size_t>n)
-        self._out_len = need
-        return 0
+        return _ba_append(self._out_buf, &self._out_len, src, n)
 
     cdef int _buf_bytes(self, object data) except -1:
         cdef Py_ssize_t n
@@ -1720,9 +2058,6 @@ cdef class RequestExchange:
             elif memcmp(name, "expect", 6) == 0:
                 if _contains_token(value, value_length, "100-continue", 12):
                     self._req_expect_continue = True
-        elif name_length == 10 and memcmp(name, "connection", 10) == 0:
-            if _contains_token(value, value_length, "close", 5):
-                self._req_connection_close = True
         elif name_length == 13 and memcmp(name, "authorization", 13) == 0:
             if self._req_authorization_index < 0:
                 self._req_authorization_index = self._req_raw_count
@@ -1745,91 +2080,10 @@ cdef class RequestExchange:
         const char* value,
         size_t length,
     ) noexcept:
-        cdef size_t start = 0
-        cdef size_t segment_end
-        cdef size_t separator
-        cdef size_t token_end
-        cdef size_t param_start
-        cdef size_t param_end
-        cdef size_t equals
-        cdef size_t key_start
-        cdef size_t key_end
-        cdef int q
         if not self._req_accept_present:
-            # First Accept-Encoding header initializes the q table.
             self._req_accept_present = True
-            self._req_br_q = -1
-            self._req_zstd_q = -1
-            self._req_gzip_q = -1
-            self._req_wildcard_q = -1
-            self._req_identity_q = -1
-        while start < length:
-            # One comma-separated "token;param=...;q=..." segment.
-            segment_end = start
-            while segment_end < length and value[segment_end] != <char>44:
-                segment_end += 1
-            while start < segment_end and (
-                value[start] == <char>32 or value[start] == <char>9
-            ):
-                start += 1
-            separator = start
-            while separator < segment_end and value[separator] != <char>59:
-                separator += 1
-            token_end = separator
-            while token_end > start and (
-                value[token_end - 1] == <char>32
-                or value[token_end - 1] == <char>9
-            ):
-                token_end -= 1
-
-            q = 1000
-            param_start = separator
-            while param_start < segment_end:
-                param_start += 1
-                param_end = param_start
-                while (
-                    param_end < segment_end
-                    and value[param_end] != <char>59
-                ):
-                    param_end += 1
-                equals = param_start
-                while equals < param_end and value[equals] != <char>61:
-                    equals += 1
-                key_start = param_start
-                while key_start < equals and (
-                    value[key_start] == <char>32
-                    or value[key_start] == <char>9
-                ):
-                    key_start += 1
-                key_end = equals
-                while key_end > key_start and (
-                    value[key_end - 1] == <char>32
-                    or value[key_end - 1] == <char>9
-                ):
-                    key_end -= 1
-                if (
-                    equals < param_end
-                    and key_end - key_start == 1
-                    and (
-                        value[key_start] == <char>113
-                        or value[key_start] == <char>81
-                    )
-                ):
-                    q = _parse_qvalue(value, equals + 1, param_end)
-                    break
-                param_start = param_end
-
-            if _token_equals(value, start, token_end, "br", 2):
-                self._req_br_q = q
-            elif _token_equals(value, start, token_end, "zstd", 4):
-                self._req_zstd_q = q
-            elif _token_equals(value, start, token_end, "gzip", 4):
-                self._req_gzip_q = q
-            elif _token_equals(value, start, token_end, "*", 1):
-                self._req_wildcard_q = q
-            elif _token_equals(value, start, token_end, "identity", 8):
-                self._req_identity_q = q
-            start = segment_end + 1
+            _reset_ae_q(&self._req_ae)
+        _scan_accept_encoding(value, length, &self._req_ae)
 
     cdef void _clear_request_headers(self) noexcept:
         if (
@@ -1902,7 +2156,6 @@ cdef class RequestExchange:
             self._h2_pending_off = 0
             self._h2_body_done = False
             self._h2_method = None
-            self._h2_got_method = False
             self._h2_got_path = False
             self._h2_got_authority = False
             self._h2_got_host = False
@@ -1911,7 +2164,6 @@ cdef class RequestExchange:
             self._h2_headers_sent = False
             self._h2_headers_too_large = False
             self._h2_head_bytes = 0
-            self._h2_awaiting_headers = False
             self._h2_header_deadline = 0.0
             self._h2_outbound = False
             self._h2_end_sent = False
@@ -1927,13 +2179,11 @@ cdef class RequestExchange:
     cdef void bind_http2(self, int32_t stream_id) noexcept:
         self._http2 = True
         self._h2_stream_id = stream_id
-        self._h2_got_method = False
         self._h2_got_path = False
         self._h2_got_authority = False
         self._h2_got_host = False
         self._h2_headers_too_large = False
         self._h2_head_bytes = 0
-        self._h2_awaiting_headers = True
         self._h2_header_deadline = 0.0
         self._h2_outbound = False
         self._h2_end_sent = False
@@ -1949,65 +2199,24 @@ cdef class RequestExchange:
     cdef void _clear_hot_request_headers(self) noexcept:
         self._req_encoding = ENCODING_NONE
         self._req_expect_continue = False
-        self._req_connection_close = False
         self._req_content_length = -1
         self._req_accept_present = False
-        self._req_br_q = -1
-        self._req_zstd_q = -1
-        self._req_gzip_q = -1
-        self._req_wildcard_q = -1
-        self._req_identity_q = -1
+        _reset_ae_q(&self._req_ae)
 
     cdef void cache_hot_request_headers(self) noexcept:
         """Select response encoding from exchange-local request-header state."""
-        cdef int wildcard
-        cdef int brotli_q
-        cdef int zstd_q
-        cdef int gzip_q
-        cdef int best_q = 0
-        cdef int q_of[4]
         cdef bint on[4]
-        cdef int enc
-        cdef int i
         if (
             not self._req_accept_present
             or not (self._brotli_enabled or self._zstd_enabled or self._gzip_enabled)
         ):
             self._req_encoding = ENCODING_NONE
             return
-        # An unlisted encoding takes the "*" q; unlisted and no "*" means q=0.
-        wildcard = (
-            self._req_wildcard_q
-            if self._req_wildcard_q >= 0
-            else 0
-        )
-        brotli_q = self._req_br_q if self._req_br_q >= 0 else wildcard
-        zstd_q = self._req_zstd_q if self._req_zstd_q >= 0 else wildcard
-        gzip_q = (
-            self._req_gzip_q
-            if self._req_gzip_q >= 0
-            else wildcard
-        )
-
-        # Highest q wins; `CompressionConfig.preference` order breaks ties.
-        # The default leads with zstd on live responses: near-equal wire size
-        # at a fraction of brotli's encode cost. Precompressed static files
-        # negotiate in Python (br first — only wire size counts).
-        q_of[ENCODING_BR] = brotli_q
-        q_of[ENCODING_ZSTD] = zstd_q
-        q_of[ENCODING_GZIP] = gzip_q
+        on[ENCODING_NONE] = False
         on[ENCODING_BR] = self._brotli_enabled
         on[ENCODING_ZSTD] = self._zstd_enabled
         on[ENCODING_GZIP] = self._gzip_enabled
-
-        self._req_encoding = ENCODING_NONE
-        for i in range(3):
-            enc = self._enc_order[i]
-            if on[enc] and q_of[enc] > best_q:
-                best_q = q_of[enc]
-                self._req_encoding = enc
-        if self._req_identity_q >= best_q:
-            self._req_encoding = ENCODING_NONE
+        self._req_encoding = _pick_encoding(&self._req_ae, on, self._enc_order, 3)
 
     cdef void start_response(self):
         self.handler_started = True
@@ -2788,7 +2997,7 @@ cdef class RequestExchange:
                         _dec(<size_t>nbytes),
                         CRLF2,
                     ))
-                    self._transport.write(wire)
+                    self._t_write(wire)
                 else:
                     self._t_writelines((
                         _status_line(status),
@@ -3017,10 +3226,14 @@ cdef class RequestExchange:
                 (b":status", _dec(<size_t>status_code)),
                 (b"date", self._h2_date_value()),
             ]
-            self._connection.h2_write_headers(self, nva, False, False, False)
             self._status_code = status_code
             if self._head_request:
-                self._finish_head()
+                # Completed first: h2_write_headers sends HEADERS with END_STREAM
+                # and may close the stream synchronously inside _h2_send().
+                self._completed = True
+            self._connection.h2_write_headers(self, nva, False, False, False)
+            if self._head_request:
+                self._done()
             return self
 
         if (
@@ -3052,8 +3265,6 @@ cdef class RequestExchange:
         # Completed first: END_STREAM can close the stream synchronously,
         # and an incomplete close reads as a client abort.
         self._completed = True
-        if self._http2:
-            self._connection.h2_end(self)
         self._done()
 
     cpdef object write(self, object data):
@@ -3143,9 +3354,9 @@ cdef class RequestExchange:
         if self._declared_length >= 0:
             self._bytes_written += n
             if isinstance(data, (list, tuple)):
-                self._transport.writelines([_wire_part(part) for part in data])
+                self._t_writelines([_wire_part(part) for part in data])
             else:
-                self._transport.write(_wire_part(data))
+                self._t_write(_wire_part(data))
             return self
 
         if self._brotli != NULL or self._zstd != NULL or self._gzip != NULL:
@@ -3334,9 +3545,6 @@ cdef class RequestExchange:
                 # object. It stays private to this exchange until complete,
                 # then ``body()`` hands it out without a second copy.
                 buf = PyBytes_FromStringAndSize(NULL, cap)
-                if buf is None:
-                    PyErr_Clear()
-                    return -1
                 self._body_buf = buf
                 self._body_cap = cap
                 return 0
@@ -3363,9 +3571,6 @@ cdef class RequestExchange:
             # arrived into a full-size bytes buffer, then feed the rest in
             # place so completion needs no copy.
             buf = PyBytes_FromStringAndSize(NULL, self._expected_size)
-            if buf is None:
-                PyErr_Clear()
-                return -1
             memcpy(
                 PyBytes_AS_STRING(buf),
                 PyByteArray_AS_STRING(self._body_buf),
@@ -3404,28 +3609,20 @@ cdef class RequestExchange:
         self._body_cap = cap
         return 0
 
-    cdef int _adopt_expected_body_buffer(self) noexcept:
+    cdef void _adopt_expected_body_buffer(self) except *:
         """Grow the one body buffer to the declared Content-Length."""
-        try:
-            return self._adopt_expected_body_checked()
-        except BaseException:
-            return -1
-
-    cdef int _adopt_expected_body_checked(self) except? -1:
         cdef object buf
-        if self._expected_size <= 0 or self._consumed_as == CONSUMED_STREAM:
-            return 0
-        if self._body_complete:
-            return 0
-        if self._body_used > self._expected_size:
-            return 0
+        if (
+            self._expected_size <= 0
+            or self._consumed_as == CONSUMED_STREAM
+            or self._body_complete
+            or self._body_used > self._expected_size
+        ):
+            return
         if type(self._body_buf) is not bytes:
             # Move what already arrived into a full-size bytes object; the
             # rest feeds in place and completion hands it out as-is.
             buf = PyBytes_FromStringAndSize(NULL, self._expected_size)
-            if buf is None:
-                PyErr_Clear()
-                return -1
             if self._body_used > 0:
                 memcpy(
                     PyBytes_AS_STRING(buf),
@@ -3434,8 +3631,9 @@ cdef class RequestExchange:
                 )
             self._body_buf = buf
             self._body_cap = self._expected_size
-            return 0
-        return self._body_reserve(self._expected_size)
+            return
+        if self._body_reserve(self._expected_size) != 0:
+            raise MemoryError()
 
     cdef object _body_to_bytes(self):
         cdef object out
@@ -3530,7 +3728,7 @@ cdef class RequestExchange:
         if self._http2:
             self._connection.h2_write_headers(self, [(b":status", b"100")], True, True, True, True)
             return
-        self._transport.write(_status_line(100) + CRLF)
+        self._t_write(_status_line(100) + CRLF)
 
     cdef void _maybe_pause(self):
         if self._consumed_as == CONSUMED_STREAM:
@@ -3795,43 +3993,65 @@ cdef class RequestExchange:
                 help_text="Call stream() only once per request.",
             )
 
-        if max_chunk is None:
-            if self._expected_size > 0:
-                chunk_size = self._expected_size
-                if chunk_size > STREAM_CHUNK_CL:
-                    chunk_size = STREAM_CHUNK_CL
-            else:
-                chunk_size = DEFAULT_STREAM_CHUNK
-        else:
-            chunk_size = <Py_ssize_t>max_chunk
-            if chunk_size <= 0:
-                raise ValueError("max_chunk must be positive")
-            if chunk_size >= STREAM_CHUNK_LIMIT:
-                raise ValueError(
-                    f"max_chunk ({chunk_size}) must be lower than "
-                    f"stream chunk limit ({STREAM_CHUNK_LIMIT})"
-                )
+        cdef Py_ssize_t cached_n
+        cdef Py_ssize_t cached_off = 0
+        cdef bytes cached
+        chunk_size = _chunk_size_for(max_chunk, self._expected_size)
         limit = self._read_limit(max_size)
         self._stream_max_chunk = chunk_size
         self._read_max_size = limit
         self._consumed_as = CONSUMED_STREAM
         if self._cached is not None:
-            yield self._cached
+            cached = <bytes>self._cached
+            cached_n = PyBytes_GET_SIZE(cached)
+            if cached_n == 0:
+                return
+            if cached_n <= chunk_size:
+                yield cached
+                return
+            while cached_off < cached_n:
+                yield cached[cached_off : cached_off + chunk_size]
+                cached_off += chunk_size
+                if cached_off >= cached_n:
+                    return
+                if generation != self._generation:
+                    raise StarioRuntime(BODY_GONE_ERROR)
             return
         self._maybe_continue()
 
         while True:
-            while self._body_used >= chunk_size or (
-                self._body_complete and self._body_used > 0
-            ):
+            if self._body_complete and self._abort_reason == ABORT_NONE:
+                if self._body_used == 0:
+                    return
+                cached = self._body_to_bytes()
+                cached_n = PyBytes_GET_SIZE(cached)
+                cached_off = 0
+                if cached_n <= chunk_size:
+                    yield cached
+                    return
+                while cached_off < cached_n:
+                    yield cached[cached_off : cached_off + chunk_size]
+                    cached_off += chunk_size
+                    if cached_off >= cached_n:
+                        return
+                    if generation != self._generation:
+                        raise StarioRuntime(BODY_GONE_ERROR)
+                return
+            while self._body_used >= chunk_size:
                 out = self._body_take(chunk_size)
                 if self._body_used < LOW_WATER:
                     self._connection.set_body_paused(self, False)
                 yield out
                 if generation != self._generation:
                     raise StarioRuntime(BODY_GONE_ERROR)
+                if self._abort_reason != ABORT_NONE:
+                    self._raise_abort()
+                if self._body_complete:
+                    break
+            if self._abort_reason != ABORT_NONE:
+                self._raise_abort()
             if self._body_complete:
-                return
+                continue
             # Reading must be on before we wait, or nothing arrives.
             before = self._total_read
             self._connection.set_body_paused(self, False)
@@ -3878,8 +4098,7 @@ cdef class RequestExchange:
     cdef void _start_read(self, Py_ssize_t limit):
         self._consumed_as = CONSUMED_BODY
         self._read_max_size = limit
-        if self._adopt_expected_body_buffer() != 0:
-            raise MemoryError()
+        self._adopt_expected_body_buffer()
         self._maybe_continue()
 
     cdef object _finish_read(self, Py_ssize_t limit):
@@ -4099,7 +4318,9 @@ cdef class RequestHeaders:
 
     cdef object c_get(self, object name):
         cdef bytes key = name
-        return self.c_get_n(<const char*>key, <Py_ssize_t>len(key))
+        if key is None:
+            raise TypeError("header name must be bytes")
+        return self.c_get_n(PyBytes_AS_STRING(key), PyBytes_GET_SIZE(key))
 
     cdef object c_request_indexed(self, Py_ssize_t index):
         cdef RawHeader* header
@@ -4137,7 +4358,7 @@ cdef class RequestHeaders:
         for index in range(self._count()):
             header = &table[index]
             if (
-                header.name_length == <uint32_t>query_length
+                <Py_ssize_t>header.name_length == query_length
                 and memcmp(
                     arena + header.name_offset,
                     query,
@@ -4150,7 +4371,12 @@ cdef class RequestHeaders:
     cdef object c_get_n(self, const char* query, Py_ssize_t query_length):
         return self.c_request_indexed(self.c_find_n(query, query_length))
 
-    cdef object c_getlist_n(self, const char* query, Py_ssize_t query_length):
+    cdef object c_getlist_n(
+        self,
+        const char* query,
+        Py_ssize_t query_length,
+        bint decode=False,
+    ):
         cdef RawHeader* table = self._headers()
         cdef const char* arena = self._arena()
         cdef RawHeader* header
@@ -4169,19 +4395,27 @@ cdef class RequestHeaders:
         for index in range(start, self._count()):
             header = &table[index]
             if (
-                header.name_length == <uint32_t>query_length
+                <Py_ssize_t>header.name_length == query_length
                 and memcmp(
                     arena + header.name_offset,
                     query,
                     <size_t>query_length,
                 ) == 0
             ):
-                result.append(
-                    PyBytes_FromStringAndSize(
-                        arena + header.value_offset,
-                        header.value_length,
+                if decode:
+                    result.append(
+                        _decode_latin1(
+                            arena + header.value_offset,
+                            <Py_ssize_t>header.value_length,
+                        )
                     )
-                )
+                else:
+                    result.append(
+                        PyBytes_FromStringAndSize(
+                            arena + header.value_offset,
+                            header.value_length,
+                        )
+                    )
         return result
 
     cdef void c_parse_cookies(self, dict out) except *:
@@ -4241,17 +4475,33 @@ cdef class RequestHeaders:
             _fold_header_name(name, buf, &n)
         except ValueError:
             return []
-        return [value.decode("latin-1") for value in self.c_getlist_n(buf, n)]
+        return self.c_getlist_n(buf, n, True)
 
     def unsafe_getlist(self, name):
         cdef bytes key = name
-        return self.c_getlist_n(<const char*>key, <Py_ssize_t>len(key))
+        if key is None:
+            raise TypeError("header name must be bytes")
+        return self.c_getlist_n(PyBytes_AS_STRING(key), PyBytes_GET_SIZE(key))
 
     def items(self):
-        return [
-            (name.decode("latin-1"), value.decode("latin-1"))
-            for name, value in self.unsafe_items()
-        ]
+        cdef RawHeader* table = self._headers()
+        cdef const char* arena = self._arena()
+        cdef RawHeader* header
+        cdef Py_ssize_t index
+        cdef list result = []
+        for index in range(self._count()):
+            header = &table[index]
+            result.append((
+                _decode_latin1(
+                    arena + header.name_offset,
+                    <Py_ssize_t>header.name_length,
+                ),
+                _decode_latin1(
+                    arena + header.value_offset,
+                    <Py_ssize_t>header.value_length,
+                ),
+            ))
+        return result
 
     def unsafe_items(self):
         cdef RawHeader* table = self._headers()
@@ -4291,7 +4541,7 @@ cdef class RequestHeaders:
         for index in range(self._count()):
             header = &table[index]
             seen.add(
-                _intern_name(
+                PyBytes_FromStringAndSize(
                     arena + header.name_offset,
                     header.name_length,
                 )
@@ -4539,7 +4789,7 @@ cdef class RequestHandle:
 
     def text(self, body, status=200):
         """Send `body` as UTF-8 `text/plain` and finish the response."""
-        self.respond(_utf8(body), b"text/plain; charset=utf-8", status)
+        self.respond(_utf8(body), CT_TEXT_PLAIN_UTF8, status)
 
     def json(self, value, status=200):
         """Serialize `value` to compact UTF-8 JSON and finish the response."""
@@ -4931,24 +5181,68 @@ cdef class Connections:
 
 
 _LOOP_ATTRIBUTE = "_stario_connections"
+_LOOP_CONN_LOCK = _threading.Lock()
+_LOOP_CONN_FALLBACK = _weakref.WeakKeyDictionary()
+_LOOP_CONN_STRONG = {}
+
+
+cdef object _resolve_loop_connections(object loop, Connections provided):
+    cdef object existing
+    cdef bint weakrefable = True
+    cdef object loop_id
+    cdef object entry
+    cdef object dead_id
+    cdef object is_closed
+    cdef list dead_ids
+    cdef Connections conns
+    with _LOOP_CONN_LOCK:
+        existing = getattr(loop, _LOOP_ATTRIBUTE, None)
+        if existing is not None:
+            return existing
+        try:
+            existing = _LOOP_CONN_FALLBACK.get(loop)
+        except TypeError:
+            weakrefable = False
+            loop_id = id(loop)
+            entry = _LOOP_CONN_STRONG.get(loop_id)
+            if entry is not None and entry[0] is loop:
+                return entry[1]
+        else:
+            if existing is not None:
+                return existing
+        conns = provided if provided is not None else Connections()
+        try:
+            setattr(loop, _LOOP_ATTRIBUTE, conns)
+            return conns
+        except AttributeError:
+            if weakrefable:
+                _LOOP_CONN_FALLBACK[loop] = conns
+            else:
+                dead_ids = []
+                for dead_id, entry in _LOOP_CONN_STRONG.items():
+                    is_closed = getattr(entry[0], "is_closed", None)
+                    if is_closed is not None and is_closed():
+                        dead_ids.append(dead_id)
+                for dead_id in dead_ids:
+                    del _LOOP_CONN_STRONG[dead_id]
+                _LOOP_CONN_STRONG[id(loop)] = (loop, conns)
+            return conns
 
 
 def loop_connections(loop):
     """The ``Connections`` of ``loop``: the server's, or one made on first use."""
-    try:
-        return getattr(loop, _LOOP_ATTRIBUTE)
-    except AttributeError:
-        pass
-    connections = Connections()
-    setattr(loop, _LOOP_ATTRIBUTE, connections)
-    return connections
+    existing = getattr(loop, _LOOP_ATTRIBUTE, None)
+    if existing is not None:
+        return existing
+    return _resolve_loop_connections(loop, None)
 
 
 def bind_loop_connections(loop, Connections connections not None):
     """Make ``connections`` the loop's clock for client deadlines, unless it has one."""
-    if getattr(loop, _LOOP_ATTRIBUTE, None) is None:
-        setattr(loop, _LOOP_ATTRIBUTE, connections)
-    return getattr(loop, _LOOP_ATTRIBUTE)
+    existing = getattr(loop, _LOOP_ATTRIBUTE, None)
+    if existing is not None:
+        return existing
+    return _resolve_loop_connections(loop, connections)
 
 
 from abc import ABCMeta
@@ -4968,9 +5262,7 @@ FREE_THREADED = bool(STARIO_FREE_THREADED)
 cdef object _freeze(object obj):
     cdef object copy
     cdef object item
-    cdef object frozen
     cdef list items
-    cdef bint changed
     cdef int overflow = 0
     cdef long long n
     if stario_is_immortal(<PyObject*>obj):
@@ -4979,20 +5271,12 @@ cdef object _freeze(object obj):
     if kind is str:
         return stario_shared_str(obj)
     if kind is tuple or kind is frozenset:
-        changed = False
         items = []
         for item in obj:
-            frozen = _freeze(item)
-            if frozen is not item:
-                changed = True
-            items.append(frozen)
-        if not changed and stario_immortalize(<PyObject*>obj):
-            return obj
+            items.append(_freeze(item))
         copy = tuple(items) if kind is tuple else frozenset(items)
         stario_immortalize(<PyObject*>copy)
         return copy
-    if stario_immortalize(<PyObject*>obj):  # a temporary nothing else holds
-        return obj
     if kind is bytes:
         copy = PyBytes_FromStringAndSize(PyBytes_AS_STRING(obj), PyBytes_GET_SIZE(obj))
     elif kind is float:
@@ -5011,10 +5295,10 @@ cdef object _freeze(object obj):
 def freeze(obj):
     """``obj`` as an object every thread may read without writing its refcount.
 
-    On a free-threaded build: a temporary that nothing else references is
-    made immortal in place; for a str, bytes, float, int, tuple or frozenset
-    that others hold, an equal immortal copy is returned (a str is
-    interned); any other object comes back as it is. With the GIL, ``obj``
+    On a free-threaded build: for a ``str``, ``bytes``, ``float``, ``int``,
+    ``tuple`` or ``frozenset``, returns an equal immortal copy (a ``str`` is
+    interned); any other object comes back unchanged (use ``new_shared()`` or
+    ``freeze_owned()`` for in-place immortalization). With the GIL, ``obj``
     itself. Only for objects that live as long as the process: an immortal
     object is never freed.
     """
@@ -5131,3 +5415,11 @@ class Shared(ABCMeta):
         if STARIO_FREE_THREADED and getattr(obj, "_shared", False):
             stario_immortalize(<PyObject*>obj)
         return obj
+
+
+# Make module-level Cython functions immortal (free-threaded builds).
+if STARIO_FREE_THREADED:
+    for _v in list(globals().values()):
+        if type(_v) is type(host_without_port) and getattr(_v, "__module__", None) == __name__:
+            stario_immortalize_owned(<PyObject*>_v)
+    del _v

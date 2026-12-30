@@ -286,7 +286,7 @@ class JsonTracer:
         *,
         parent: Span | None = None,
     ) -> RecordingSpan:
-        if not self._running:
+        if not self._running or self._stop_requested:
             raise RuntimeError("JsonTracer must be entered before creating spans.")
         return RecordingSpan.create(
             cast(Tracer, self),
@@ -297,14 +297,12 @@ class JsonTracer:
 
     def on_end(self, span: Span) -> None:
         span = cast(RecordingSpan, span)
-        if not self._running:
+        if not self._running or not self._enqueue_finished(span):
             self._record_dropped_spans(1)
             self._emit_stderr(
                 f"json tracer dropped finished span while stopped: "
                 f"{span.id} ({span.name!r})"
             )
-            return
-        self._enqueue_finished(span)
 
     def _start_writer(self) -> None:
         with self._control_lock:
@@ -317,8 +315,10 @@ class JsonTracer:
                 self._output = open(  # noqa: SIM115
                     self._path, "a", encoding="utf-8", newline="\n"
                 )
-            self._running = True
-            self._stop_requested = False
+            self._wake.clear()
+            with self._pending_lock:
+                self._stop_requested = False
+                self._running = True
             self._thread = threading.Thread(
                 target=self._writer_loop,
                 name="stario-json-tracer",
@@ -337,10 +337,12 @@ class JsonTracer:
         # Spans still queue while the writer finishes: its last pass and the
         # drain below take them. Only spans ending after that are dropped.
         thread.join(_WRITER_JOIN_TIMEOUT_S)
-        with self._control_lock:
+        with self._control_lock, self._pending_lock:
             self._running = False
+            pending = self._pending
+            if pending:
+                self._pending = []
         if thread.is_alive():
-            pending = self._take_pending()
             if pending:
                 self._record_dropped_spans(len(pending))
             self._emit_stderr(
@@ -348,7 +350,6 @@ class JsonTracer:
                 f"{_WRITER_JOIN_TIMEOUT_S:g}s"
             )
             return False
-        pending = self._take_pending()
         if pending:
             self._write_batches_safe(pending)
         return True
@@ -368,8 +369,10 @@ class JsonTracer:
                     self._write_batches_safe(pending)
                 return
 
-    def _enqueue_finished(self, span: RecordingSpan) -> None:
+    def _enqueue_finished(self, span: RecordingSpan) -> bool:
         with self._pending_lock:
+            if not self._running:
+                return False
             pending = self._pending
             size = len(pending)
             if size < self._max_pending_spans:
@@ -381,11 +384,12 @@ class JsonTracer:
         if size < 0:
             self._report_dropped(span)
             wake.set()
-            return
+            return True
         # Event.set takes a Condition; skip it while the writer is already
         # signalled (it clears the flag before taking the batch).
         if size >= self._wake_batch_spans and not wake.is_set():
             wake.set()
+        return True
 
     def _take_pending(self) -> list[RecordingSpan]:
         with self._pending_lock:

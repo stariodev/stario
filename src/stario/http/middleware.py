@@ -10,6 +10,7 @@ from stario.exceptions import StarioError
 from stario.http.context import Context, Handler, Middleware
 from stario.http.request import Request
 from stario.http.writer import Writer
+from stario_cython.exchange import encode_header_value, freeze
 
 type ErrorResponder = Callable[[Context, Writer, BaseException], Awaitable[None]]
 
@@ -50,9 +51,9 @@ def catch_errors(
     return middleware
 
 
-_FETCH_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
-_FETCH_SITES_OK = frozenset({"same-origin", "none"})
-_FETCH_SITES_OK_SAME_SITE = _FETCH_SITES_OK | {"same-site"}
+_FETCH_SAFE_METHODS = freeze(frozenset({"GET", "HEAD", "OPTIONS", "TRACE"}))
+_FETCH_SITES_OK = freeze(frozenset({"same-origin", "none"}))
+_FETCH_SITES_OK_SAME_SITE = freeze(_FETCH_SITES_OK | {"same-site"})
 
 
 def _strip_default_port(authority: str, scheme: str) -> str:
@@ -230,8 +231,6 @@ def security_headers(
             "security_headers hsts must be an int >= 0 or None",
             context={"hsts": hsts},
         )
-    from stario_cython.exchange import encode_header_value
-
     pairs: list[tuple[bytes, bytes]] = [(b"x-content-type-options", b"nosniff")]
     if frame is not None:
         pairs.append((b"x-frame-options", frame.encode("ascii")))

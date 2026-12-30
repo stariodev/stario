@@ -319,6 +319,22 @@ def server_main(port: int, tls_port: int, cert: str, key: str, loop: str) -> Non
         import uvloop
 
         uvloop.run(main())
+    elif loop == "ringloop":
+        import ringloop
+
+        ringloop.run(main())
+    elif loop == "auto":
+        for name in ("ringloop", "uvloop"):
+            try:
+                mod = __import__(name)
+            except ImportError:
+                continue
+            if name == "ringloop" and not getattr(mod, "NATIVE", False):
+                continue
+            mod.run(main())
+            break
+        else:
+            asyncio.run(main())
     else:
         asyncio.run(main())
 
@@ -1315,7 +1331,7 @@ def main() -> None:
     ap.add_argument("--only", help="comma list of groups")
     ap.add_argument("--case", help="run cases whose name contains this")
     ap.add_argument("--transports", default="h1,h1tls,h2tls,h2c")
-    ap.add_argument("--loop", choices=["asyncio", "uvloop"], default="asyncio", help="the server's event loop")
+    ap.add_argument("--loop", choices=["auto", "ringloop", "uvloop", "asyncio"], default="asyncio", help="the server's event loop")
     ap.add_argument("--work", help="folder for payload files and certificates")
     ap.add_argument("--out", help="write results as JSON")
     ap.add_argument("--report", nargs="+", help="print tables from JSON results")

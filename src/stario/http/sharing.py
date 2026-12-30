@@ -17,9 +17,11 @@ from asyncio import current_task
 from contextvars import ContextVar, Token
 from typing import Any
 
+from stario_cython.exchange import new_shared
+
 # (the bootstrap task, its worker loops) while bootstrap starts.
-_mark: ContextVar[tuple[Any, int] | None] = ContextVar(
-    "stario_bootstrap_loops", default=None
+_mark: ContextVar[tuple[Any, int] | None] = new_shared(
+    ContextVar, "stario_bootstrap_loops", default=None
 )
 
 

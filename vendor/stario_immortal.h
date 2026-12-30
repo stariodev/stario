@@ -48,6 +48,9 @@ static inline int stario_immortalize(PyObject* op) {
         return 0;
     }
 #if PY_VERSION_HEX >= 0x030F0000
+    if (_Py_IsImmortal(op)) {
+        return 1;
+    }
     return PyUnstable_SetImmortal(op);
 #else
     if (PY_SSIZE_T_MAX <= _Py_IMMORTAL_REFCNT_LOCAL) {
@@ -93,7 +96,7 @@ static inline int stario_immortalize_owned(PyObject* op) {
         return 1;
     }
 #endif
-#if defined(_Py_IMMORTAL_REFCNT_LOCAL) && defined(_Py_REF_SHARED_SHIFT)
+#if defined(_Py_IMMORTAL_REFCNT_LOCAL) && defined(_Py_REF_SHARED_SHIFT) && defined(_Py_REF_SHARED_FLAG_MASK)
     if (PY_SSIZE_T_MAX <= _Py_IMMORTAL_REFCNT_LOCAL) {
         return 0;
     }
@@ -104,7 +107,7 @@ static inline int stario_immortalize_owned(PyObject* op) {
        that deferred reference counting puts there when the object is made
        (functions). */
     Py_ssize_t shared = _Py_atomic_load_ssize_relaxed(&op->ob_ref_shared);
-    Py_ssize_t count = shared >> _Py_REF_SHARED_SHIFT;
+    Py_ssize_t count = Py_ARITHMETIC_RIGHT_SHIFT(Py_ssize_t, shared, _Py_REF_SHARED_SHIFT);
     if (!_Py_IsOwnedByCurrentThread(op)
             || (shared & _Py_REF_SHARED_FLAG_MASK) != 0
             || (count != 0 && count != PY_SSIZE_T_MAX / 8)) {

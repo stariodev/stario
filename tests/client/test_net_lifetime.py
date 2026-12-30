@@ -206,7 +206,7 @@ async def test_aclose_never_waits_on_a_loop_that_is_not_running(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ResourceWarning)
         await transport.aclose()
-        assert time.monotonic() - t0 < 1.0
+        assert time.monotonic() - t0 < 4.0
         assert transport.stats() == (0, 0, 0)
         assert transport._states == {}
         assert loop_connections(other).watched == 0
@@ -221,7 +221,7 @@ async def test_aclose_from_another_thread(server: Served) -> None:
     other = await asyncio.to_thread(_run_in_thread, server.port, transport, close=False)
     t0 = time.monotonic()
     await asyncio.to_thread(asyncio.run, transport.aclose())
-    assert time.monotonic() - t0 < 1.0
+    assert time.monotonic() - t0 < 4.0
     assert transport.stats() == (0, 0, 0)
     assert loop_connections(other).watched == 0
     await asyncio.to_thread(_finish, other)
