@@ -245,6 +245,7 @@ cdef object WIRE_CONTENT_LENGTH = _intern_wire_lower("content-length", 14)
 cdef object WIRE_CONTENT_ENCODING = _intern_wire_lower("content-encoding", 16)
 cdef object WIRE_TRANSFER_ENCODING = _intern_wire_lower("transfer-encoding", 17)
 cdef object WIRE_VARY = _intern_wire_lower("vary", 4)
+cdef object WIRE_CONNECTION = _intern_wire_lower("connection", 10)
 
 
 cdef object _value_line(object value):
@@ -445,6 +446,52 @@ cdef object RESPOND_TE_ERROR = (
 )
 
 
+cdef inline int _validate_hdr_key(
+    object key, char* buf, Py_ssize_t* out_n
+) except -1:
+    cdef Py_ssize_t n
+    cdef Py_ssize_t i
+    cdef const unsigned char* p
+    cdef uint8_t mapped
+    if type(key) is str:
+        _fold_header_name(key, buf, out_n)
+        return 0
+    if type(key) is bytes:
+        n = PyBytes_GET_SIZE(key)
+        if n == 0:
+            raise ValueError("Invalid header name: empty")
+        if n >= HEADER_NAME_STACK:
+            raise ValueError("Invalid header name: too long")
+        p = <const unsigned char*>PyBytes_AS_STRING(key)
+        for i in range(n):
+            mapped = stario_hdr_lower[p[i]]
+            if mapped == 0:
+                raise ValueError(f"Invalid header name: {key!r}")
+            buf[i] = <char>mapped
+        out_n[0] = n
+        return 0
+    raise TypeError(
+        f"Headers() keys and values must be str or bytes, not {type(key).__name__}"
+    )
+
+
+cdef inline bytes _validate_hdr_val(object value):
+    cdef bytes raw
+    if type(value) is str:
+        return _encode_value(value)
+    if type(value) is bytes:
+        raw = <bytes>value
+        if not stario_header_value_ok(
+            <const unsigned char*>PyBytes_AS_STRING(raw),
+            PyBytes_GET_SIZE(raw),
+        ):
+            raise ValueError("Invalid header value")
+        return raw
+    raise TypeError(
+        f"Headers() keys and values must be str or bytes, not {type(value).__name__}"
+    )
+
+
 @cython.final
 @cython.no_gc
 cdef class Headers:
@@ -452,18 +499,19 @@ cdef class Headers:
         cdef object key
         cdef object value
         cdef object item
-        cdef bytes name
+        cdef char buf[HEADER_NAME_STACK]
+        cdef Py_ssize_t n
         self._names = []
         self._values = []
         self._n = 0
         if raw_header_data:
             for key, value in raw_header_data.items():
-                name = _trusted_bytes(key)
+                _validate_hdr_key(key, buf, &n)
                 if type(value) is list:
                     for item in value:
-                        self.c_add(name, _trusted_bytes(item))
+                        self._add_lower(buf, n, _validate_hdr_val(item))
                 else:
-                    self.c_set(name, _trusted_bytes(value))
+                    self._set_lower(buf, n, _validate_hdr_val(value))
 
     cdef Py_ssize_t _find_lower(self, const char* lower, Py_ssize_t n) noexcept:
         cdef Py_ssize_t i
@@ -562,6 +610,20 @@ cdef class Headers:
 
     cdef bint c_empty(self) noexcept:
         return self._n == 0
+
+    cdef bint c_connection_close(self) noexcept:
+        cdef Py_ssize_t i
+        cdef bytes raw
+        cdef Py_ssize_t n
+        for i in range(self._n):
+            if self._names[i] is WIRE_CONNECTION:
+                raw = <bytes>self._values[i]
+                n = PyBytes_GET_SIZE(raw)
+                if n >= 2 and _contains_token(
+                    PyBytes_AS_STRING(raw), <size_t>(n - 2), "close", 5
+                ):
+                    return True
+        return False
 
     cdef bint c_vary_contains(self, object token):
         cdef object token_lower = token.lower()

@@ -82,6 +82,7 @@ cdef class Headers:
     cdef void c_remove(self, object name)
     cdef void c_clear(self) noexcept
     cdef bint c_empty(self) noexcept
+    cdef bint c_connection_close(self) noexcept
     cdef bint c_vary_contains(self, object token)
     cdef void c_merge_vary(self, object token)
     cdef int _write_pair_at(self, object buf, Py_ssize_t* length, Py_ssize_t index) except -1

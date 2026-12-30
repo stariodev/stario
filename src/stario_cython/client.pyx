@@ -71,11 +71,15 @@ from stario_cython.llhttp cimport (
     llhttp_should_keep_alive,
     llhttp_t,
     stario_parser_del,
+    stario_parser_flags,
     stario_parser_get_data,
     stario_parser_new,
     stario_parser_set_data,
     stario_settings_new,
 )
+
+cdef int F_CONNECTION_CLOSE = 0x2
+
 
 cdef enum:
     ST_IDLE = 0
@@ -1242,7 +1246,10 @@ cdef class ClientProtocol(Ticked):
         if self._interim:
             self._interim = False
             return 0
-        self._keep_alive = llhttp_should_keep_alive(self._parser) != 0
+        self._keep_alive = (
+            llhttp_should_keep_alive(self._parser) != 0
+            and (stario_parser_flags(self._parser) & F_CONNECTION_CLOSE) == 0
+        )
         self._state = ST_DONE
         self._wake()
         # Stop here, so the bytes after the response are seen, not parsed.
@@ -3136,11 +3143,13 @@ cdef class EventReader:
 # The process-wide helpers (`freeze`, `freeze_code`, `Shared`) live in
 # stario_cython.exchange; this module needs only the C rule.
 cdef extern from "stario_immortal.h":
+    int STARIO_FREE_THREADED
     int stario_immortalize_owned(PyObject* op)
 
 
 # Make module-level Cython functions immortal (free-threaded builds).
-for _v in list(globals().values()):
-    if type(_v) is type(check_request) and getattr(_v, "__module__", None) == __name__:
-        stario_immortalize_owned(<PyObject*>_v)
-del _v
+if STARIO_FREE_THREADED:
+    for _v in list(globals().values()):
+        if type(_v) is type(check_request) and getattr(_v, "__module__", None) == __name__:
+            stario_immortalize_owned(<PyObject*>_v)
+    del _v

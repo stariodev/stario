@@ -297,6 +297,7 @@ cdef extern from *:
     Py_ssize_t stario_clean_run_mode(const unsigned char* p, Py_ssize_t n, int mode) nogil
     Py_ssize_t stario_utf8_into(char* d, int kind, const void* p, Py_ssize_t n, int esc) nogil
     PyObject* stario_type(PyObject* o)
+    int STARIO_FREE_THREADED
     int stario_immortalize(object op)
     int stario_immortalize_owned(object op)
     object stario_shared_str(object s)
@@ -2832,7 +2833,8 @@ def splice_child(value):
 
 
 # Make module-level Cython functions immortal (free-threaded builds).
-for _v in list(globals().values()):
-    if type(_v) is type(render) and getattr(_v, "__module__", None) == __name__:
-        stario_immortalize_owned(_v)
-del _v
+if STARIO_FREE_THREADED:
+    for _v in list(globals().values()):
+        if type(_v) is type(render) and getattr(_v, "__module__", None) == __name__:
+            stario_immortalize_owned(_v)
+    del _v

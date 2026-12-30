@@ -453,3 +453,6 @@ object.__setattr__(EMPTY_ROUTE, "pattern", "")
 object.__setattr__(EMPTY_ROUTE, "_href", None)
 object.__setattr__(EMPTY_ROUTE, "_host_segments", ())
 object.__setattr__(EMPTY_ROUTE, "_path_segments", ())
+from stario_cython.exchange import freeze_owned as _freeze_owned  # noqa: E402
+
+_freeze_owned(EMPTY_ROUTE)

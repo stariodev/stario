@@ -285,29 +285,6 @@ cdef object _decode_latin1(const char* s, Py_ssize_t n):
     return PyUnicode_DecodeLatin1(s, n, NULL)
 
 
-cdef int _latin1_stack(
-    object name,
-    char* buf,
-    Py_ssize_t cap,
-    Py_ssize_t* out_n,
-) except -1:
-    """Write a Latin-1 ``str`` into ``buf``. No Python ``bytes`` object."""
-    cdef Py_ssize_t i
-    cdef Py_ssize_t n = len(name)
-    cdef unsigned int ch
-    if n > cap:
-        raise ValueError("name is too long")
-    for i in range(n):
-        ch = PyUnicode_ReadChar(name, i)
-        if ch > 255:
-            raise UnicodeEncodeError(
-                "latin-1", name, i, i + 1, "ordinal not in range(256)"
-            )
-        buf[i] = <char>ch
-    out_n[0] = n
-    return 0
-
-
 cdef inline bint _is_host_ws(char c) noexcept:
     return (
         c == 32

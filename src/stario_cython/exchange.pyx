@@ -44,7 +44,6 @@ from cpython.unicode cimport (
     PyUnicode_DecodeASCII,
     PyUnicode_DecodeLatin1,
     PyUnicode_DecodeUTF8,
-    PyUnicode_ReadChar,
 )
 
 from stario.exceptions import (
@@ -70,6 +69,9 @@ cdef extern from "Python.h":
     Py_ssize_t PY_SSIZE_T_MAX
     object PyUnicode_New(Py_ssize_t size, unsigned int maxchar)
     void* PyUnicode_1BYTE_DATA(object u) noexcept
+    int PyUnicode_KIND(object u) noexcept
+    Py_ssize_t PyUnicode_GET_LENGTH(object u) noexcept
+    int PyUnicode_1BYTE_KIND
 
 cdef enum:
     DEFAULT_MIN_SIZE = 512
@@ -759,34 +761,56 @@ cdef int _parse_segment_qvalue(
     return 1000
 
 
+cdef inline bint _next_ae_segment(
+    const char* value,
+    size_t length,
+    size_t* pos,
+    size_t* tok_start,
+    size_t* tok_end,
+    size_t* sep,
+    size_t* seg_end,
+) noexcept:
+    cdef size_t start = pos[0]
+    cdef size_t end
+    cdef size_t separator
+    cdef size_t token_end
+    if start >= length:
+        return False
+    end = start
+    while end < length and value[end] != <char>44:
+        end += 1
+    while start < end and (value[start] == <char>32 or value[start] == <char>9):
+        start += 1
+    separator = start
+    while separator < end and value[separator] != <char>59:
+        separator += 1
+    token_end = separator
+    while token_end > start and (
+        value[token_end - 1] == <char>32 or value[token_end - 1] == <char>9
+    ):
+        token_end -= 1
+    tok_start[0] = start
+    tok_end[0] = token_end
+    sep[0] = separator
+    seg_end[0] = end
+    pos[0] = end + 1
+    return True
+
+
 cdef void _scan_accept_encoding(
     const char* value,
     size_t length,
     AcceptEncodingQ* q,
 ) noexcept:
-    cdef size_t start = 0
+    cdef size_t pos = 0
+    cdef size_t start
     cdef size_t segment_end
     cdef size_t separator
     cdef size_t token_end
     cdef int qval
-    while start < length:
-        segment_end = start
-        while segment_end < length and value[segment_end] != <char>44:
-            segment_end += 1
-        while start < segment_end and (
-            value[start] == <char>32 or value[start] == <char>9
-        ):
-            start += 1
-        separator = start
-        while separator < segment_end and value[separator] != <char>59:
-            separator += 1
-        token_end = separator
-        while token_end > start and (
-            value[token_end - 1] == <char>32
-            or value[token_end - 1] == <char>9
-        ):
-            token_end -= 1
-
+    while _next_ae_segment(
+        value, length, &pos, &start, &token_end, &separator, &segment_end
+    ):
         qval = _parse_segment_qvalue(value, separator, segment_end)
 
         if _token_equals(value, start, token_end, "br", 2):
@@ -799,7 +823,6 @@ cdef void _scan_accept_encoding(
             q.wildcard = qval
         elif _token_equals(value, start, token_end, "identity", 8):
             q.identity = qval
-        start = segment_end + 1
 
 
 cdef inline int _pick_encoding(
@@ -855,7 +878,8 @@ def parse_accept_encoding(accept_encoding):
     cdef const char* value = PyBytes_AS_STRING(accept_bytes)
     cdef size_t length = <size_t>PyBytes_GET_SIZE(accept_bytes)
     cdef dict parsed = {}
-    cdef size_t start = 0
+    cdef size_t pos = 0
+    cdef size_t start
     cdef size_t segment_end
     cdef size_t separator
     cdef size_t token_end
@@ -865,23 +889,9 @@ def parse_accept_encoding(accept_encoding):
     cdef object token
     cdef char* dst
     cdef unsigned char ch
-    while start < length:
-        segment_end = start
-        while segment_end < length and value[segment_end] != <char>44:
-            segment_end += 1
-        while start < segment_end and (
-            value[start] == <char>32 or value[start] == <char>9
-        ):
-            start += 1
-        separator = start
-        while separator < segment_end and value[separator] != <char>59:
-            separator += 1
-        token_end = separator
-        while token_end > start and (
-            value[token_end - 1] == <char>32
-            or value[token_end - 1] == <char>9
-        ):
-            token_end -= 1
+    while _next_ae_segment(
+        value, length, &pos, &start, &token_end, &separator, &segment_end
+    ):
         if token_end > start:
             qval = _parse_segment_qvalue(value, separator, segment_end)
             tok_len = token_end - start
@@ -893,7 +903,6 @@ def parse_accept_encoding(accept_encoding):
                     ch += 32
                 dst[i] = <char>ch
             parsed[token] = qval / 1000.0
-        start = segment_end + 1
     return parsed
 
 
@@ -913,7 +922,8 @@ def negotiate_content_encoding(
     cdef int enc
     cdef AcceptEncodingQ q
     cdef bint custom = False
-    cdef list pref_list
+    cdef list pref_list = None
+    cdef int i
     if accept_encoding is None:
         return None
     accept_bytes = _accept_encoding_bytes(accept_encoding)
@@ -925,15 +935,18 @@ def negotiate_content_encoding(
     on[ENCODING_ZSTD] = False
     on[ENCODING_GZIP] = False
 
-    pref_list = []
     for item in preference:
+        if custom:
+            pref_list.append(item)
+            continue
         enc = _encoding_id(item)
         if enc < 0 or n_order >= 3:
             custom = True
+            pref_list = [_encoding_wire(order[i]) for i in range(n_order)]
+            pref_list.append(item)
         else:
             order[n_order] = enc
             n_order += 1
-        pref_list.append(item)
 
     if custom:
         accepted = parse_accept_encoding(accept_bytes)
@@ -1237,6 +1250,32 @@ cdef bint _connection_gone(object connection) except -1:
     return future is not None and future.done()
 
 
+cdef inline Py_ssize_t _chunk_size_for(
+    object max_chunk, Py_ssize_t expected_size
+) except -1:
+    """Validated chunk size for `stream(max_chunk=...)`."""
+    cdef Py_ssize_t chunk_size
+    if max_chunk is None:
+        if expected_size > 0:
+            chunk_size = expected_size
+            if chunk_size > STREAM_CHUNK_CL:
+                return STREAM_CHUNK_CL
+            return chunk_size
+        return DEFAULT_STREAM_CHUNK
+    if type(max_chunk) is not int and (
+        isinstance(max_chunk, bool) or not isinstance(max_chunk, int)
+    ):
+        raise TypeError("max_chunk must be an int")
+    if max_chunk <= 0:
+        raise ValueError("max_chunk must be positive")
+    if max_chunk >= STREAM_CHUNK_LIMIT:
+        raise ValueError(
+            f"max_chunk ({max_chunk}) must be lower than "
+            f"stream chunk limit ({STREAM_CHUNK_LIMIT})"
+        )
+    return <Py_ssize_t>max_chunk
+
+
 cdef inline Py_ssize_t _limit_for(object max_size, Py_ssize_t default) except -1:
     """Limit of one body read: `max_size`, else `default`; at most BODY_LIMIT_MAX."""
     if max_size is None:
@@ -1444,13 +1483,26 @@ cdef class Request:
         return data
 
     async def stream(self, max_chunk=None, max_size=None):
+        cdef Py_ssize_t chunk_size = _chunk_size_for(max_chunk, -1)
         cdef Py_ssize_t limit = _limit_for(max_size, self._body_limit)
+        cdef Py_ssize_t n
+        cdef Py_ssize_t off = 0
+        cdef bytes raw
         if self._body is None:
             return
         if type(self._body) is bytes:
-            if PyBytes_GET_SIZE(self._body) > limit:
+            raw = <bytes>self._body
+            n = PyBytes_GET_SIZE(raw)
+            if n > limit:
                 raise RequestBodyError(413, "Request body too large")
-            yield self._body
+            if n == 0:
+                return
+            if n <= chunk_size:
+                yield raw
+                return
+            while off < n:
+                yield raw[off : off + chunk_size]
+                off += chunk_size
             return
         if self._body is _BODY_GONE:
             raise StarioRuntime(BODY_GONE_ERROR)
@@ -3174,10 +3226,14 @@ cdef class RequestExchange:
                 (b":status", _dec(<size_t>status_code)),
                 (b"date", self._h2_date_value()),
             ]
-            self._connection.h2_write_headers(self, nva, False, False, False)
             self._status_code = status_code
             if self._head_request:
-                self._finish_head()
+                # Completed first: h2_write_headers sends HEADERS with END_STREAM
+                # and may close the stream synchronously inside _h2_send().
+                self._completed = True
+            self._connection.h2_write_headers(self, nva, False, False, False)
+            if self._head_request:
+                self._done()
             return self
 
         if (
@@ -3209,8 +3265,6 @@ cdef class RequestExchange:
         # Completed first: END_STREAM can close the stream synchronously,
         # and an incomplete close reads as a client abort.
         self._completed = True
-        if self._http2:
-            self._connection.h2_end(self)
         self._done()
 
     cpdef object write(self, object data):
@@ -3939,28 +3993,29 @@ cdef class RequestExchange:
                 help_text="Call stream() only once per request.",
             )
 
-        if max_chunk is None:
-            if self._expected_size > 0:
-                chunk_size = self._expected_size
-                if chunk_size > STREAM_CHUNK_CL:
-                    chunk_size = STREAM_CHUNK_CL
-            else:
-                chunk_size = DEFAULT_STREAM_CHUNK
-        else:
-            chunk_size = <Py_ssize_t>max_chunk
-            if chunk_size <= 0:
-                raise ValueError("max_chunk must be positive")
-            if chunk_size >= STREAM_CHUNK_LIMIT:
-                raise ValueError(
-                    f"max_chunk ({chunk_size}) must be lower than "
-                    f"stream chunk limit ({STREAM_CHUNK_LIMIT})"
-                )
+        cdef Py_ssize_t cached_n
+        cdef Py_ssize_t cached_off = 0
+        cdef bytes cached
+        chunk_size = _chunk_size_for(max_chunk, self._expected_size)
         limit = self._read_limit(max_size)
         self._stream_max_chunk = chunk_size
         self._read_max_size = limit
         self._consumed_as = CONSUMED_STREAM
         if self._cached is not None:
-            yield self._cached
+            cached = <bytes>self._cached
+            cached_n = PyBytes_GET_SIZE(cached)
+            if cached_n == 0:
+                return
+            while cached_off < cached_n:
+                if cached_off == 0 and cached_n <= chunk_size:
+                    yield cached
+                else:
+                    yield cached[cached_off : cached_off + chunk_size]
+                if generation != self._generation:
+                    raise StarioRuntime(BODY_GONE_ERROR)
+                if self._abort_reason != ABORT_NONE:
+                    self._raise_abort()
+                cached_off += chunk_size
             return
         self._maybe_continue()
 
@@ -3974,6 +4029,10 @@ cdef class RequestExchange:
                 yield out
                 if generation != self._generation:
                     raise StarioRuntime(BODY_GONE_ERROR)
+                if self._abort_reason != ABORT_NONE:
+                    self._raise_abort()
+            if self._abort_reason != ABORT_NONE:
+                self._raise_abort()
             if self._body_complete:
                 return
             # Reading must be on before we wait, or nothing arrives.
@@ -5186,9 +5245,7 @@ FREE_THREADED = bool(STARIO_FREE_THREADED)
 cdef object _freeze(object obj):
     cdef object copy
     cdef object item
-    cdef object frozen
     cdef list items
-    cdef bint changed
     cdef int overflow = 0
     cdef long long n
     if stario_is_immortal(<PyObject*>obj):
@@ -5197,13 +5254,9 @@ cdef object _freeze(object obj):
     if kind is str:
         return stario_shared_str(obj)
     if kind is tuple or kind is frozenset:
-        changed = False
         items = []
         for item in obj:
-            frozen = _freeze(item)
-            if frozen is not item:
-                changed = True
-            items.append(frozen)
+            items.append(_freeze(item))
         copy = tuple(items) if kind is tuple else frozenset(items)
         stario_immortalize(<PyObject*>copy)
         return copy
@@ -5348,7 +5401,8 @@ class Shared(ABCMeta):
 
 
 # Make module-level Cython functions immortal (free-threaded builds).
-for _v in list(globals().values()):
-    if type(_v) is type(host_without_port) and getattr(_v, "__module__", None) == __name__:
-        stario_immortalize_owned(<PyObject*>_v)
-del _v
+if STARIO_FREE_THREADED:
+    for _v in list(globals().values()):
+        if type(_v) is type(host_without_port) and getattr(_v, "__module__", None) == __name__:
+            stario_immortalize_owned(<PyObject*>_v)
+    del _v

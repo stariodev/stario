@@ -399,6 +399,7 @@ cdef inline bint _ascii_ieq(const char* s, const char* lower, Py_ssize_t n) noex
     return True
 
 
+cdef int F_CONNECTION_CLOSE = 0x2
 cdef int F_CHUNKED = 0x8
 cdef int F_CONTENT_LENGTH = 0x20
 cdef int F_TRANSFER_ENCODING = 0x200
@@ -2185,7 +2186,10 @@ cdef class CHttpProtocol(HttpConnection):
             or ((flags & F_CONTENT_LENGTH) != 0 and content_length > 0)
         )
         # Recycle resets this; snapshot first if the connection still needs it.
-        exchange._keep_alive = llhttp_should_keep_alive(self.parser) != 0
+        exchange._keep_alive = (
+            llhttp_should_keep_alive(self.parser) != 0
+            and (flags & F_CONNECTION_CLOSE) == 0
+        )
 
         if http_major != 1:
             self._protocol_error(400, "Invalid HTTP request")
@@ -2755,7 +2759,6 @@ cdef class CHttpProtocol(HttpConnection):
         pipelined/keep-alive exchange immediately.
         """
         cdef object transport = self.transport
-        cdef object conn
         cdef bint keep
         if exchange._http2:
             # Keep the stream mapped until on_stream_close so the DATA
@@ -2769,14 +2772,10 @@ cdef class CHttpProtocol(HttpConnection):
             self._drop_pending()
             return
 
-        if not exchange.headers.c_empty():
-            conn = exchange.headers.c_get(b"connection")
-            if conn is not None and (
-                conn == b"close" or conn.lower() == b"close"
-            ):
-                self._close_when_done(exchange)
-                self._drop_pending()
-                return
+        if not exchange.headers.c_empty() and exchange.headers.c_connection_close():
+            self._close_when_done(exchange)
+            self._drop_pending()
+            return
 
         keep = exchange._keep_alive
         if not keep or (

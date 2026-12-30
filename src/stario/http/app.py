@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from asyncio import Task, get_running_loop
 from collections.abc import Coroutine
 from typing import Any
 
@@ -49,7 +50,7 @@ class App(Router):
         super().__init__()
         self._app_state = AppState()
         try:
-            loop = asyncio.get_running_loop()
+            loop = get_running_loop()
         except RuntimeError as exc:
             raise StarioError(
                 "App() requires a running event loop",
@@ -101,7 +102,7 @@ class App(Router):
         if fut.done() or loop.is_closed():
             return
         try:
-            running = asyncio.get_running_loop()
+            running = get_running_loop()
         except RuntimeError:
             running = None
         if running is loop:
@@ -132,7 +133,7 @@ class App(Router):
         ```
         """
         try:
-            loop = asyncio.get_running_loop()
+            loop = get_running_loop()
         except RuntimeError as exc:
             raise StarioError(
                 "app.shutdown requires a running event loop",
@@ -200,14 +201,14 @@ class App(Router):
         """
         if loop is None:
             try:
-                loop = asyncio.get_running_loop()
+                loop = get_running_loop()
             except RuntimeError as exc:
                 coro.close()
                 raise StarioError(
                     "app.create_task() requires a running event loop",
                     help_text="Call app.create_task() from async code while the app is running.",
                 ) from exc
-        task = asyncio.Task(
+        task = Task(
             coro,
             loop=loop,
             name=name,
